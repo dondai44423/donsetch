@@ -227,12 +227,12 @@ fn find_years(text: &str) -> Vec<String> {
     years
 }
 
-/// Apply coverage penalties to results. Modifies `.score` in-place.
-///
-/// No-op if the query has no anchor or specifier entities.
+/// Apply coverage penalties and homonym sense disambiguation to results.
+/// Modifies `.score` in-place.
 pub fn penalize(query: &str, results: &mut [Merged]) {
     let (anchors, specifiers) = extract_entities(query);
-    if anchors.is_empty() && specifiers.is_empty() {
+    let sense = detect_tech_homonym_sense(query);
+    if anchors.is_empty() && specifiers.is_empty() && sense.is_none() {
         return;
     }
 
@@ -293,8 +293,203 @@ pub fn penalize(query: &str, results: &mut [Merged]) {
             }
         }
 
+        // Candidate-side homonym sense disambiguation: demote off-domain senses
+        // (e.g. Facepunch's Rust video game on "rust 2026 edition changes").
+        if let Some(homonym) = sense {
+            penalty *= homonym_sense_penalty(homonym, &r.url, &text_lower);
+        }
+
         r.score *= penalty;
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TechHomonym {
+    Rust,
+    Swift,
+    Python,
+}
+
+const TECH_SENSE_CUES: &[&str] = &[
+    "edition",
+    "compiler",
+    "rustc",
+    "cargo",
+    "crate",
+    "crates",
+    "trait",
+    "traits",
+    "borrow",
+    "async",
+    "stdlib",
+    "rfc",
+    "sdk",
+    "syntax",
+    "runtime",
+    "library",
+    "package",
+    "framework",
+    "language",
+    "lang",
+    "docs",
+    "api",
+    "changelog",
+    "release",
+    "changes",
+    "tokio",
+    "serde",
+    "clippy",
+    "llvm",
+    "macro",
+    "macros",
+    "generics",
+    "lifetime",
+    "lifetimes",
+    "swiftui",
+    "xcode",
+    "pip",
+    "pypi",
+    "venv",
+    "pep",
+];
+
+fn detect_tech_homonym_sense(query: &str) -> Option<TechHomonym> {
+    if super::intent::has_non_tech_context(query) {
+        return None;
+    }
+    let toks: Vec<String> = query
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(String::from)
+        .collect();
+    let has = |w: &str| toks.iter().any(|t| t == w);
+    let has_tech_cue = toks.iter().any(|t| TECH_SENSE_CUES.contains(&t.as_str()));
+    if !has_tech_cue {
+        return None;
+    }
+    if has("rust") {
+        Some(TechHomonym::Rust)
+    } else if has("swift") {
+        Some(TechHomonym::Swift)
+    } else if has("python") {
+        Some(TechHomonym::Python)
+    } else {
+        None
+    }
+}
+
+fn homonym_sense_penalty(homonym: TechHomonym, url: &str, text_lower: &str) -> f64 {
+    let host = url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .unwrap_or_default();
+    match homonym {
+        TechHomonym::Rust => {
+            let has_code_anchor = host.ends_with("rust-lang.org")
+                || host.ends_with("docs.rs")
+                || host.ends_with("crates.io")
+                || text_lower.contains("rustc")
+                || text_lower.contains("cargo")
+                || text_lower.contains("rust-lang")
+                || text_lower.contains("crate");
+            if has_code_anchor {
+                return 1.0;
+            }
+            let gaming_host = host.ends_with(".gg")
+                || host.contains("facepunch")
+                || host.contains("steampowered")
+                || host.contains("rustlabs")
+                || host.contains("corrosionhour")
+                || host.contains("just-wiped")
+                || host.contains("rustclash");
+            let gaming_text = [
+                "facepunch",
+                "devblog",
+                "monthly update",
+                "patch notes",
+                "blueprint",
+                "workbench",
+                "scrap",
+                "wipe",
+                "raiding",
+                "monument",
+                "survival game",
+                "rust+",
+                "steam",
+                "sulfur",
+                "skins",
+            ]
+            .iter()
+            .any(|m| text_lower.contains(m));
+            if gaming_host || gaming_text {
+                return 0.10;
+            }
+            let corrosion_text = ["cast iron", "wd-40", "vinegar", "rust remover", "corrosion"]
+                .iter()
+                .any(|m| text_lower.contains(m));
+            if corrosion_text {
+                return 0.15;
+            }
+            1.0
+        }
+        TechHomonym::Swift => {
+            if text_lower.contains("taylor swift")
+                || text_lower.contains("eras tour")
+                || text_lower.contains("lyrics")
+            {
+                0.10
+            } else {
+                1.0
+            }
+        }
+        TechHomonym::Python => {
+            if text_lower.contains("ball python")
+                || text_lower.contains("burmese python")
+                || text_lower.contains("reptile")
+                || text_lower.contains("snake")
+            {
+                0.10
+            } else {
+                1.0
+            }
+        }
+    }
+}
+
+/// Apply negation/redirector veto, coverage & homonym sense penalties, and
+/// gentle official-domain prioritization to BYOK results, then stably re-sort.
+pub(crate) fn postprocess_byok(query: &str, results: &mut Vec<Merged>) {
+    let excludes: Vec<String> = query
+        .split_whitespace()
+        .filter_map(|tok| tok.strip_prefix('-'))
+        .map(|s| s.trim_matches('"').to_ascii_lowercase())
+        .filter(|s| s.len() >= 2 && !s.contains(':'))
+        .collect();
+    if !excludes.is_empty() {
+        results.retain(|r| {
+            let hay = format!("{} {} {}", r.title, r.snippet, r.url).to_lowercase();
+            !excludes.iter().any(|ex| hay.contains(ex))
+        });
+    }
+    penalize(query, results);
+    let officials = super::authority::official_domains(query);
+    if !officials.is_empty() {
+        for r in results.iter_mut() {
+            if let Ok(u) = url::Url::parse(&r.url)
+                && let Some(host) = u.host_str()
+            {
+                let h = host.to_ascii_lowercase();
+                let is_official = officials
+                    .iter()
+                    .any(|d| h == *d || h.ends_with(&format!(".{d}")));
+                if is_official {
+                    r.score *= 1.55;
+                }
+            }
+        }
+    }
+    results.sort_by(|a, b| b.score.total_cmp(&a.score));
 }
 
 #[cfg(test)]
@@ -758,6 +953,46 @@ mod tests {
         assert!(
             (results[0].score - 1.0).abs() < 1e-9,
             "different major: no penalty"
+        );
+    }
+
+    #[test]
+    fn rust_edition_query_demotes_game_guide_and_lifts_official_docs() {
+        let mut results = vec![
+            merged(
+                "Rust 2026 Updates Guide",
+                "Every Rust 2026 monthly update and Facepunch devblogs wipe schedule",
+                "https://sulfur.gg/guides/rust-2026-updates",
+                1.0,
+            ),
+            merged(
+                "Medium Rust Edition Blog",
+                "Thoughts on the upcoming Rust edition changes",
+                "https://medium.com/@dev/rust-edition-2026",
+                0.8,
+            ),
+            merged(
+                "The Rust Edition Guide",
+                "Official guide to Rust editions and compiler changes",
+                "https://doc.rust-lang.org/edition-guide/",
+                0.7,
+            ),
+        ];
+        postprocess_byok("rust 2026 edition changes", &mut results);
+        assert_eq!(results[0].url, "https://doc.rust-lang.org/edition-guide/");
+        assert_eq!(
+            results.last().unwrap().url,
+            "https://sulfur.gg/guides/rust-2026-updates",
+            "video game guide must be demoted to bottom on language query"
+        );
+    }
+
+    #[test]
+    fn rust_gaming_query_does_not_hijack_official_domains() {
+        let domains = crate::search::authority::official_domains("rust wipe schedule facepunch");
+        assert!(
+            domains.is_empty(),
+            "gaming query must not map to rust-lang.org: {domains:?}"
         );
     }
 }

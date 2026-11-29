@@ -33,6 +33,8 @@ pub enum Class {
     Shell,
     /// 2xx, contract failed, and not a class we can name.
     Incomplete,
+    /// 2xx with no body or extractable content (e.g. HTTP 204 No Content, 0-byte 200).
+    Empty,
     /// No response at all (DNS, TLS, timeout, reset).
     Network,
     /// An HTTP error status with no wall markers.
@@ -375,23 +377,17 @@ pub fn classify(evidence: Evidence<'_>) -> Verdict {
         };
     }
 
-    // A 2xx with no document and no other marker is a challenge stub, not an
-    // incomplete page: the origin accepted the request and gave nothing back.
-    let empty_body = evidence.body.trim().len() < 120
-        && !evidence.body.contains("<script")
-        && !evidence.body.contains("id=\"root\"");
-    if empty_body
-        && (200..300).contains(&evidence.status)
-        && (evidence.status == 202 || evidence.status == 204 || evidence.body.trim().is_empty())
+    // A 2xx with no body (204 No Content, 205 Reset Content, or a 0-byte /
+    // whitespace-only 200/202 after all WAF challenge headers have already been
+    // checked above) is an empty response, not a bot wall.
+    if evidence.status == 204
+        || evidence.status == 205
+        || ((200..300).contains(&evidence.status) && evidence.body.trim().is_empty())
     {
         found.push("empty 2xx".into());
         return Verdict {
-            class: Class::WallProgram,
-            wall: Some(Wall {
-                vendor: "unknown".into(),
-                marker: "empty 2xx".into(),
-                asks: "challenge",
-            }),
+            class: Class::Empty,
+            wall: None,
             evidence: found,
         };
     }
@@ -506,9 +502,7 @@ pub fn classify(evidence: Evidence<'_>) -> Verdict {
     }
 
     if matches!(evidence.status, 401 | 403 | 407 | 429 | 503 | 999) {
-        if let Some(phrase) = REFUSALS.iter().find(|phrase| lower.contains(*phrase)) {
-            found.push(format!("refusal:{phrase}"));
-        }
+        let refusal = REFUSALS.iter().find(|phrase| lower.contains(*phrase));
         // Akamai's edge refuses a client before any sensor runs and names itself
         // only in headers: its server, and Bot Manager's cookies on the refusal.
         let akamai_edge = header("server")
@@ -520,19 +514,31 @@ pub fn classify(evidence: Evidence<'_>) -> Verdict {
                     .iter()
                     .any(|name| value.starts_with(name))
         });
-        let wall = (akamai_edge && bot_manager).then(|| {
-            found.push("akamai:edge refusal".into());
-            Wall {
-                vendor: "akamai".into(),
-                marker: "AkamaiGHost + bot manager cookie".into(),
-                asks: "edge refusal of this client",
+        // A plain 503 with no vendor/WAF/refusal signal (all WAF signatures and
+        // challenge headers were already checked above) is a transient origin
+        // server error (HttpError), not an identity bot wall.
+        let is_plain_503 = evidence.status == 503
+            && refusal.is_none()
+            && !(akamai_edge && bot_manager)
+            && header("cf-ray").is_none();
+        if !is_plain_503 {
+            if let Some(phrase) = refusal {
+                found.push(format!("refusal:{phrase}"));
             }
-        });
-        return Verdict {
-            class: Class::WallIdentity,
-            wall,
-            evidence: found,
-        };
+            let wall = (akamai_edge && bot_manager).then(|| {
+                found.push("akamai:edge refusal".into());
+                Wall {
+                    vendor: "akamai".into(),
+                    marker: "AkamaiGHost + bot manager cookie".into(),
+                    asks: "edge refusal of this client",
+                }
+            });
+            return Verdict {
+                class: Class::WallIdentity,
+                wall,
+                evidence: found,
+            };
+        }
     }
 
     if evidence.status >= 400 {
@@ -928,5 +934,33 @@ async function submitSolve(nonce) { await fetch("/_pow/solve", {method: "POST"})
     #[test]
     fn transport_failure_is_network() {
         assert_eq!(class_of(0, "", false), Class::Network);
+    }
+
+    #[test]
+    fn empty_2xx_is_empty_not_wall_and_plain_503_is_http_error() {
+        assert_eq!(class_of(204, "", false), Class::Empty);
+        assert_eq!(class_of(205, "", false), Class::Empty);
+        assert_eq!(class_of(200, "", false), Class::Empty);
+        assert_eq!(class_of(200, "   \n\t ", false), Class::Empty);
+        // Plain origin 503 with no vendor/WAF signal is HttpError, not WallIdentity.
+        assert_eq!(class_of(503, "", false), Class::HttpError);
+        assert_eq!(class_of(500, "", false), Class::HttpError);
+        assert_eq!(class_of(502, "Bad Gateway", false), Class::HttpError);
+        // Negative: Cloudflare 503 with cf-ray stays a wall.
+        let cf_503 = classify(Evidence {
+            status: 503,
+            body: "<html><title>Just a moment...</title></html>",
+            content_ok: false,
+            headers: &[("cf-ray".into(), "abc".into())],
+        });
+        assert_ne!(cf_503.class, Class::HttpError);
+        // Negative: AWS WAF 202 with header stays a challenge wall, not Empty.
+        let aws_202 = classify(Evidence {
+            status: 202,
+            body: "",
+            content_ok: false,
+            headers: &[("x-amzn-waf-action".into(), "challenge".into())],
+        });
+        assert_eq!(aws_202.class, Class::WallProgram);
     }
 }

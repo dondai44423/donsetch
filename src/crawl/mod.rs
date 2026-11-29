@@ -987,8 +987,14 @@ impl Crawler {
                     let remaining = deadline_at.saturating_duration_since(Instant::now());
                     match escalator(seed.clone(), lane.clone(), page.clone(), remaining).await {
                         CrawlEscalation::Content(rendered) => {
-                            seed_escalated_hosts.push(seed_host.to_ascii_lowercase());
-                            seed_tier2_renders += 1;
+                            if rendered.lane != "browser:cache" {
+                                let rec_host = Url::parse(&rendered.url)
+                                    .ok()
+                                    .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
+                                    .unwrap_or_else(|| seed_host.to_ascii_lowercase());
+                                seed_escalated_hosts.push(rec_host);
+                                seed_tier2_renders += 1;
+                            }
                             page = *rendered;
                         }
                         CrawlEscalation::Walled { vendor } => {
@@ -1108,8 +1114,10 @@ impl Crawler {
                 };
                 match escalator(seed.clone(), "direct".into(), stub, remaining).await {
                     CrawlEscalation::Content(rendered) => {
-                        seed_escalated_hosts.push(seed_host.to_ascii_lowercase());
-                        seed_tier2_renders += 1;
+                        if rendered.lane != "browser:cache" {
+                            seed_escalated_hosts.push(seed_host.to_ascii_lowercase());
+                            seed_tier2_renders += 1;
+                        }
                         outcome = model::map(
                             &fetch,
                             model::MapRequest {

@@ -472,7 +472,9 @@ fn wall_of(page: &FetchedPage) -> Option<WallReport> {
         Verdict::Blocked => ("blocked", None),
         Verdict::AuthWall => ("auth", None),
         Verdict::Paywall => ("paywall", None),
-        Verdict::ContentOk | Verdict::SoftNotFound => return None,
+        Verdict::ContentOk | Verdict::SoftNotFound | Verdict::ServerError | Verdict::Empty => {
+            return None;
+        }
     };
     Some(WallReport {
         url: page.url.clone(),
@@ -722,7 +724,7 @@ pub async fn execute_with_escalator(
             job.requests += 1;
             job.page_ms.push(t0.elapsed().as_millis() as u64);
 
-            if matches!(page.status, 429 | 503) {
+            if matches!(page.status, 429 | 503) && !matches!(page.verdict, Verdict::Challenge(_)) {
                 job.throttled += 1;
                 governor.on_throttled(&host, &lane);
                 let reason = format!("http {} (host throttled)", page.status);
@@ -757,10 +759,20 @@ pub async fn execute_with_escalator(
                 if can_escalate {
                     let esc = escalator.as_ref().expect("checked");
                     let remaining = deadline_at.saturating_duration_since(Instant::now());
-                    match esc(row.url.clone(), lane.clone(), page.clone(), remaining).await {
+                    let outcome = tokio::time::timeout_at(
+                        deadline_at.into(),
+                        esc(row.url.clone(), lane.clone(), page.clone(), remaining),
+                    )
+                    .await;
+                    let Ok(esc_result) = outcome else {
+                        forget_attempt(&mut job, &mut attempted, &row.url);
+                        stop = Some(RunStop::Deadline);
+                        break 'work;
+                    };
+                    match esc_result {
                         CrawlEscalation::Content(rendered) => {
-                            job.escalated_hosts.push(host.clone());
                             if rendered.lane != "browser:cache" {
+                                job.escalated_hosts.push(host.clone());
                                 job.tier2_renders += 1;
                             }
                             page = *rendered;
@@ -782,6 +794,34 @@ pub async fn execute_with_escalator(
                             break 'work;
                         }
                     }
+                } else if already_escalated
+                    && let Some(cached) = {
+                        let ttl = crate::config::cfg().browser.render_ttl_secs;
+                        if ttl > 0 {
+                            crate::fetch::browser::store::fresh(&row.url, ttl)
+                        } else {
+                            None
+                        }
+                    }
+                {
+                    // Reuse a render cached earlier (e.g. from seed preflight) without
+                    // firing a second browser render on this host.
+                    page = FetchedPage {
+                        url: cached.final_url,
+                        status: 200,
+                        headers: vec![(
+                            "content-type".to_string(),
+                            "text/html; charset=utf-8".to_string(),
+                        )],
+                        body: cached.html.into_bytes(),
+                        verdict: Verdict::ContentOk,
+                        latency: Duration::ZERO,
+                        lane: "browser:cache".to_string(),
+                        route: None,
+                        cached: true,
+                        error_hint: None,
+                        denied: None,
+                    };
                 } else {
                     if already_escalated {
                         wall.ask = "tier 2 escalated once on this host, but subsequent pages stayed walled — use web_fetch for single pages or try another egress".to_string();
@@ -803,7 +843,9 @@ pub async fn execute_with_escalator(
                 break 'fetch;
             }
 
-            governor.on_success(&host, &lane, page.latency);
+            if !page.lane.starts_with("browser:") {
+                governor.on_success(&host, &lane, page.latency);
+            }
             let ctype = page
                 .headers
                 .iter()

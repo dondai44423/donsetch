@@ -1404,13 +1404,26 @@ fn temporary_profile_dir() -> PathBuf {
 /// taken) refuses the capture with the check's own error,
 /// `FetchError::Denied` for a rule. Any other failure is
 /// `FetchError::Browser`.
-pub async fn capture_page_png(
+/// Captured screenshot alongside the live page's title, HTTP status, and
+/// bounded HTML snapshot so callers can classify bot walls / error pages
+/// instead of blindly returning `ok: true` on a block screen.
+pub struct PageCapture {
+    pub png: Vec<u8>,
+    pub final_url: String,
+    pub title: String,
+    pub http_status: u16,
+    pub html: String,
+}
+
+/// Open a URL in a throwaway headless Chromium session, take a PNG screenshot,
+/// and return the PNG plus bounded DOM/status metadata for wall classification.
+pub async fn capture_page_png_with_meta(
     url: &str,
     full_page: bool,
     wait_ms: u64,
-) -> Result<(Vec<u8>, String), FetchError> {
+) -> Result<PageCapture, FetchError> {
     let mut session = open_capture_session().await.map_err(FetchError::browser)?;
-    let result: Result<(Vec<u8>, String), String> = async {
+    let result: Result<PageCapture, String> = async {
         session.guard_requests().await?;
         session.navigate(url).await?;
         if wait_ms > 0 {
@@ -1434,7 +1447,48 @@ pub async fn capture_page_png(
             .current_url()
             .await
             .unwrap_or_else(|| url.to_string());
-        Ok((png, final_url))
+        let (title, http_status, html) = match session
+            .cdp()
+            .call(
+                session.session_id(),
+                "Runtime.evaluate",
+                json!({
+                    "expression": "JSON.stringify({title:document.title||'',status:(performance.getEntriesByType('navigation')[0]||{}).responseStatus||0,html:(document.documentElement?document.documentElement.outerHTML:'').slice(0,65536)})",
+                    "returnByValue": true,
+                }),
+            )
+            .await
+        {
+            Ok(eval_res) => eval_res
+                .pointer("/result/value")
+                .and_then(Value::as_str)
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .map(|v| {
+                    (
+                        v.get("title")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        v.get("status")
+                            .and_then(Value::as_u64)
+                            .and_then(|s| u16::try_from(s).ok())
+                            .unwrap_or(0),
+                        v.get("html")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                    )
+                })
+                .unwrap_or_default(),
+            Err(_) => (String::new(), 0, String::new()),
+        };
+        Ok(PageCapture {
+            png,
+            final_url,
+            title,
+            http_status,
+            html,
+        })
     }
     .await;
     // Chrome answers a refused document with its own error page, which
@@ -1445,6 +1499,15 @@ pub async fn capture_page_png(
         Some(refusal) => Err(refusal),
         None => result.map_err(FetchError::browser),
     }
+}
+
+pub async fn capture_page_png(
+    url: &str,
+    full_page: bool,
+    wait_ms: u64,
+) -> Result<(Vec<u8>, String), FetchError> {
+    let cap = capture_page_png_with_meta(url, full_page, wait_ms).await?;
+    Ok((cap.png, cap.final_url))
 }
 
 #[cfg(test)]

@@ -363,7 +363,7 @@ pub(super) fn search_model_meta(
     let answered = out
         .report
         .iter()
-        .filter(|r| matches!(r.status.as_str(), "ok" | "cached" | "thin"))
+        .filter(|r| matches!(r.status.as_str(), "ok" | "cached" | "thin" | "degraded"))
         .count();
     item["filled"] = json!(!out.results.is_empty());
     item["requested_results"] = json!(requested);

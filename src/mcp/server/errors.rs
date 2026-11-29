@@ -99,6 +99,8 @@ pub(super) fn verdict_error(verdict: Verdict, status: u16, url: &str) -> String 
             "not found: {url} is a \"page not found\" page (the server answered HTTP {status}, but the page says the content does not exist)"
         ),
         Verdict::SoftNotFound => format!("not found: {url} returned HTTP {status}"),
+        Verdict::Empty => format!("empty response: {url} returned HTTP {status} with no content"),
+        Verdict::ServerError => format!("server error: {url} returned HTTP {status}"),
         Verdict::Blocked => {
             // 403/429 without challenge markers = upstream block, not a bot wall.
             match status {
@@ -372,6 +374,8 @@ pub(super) fn error_code(msg: &str, structured: Option<&Value>) -> Cow<'static, 
         _ if m.contains("anti-bot challenge that did not clear") => "wall.challenge_unsolved",
         _ if m.contains("navigation and login chrome") => "wall.empty_shell",
         _ if m.contains("captcha") => "wall.captcha",
+        _ if v == "Empty" || m.starts_with("empty response:") => "content.empty",
+        _ if v == "ServerError" || m.starts_with("server error:") => "server.error",
         _ if v.starts_with("Challenge") => "wall.challenge",
         _ if v == "Blocked" => "wall.blocked",
         _ if v == "Paywall" => "wall.paywall",
@@ -383,6 +387,19 @@ pub(super) fn error_code(msg: &str, structured: Option<&Value>) -> Cow<'static, 
         _ if m.contains("tls handshake aborted") || m.contains("tls handshake cut short") => {
             "tls.egress"
         }
+        _ if m.contains("tls connection failed") || m.contains("tls handshake failed") => {
+            "network.tls"
+        }
+        _ if m.contains("connection reset")
+            || m.contains("connection refused")
+            || m.contains("network error:") =>
+        {
+            "network.io"
+        }
+        _ if m.contains("server closed the connection") || m.contains("http protocol error:") => {
+            "network.http"
+        }
+        _ if m.contains("too many redirects") => "network.redirects",
         _ if m.contains("extraction failed") || m.contains("no content") => "content.extract",
         _ if m.contains("cloak") => "cloak.suspected",
         _ => "content.extract",
@@ -601,6 +618,12 @@ pub(super) fn next_action_for(verdict: Option<Verdict>, status: u16, kind: &str)
         Some(Verdict::SoftNotFound) => {
             "verify the URL (typo? deleted page?) : or web_search the page title to find the moved copy".into()
         }
+        Some(Verdict::Empty) => {
+            "endpoint returned an empty body (no extractable content) : verify the URL or use an endpoint that returns a document".into()
+        }
+        Some(Verdict::ServerError) => {
+            "upstream server error (5xx) : transient origin failure, retry later or check another source".into()
+        }
         // A human check is answered before this (it has its own message):
         // here the site refused every client identity tried, or served a
         // challenge none of them cleared.
@@ -699,7 +722,9 @@ impl Trace {
 pub(super) fn verdict_kind(v: Verdict, status: u16) -> &'static str {
     match v {
         Verdict::Challenge(_) | Verdict::AuthWall | Verdict::Paywall => "walled",
-        Verdict::Blocked if status == 429 || status == 503 => "transient",
+        Verdict::ServerError => "transient",
+        Verdict::Empty => "permanent",
+        Verdict::Blocked if status == 429 || (500..=599).contains(&status) => "transient",
         _ => "permanent",
     }
 }
@@ -739,6 +764,26 @@ pub(super) fn fetch_error_kind(e: &FetchError) -> &'static str {
             "tls.egress"
         }
         FetchError::Tls(msg) if crate::error::is_cert_verify_failure(msg) => "tls.verify",
+        FetchError::Tls(msg)
+            if {
+                let low = msg.to_ascii_lowercase();
+                low.contains("eof") || low.contains("reset") || low.contains("broken pipe")
+            } =>
+        {
+            "transient"
+        }
+        FetchError::Http(msg)
+            if {
+                let low = msg.to_ascii_lowercase();
+                low.contains("eof")
+                    || low.contains("closed")
+                    || low.contains("reset")
+                    || low.contains("broken pipe")
+                    || low.contains("stream")
+            } =>
+        {
+            "transient"
+        }
         // The operator chose the kind; the default below would silently
         // turn a `walled` rule into `permanent`.
         FetchError::Denied { kind, .. } => kind,
@@ -776,12 +821,27 @@ pub(super) fn fetch_error_code(e: &FetchError) -> Option<Cow<'static, str>> {
         // signal (DnsTimeout is transient).
         FetchError::Dns(_) | FetchError::DnsTimeout(_) => Some(Cow::Borrowed("network.dns")),
         FetchError::Ssrf(_) => Some(Cow::Borrowed("guard.ssrf")),
-        FetchError::SlowTransfer(_) => Some(Cow::Borrowed("network.timeout")),
+        FetchError::Timeout | FetchError::SlowTransfer(_) => Some(Cow::Borrowed("network.timeout")),
         FetchError::ProxyConfig(_) => Some(Cow::Borrowed("proxy.config")),
+        FetchError::TooManyRedirects => Some(Cow::Borrowed("network.redirects")),
+        FetchError::InvalidUrl(_) => Some(Cow::Borrowed("fetch.invalid")),
+        FetchError::Tls(msg)
+            if msg.starts_with("TLS handshake aborted")
+                || msg.starts_with("TLS handshake cut short") =>
+        {
+            Some(Cow::Borrowed("tls.egress"))
+        }
+        FetchError::Tls(msg) if crate::error::is_cert_verify_failure(msg) => {
+            Some(Cow::Borrowed("tls.verify"))
+        }
+        FetchError::Tls(_) => Some(Cow::Borrowed("network.tls")),
+        FetchError::Io(_) => Some(Cow::Borrowed("network.io")),
+        FetchError::Http(_) => Some(Cow::Borrowed("network.http")),
+        FetchError::Browser(_) => Some(Cow::Borrowed("browser.error")),
         FetchError::Denied { reason, .. } => {
             Some(Cow::Owned(crate::rules::policy_code(reason.as_deref())))
         }
-        _ => None,
+        FetchError::NonHttpRedirect(_) => None,
     }
 }
 

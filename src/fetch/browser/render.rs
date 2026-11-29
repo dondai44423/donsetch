@@ -33,17 +33,20 @@ pub const RENDER_MAX: usize = donsetch_fetch::DOCUMENT_BODY_MAX;
 const READY: &str = concat!(
     "(() => {",
     "const t = ((document.body ? document.body.innerText : '') || '').trim();",
-    "const head = t.slice(0, 800).toLowerCase();",
+    "const head = t.slice(0, 1200).toLowerCase();",
+    "const title = (document.title || '').toLowerCase();",
     "const hasFrame = !!document.querySelector(",
     "'iframe[src*=\"captcha-delivery\"],iframe[src*=\"datadome\"],iframe[src*=\"challenges.cloudflare\"],iframe[src*=\"turnstile\"],iframe[src*=\"hcaptcha\"]'",
     ");",
     "const nav = performance.getEntriesByType('navigation')[0];",
     "const st = nav ? nav.responseStatus : 0;",
-    "if (!hasFrame && (st === 429 || st === 404 || st === 410 || st >= 500)) return true;",
+    "if (!hasFrame && (st === 429 || st === 404 || st === 410 || (st >= 500 && st !== 503))) return true;",
     "if (!hasFrame && t.length === 0 && document.scripts.length === 0) return true;",
     "if (!hasFrame && /access denied|you don't have permission|request unsuccessful|too many requests|error 1020|sorry, you have been blocked|pardon our interruption|403 forbidden|reference #[0-9a-f.]+/.test(head)) return true;",
-    "if (t.length < 200) return false;",
-    "return !/verifying you are human|verify your session|just a moment|checking your browser|attention required|are you a robot|enable javascript and cookies/.test(head);",
+    "const challengeRx = /verifying you are human|verify you are human|verify your session|just a moment|performing security verification|security verification|checking your browser|checking if the site connection is secure|needs to review the security|attention required|are you a robot|enable javascript and cookies|one more step|please wait\\.\\.\\./;",
+    "if (challengeRx.test(title) || challengeRx.test(head)) return false;",
+    "if (hasFrame && t.length < 1500) return false;",
+    "return t.length >= 200;",
     "})()"
 );
 
@@ -87,6 +90,11 @@ pub fn page_budget(budget: Duration) -> Duration {
         .max(Duration::from_millis(800))
 }
 
+/// Post-wait DOM snapshot expression: returns the live `outerHTML` alongside
+/// the post-wait `location.href` and navigation HTTP status so JS redirects or
+/// challenges that cleared during `wait` are never judged by stale step-1 logs.
+const SNAPSHOT_JS: &str = "JSON.stringify({url:location.href,status:(performance.getEntriesByType('navigation')[0]||{}).responseStatus||0,html:document.documentElement.outerHTML})";
+
 /// The plan for one render: navigate natively (preserving Bladebro's full
 /// stealth stack — never blocking images, fonts, or anti-bot telemetry), wait
 /// briefly only for transient auto-clearing checks, read, and take the DOM.
@@ -96,9 +104,10 @@ pub fn page_budget(budget: Duration) -> Duration {
 /// `already here`).
 pub fn plan(url: &str, page_budget: Duration, force_reload: bool) -> String {
     // Bladebro's own `navigate` already handles load settle and native stealth
-    // checks; this wait is only a tight safety net (4–7 s) for checks that clear
-    // 2–5 s after first paint, while terminal hard blocks exit in 0 ms via READY.
-    let seconds = page_budget.as_secs().clamp(4, 7);
+    // checks; this wait gives auto-clearing Cloudflare/Turnstile/JS challenges
+    // up to 10s when budget allows, while real pages and terminal hard blocks
+    // exit in 0 ms via READY.
+    let seconds = page_budget.as_secs().clamp(4, 10);
     let mut steps = Vec::with_capacity(if force_reload { 5 } else { 4 });
     if force_reload {
         steps.push(serde_json::json!({
@@ -126,10 +135,84 @@ pub fn plan(url: &str, page_budget: Duration, force_reload: bool) -> String {
     steps.push(serde_json::json!({ "action": "see", "mode": "content", "slim": true }));
     steps.push(serde_json::json!({
         "action": "eval",
-        "js": "document.documentElement.outerHTML",
+        "js": SNAPSHOT_JS,
         "slim": true,
     }));
     Value::Array(steps).to_string()
+}
+
+/// One-shot reload plan on the same warm lane (keeping any clearance cookies
+/// minted during pass 1) for transient JS/Turnstile challenges that clear after
+/// a single reload. Never clicks, types, scrolls, or solves.
+pub fn reload_plan(page_budget: Duration) -> String {
+    let seconds = page_budget.as_secs().clamp(4, 9);
+    let net_wait = (seconds / 2).clamp(3, 5);
+    let steps = vec![
+        serde_json::json!({ "action": "reload", "slim": true }),
+        // Wait for network idle first so Cloudflare managed JS / Turnstile
+        // challenge redirects and subresource tokens finish settling.
+        serde_json::json!({
+            "action": "wait",
+            "condition": "network",
+            "timeout": net_wait,
+            "optional": true,
+            "slim": true,
+        }),
+        serde_json::json!({
+            "action": "wait",
+            "condition": "js",
+            "js": READY,
+            "timeout": seconds,
+            "optional": true,
+            "slim": true,
+        }),
+        serde_json::json!({ "action": "see", "mode": "content", "slim": true }),
+        serde_json::json!({
+            "action": "eval",
+            "js": SNAPSHOT_JS,
+            "slim": true,
+        }),
+    ];
+    Value::Array(steps).to_string()
+}
+
+/// Whether a first-pass render landed on a transient challenge interstitial
+/// that a single browser reload on the same lane can clear (e.g. Cloudflare /
+/// Turnstile / JS challenge), rather than a terminal refusal (404/410/429/5xx,
+/// hard Access Denied, or login redirect).
+pub fn should_reload_challenge(rendered: &Rendered, requested_url: &str) -> bool {
+    if rendered
+        .http_status
+        .is_some_and(|s| matches!(s, 404 | 410 | 429) || s >= 500)
+    {
+        return false;
+    }
+    let landed = rendered.final_url.as_deref().unwrap_or(requested_url);
+    if crate::detect::substance::login_redirect(requested_url, landed) {
+        return false;
+    }
+    let html_low = rendered.html[..rendered.html.len().min(32 * 1024)].to_ascii_lowercase();
+    if html_low.contains("access denied")
+        || html_low.contains("you don't have permission")
+        || html_low.contains("sorry, you have been blocked")
+        || html_low.contains("error 1020")
+    {
+        return false;
+    }
+    if let Some(vendor) = rendered.walled.as_deref() {
+        let v = vendor.to_ascii_lowercase();
+        if matches!(
+            v.as_str(),
+            "cloudflare" | "turnstile" | "js-challenge" | "datadome" | "perimeterx" | "unknown"
+        ) {
+            return true;
+        }
+    }
+    rendered.read_chars < 1500
+        && matches!(
+            crate::detect::walls::detect_dom_smart(rendered.html.as_bytes()),
+            crate::detect::walls::Verdict::Challenge(_)
+        )
 }
 
 /// Read a `bladebro run --json` result.
@@ -141,31 +224,37 @@ pub async fn read(text: &str) -> Result<Rendered, String> {
         .and_then(Value::as_str)
         .ok_or_else(|| "bladebro's answer carried no text".to_string())?;
 
-    let final_url = last_line_after(body, "navigated → ")
+    let mut final_url = last_line_after(body, "navigated → ")
         .filter(|url| url.starts_with("http"))
         .map(str::to_string);
-    let walled = line_after(body, "⚠ blocked: ").map(|vendor| {
-        vendor
-            .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
-            .next()
-            .unwrap_or("unknown")
-            .to_string()
-    });
-    let http_status = line_after(body, "⚠ http: ")
+
+    // Separate pre-wait (`navigate`) from post-wait (`see`) output so a step-1
+    // challenge warning that CLEARED during `wait` never poisons a good render.
+    let see_start = body.rfind("see (");
+    let (pre_see, post_see) = match see_start {
+        Some(pos) => (&body[..pos], &body[pos..]),
+        None => (body, ""),
+    };
+    let post_see_walled = line_after(post_see, "⚠ blocked: ").map(parse_vendor);
+    let pre_see_walled = line_after(pre_see, "⚠ blocked: ").map(parse_vendor);
+    let waited_ok = pre_see.contains("outcome: waited (js)");
+
+    let mut http_status = line_after(post_see, "⚠ http: ")
+        .or_else(|| line_after(pre_see, "⚠ http: "))
         .and_then(|line| line.split_whitespace().next())
         .and_then(|code| code.parse().ok());
-    let raw_read_chars = body
-        .split_once("see (")
-        .and_then(|(_, rest)| rest.split_once(" chars)"))
+
+    let raw_read_chars = post_see
+        .strip_prefix("see (")
+        .and_then(|rest| rest.split_once(" chars)"))
         .and_then(|(count, _)| count.trim().parse().ok())
         .unwrap_or(0);
     // Bladebro's own empty-page notice ("page has no text content (may be a SPA…)")
     // is 118 chars long and gets counted in `see (118 chars):` even when the page
-    // had zero text; treat it honestly as 0 chars.
-    let read_chars = if body
-        .split_once("see (")
-        .is_some_and(|(_, rest)| rest.contains("page has no text content"))
-    {
+    // had zero text; match only the first content line after `see (`, never real
+    // prose that happens to mention the phrase.
+    let see_first_line = post_see.lines().nth(1).map(str::trim).unwrap_or_default();
+    let read_chars = if see_first_line.starts_with("page has no text content") {
         0
     } else {
         raw_read_chars
@@ -173,10 +262,10 @@ pub async fn read(text: &str) -> Result<Rendered, String> {
 
     // Always clean up every artifact Bladebro wrote in this run (including a
     // `see` artifact if both `see` and `eval` spilled), and read the LAST
-    // `full payload:` path (which belongs to the final `eval outerHTML` step).
+    // `full payload:` path (which belongs to the final `eval` step).
     let artifacts = all_payload_paths(body);
     let eval_artifact = artifacts.last().cloned();
-    let html_res: Result<String, String> = match eval_artifact {
+    let eval_res: Result<String, String> = match eval_artifact {
         // A big DOM is not stuffed through the command's stdout: the lane writes
         // it to an artifact and names the file, which donsetch reads directly
         // (the lane's data root is donsetch's own directory).
@@ -198,7 +287,59 @@ pub async fn read(text: &str) -> Result<Rendered, String> {
     for path in artifacts {
         let _ = tokio::fs::remove_file(&path).await;
     }
-    let html = html_res?;
+    let raw_eval = eval_res?;
+    // Unwrap structured SNAPSHOT_JS payload when present, falling back to raw HTML.
+    let html = if raw_eval.starts_with('{')
+        && let Ok(snap) = serde_json::from_str::<Value>(&raw_eval)
+        && let Some(snap_html) = snap.get("html").and_then(Value::as_str)
+    {
+        if let Some(snap_url) = snap
+            .get("url")
+            .and_then(Value::as_str)
+            .filter(|u| u.starts_with("http"))
+        {
+            final_url = Some(snap_url.to_string());
+        }
+        if let Some(snap_status) = snap
+            .get("status")
+            .and_then(Value::as_u64)
+            .and_then(|s| u16::try_from(s).ok())
+            .filter(|&s| s >= 100)
+        {
+            // Post-wait navigation status supersedes stale step-1 status when
+            // the page reloaded/redirected to a 2xx document after clearing a check.
+            if (200..300).contains(&snap_status) || http_status.is_none() {
+                http_status = Some(snap_status);
+            }
+        }
+        snap_html.to_string()
+    } else {
+        raw_eval
+    };
+
+    // If step 1 logged `⚠ blocked:` / `⚠ http: 403|503`, but post-wait `see`
+    // saw NO block, read real content (>= 200 chars), and the live DOM passes
+    // `detect_dom_smart` as ContentOk (not a hard 404/429/500/502/504 error),
+    // the challenge auto-cleared during `wait` — do not reject on stale step-1 logs.
+    let stale_challenge_status = http_status.is_none()
+        || http_status.is_some_and(|s| (200..300).contains(&s) || matches!(s, 403 | 503));
+    let challenge_cleared = post_see_walled.is_none()
+        && (pre_see_walled.is_some()
+            || (waited_ok && http_status.is_some_and(|s| matches!(s, 403 | 503))))
+        && stale_challenge_status
+        && read_chars >= 200
+        && matches!(
+            crate::detect::walls::detect_dom_smart(html.as_bytes()),
+            crate::detect::walls::Verdict::ContentOk
+        );
+    let walled = if challenge_cleared {
+        None
+    } else {
+        post_see_walled.or(pre_see_walled)
+    };
+    if challenge_cleared && http_status.is_some_and(|s| matches!(s, 403 | 503)) {
+        http_status = Some(200);
+    }
 
     if html.len() > RENDER_MAX {
         return Err(format!(
@@ -220,6 +361,14 @@ pub async fn read(text: &str) -> Result<Rendered, String> {
         cookies: Vec::new(),
         harvest_note: String::new(),
     })
+}
+
+fn parse_vendor(vendor: &str) -> String {
+    vendor
+        .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+        .next()
+        .unwrap_or("unknown")
+        .to_string()
 }
 
 /// The rest of the line that follows the first `marker`, trimmed.
@@ -302,8 +451,8 @@ mod tests {
             "a short page must not stop the run"
         );
         assert_eq!(
-            steps[1]["timeout"], 7,
-            "the wait is a tight safety net, not a 20s stall"
+            steps[1]["timeout"], 10,
+            "the wait gives auto-clearing JS/Turnstile challenges up to 10s when budget allows"
         );
         assert_eq!(steps[2]["action"], "see");
         assert_eq!(steps[2]["mode"], "content");
@@ -435,5 +584,67 @@ mod tests {
         assert!(!see_art.exists(), "see artifact must be cleaned up");
         assert!(!eval_art.exists(), "eval artifact must be cleaned up");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleared_step1_cloudflare_challenge_is_accepted_after_wait() {
+        let html = format!(
+            "<html><head><title>Schedule</title></head><body><main><h1>Power Outage Schedule</h1><p>{}</p></main></body></html>",
+            "Group 5.1 power outage schedule details for Lviv region residents. ".repeat(8)
+        );
+        let snap = serde_json::json!({
+            "url": "https://lviv.energy-ua.info/grupa/5-1",
+            "status": 200,
+            "html": html,
+        })
+        .to_string();
+        let text = serde_json::json!({
+            "is_error": false,
+            "ok": true,
+            "text": format!(
+                "step 1: outcome: navigated → https://lviv.energy-ua.info/grupa/5-1\n⚠ http: 403 Forbidden\n⚠ blocked: cloudflare\nstep 2: outcome: waited (js)\nstep 3: see (560 chars):\nPower Outage Schedule\nstep 4: js → result: {}",
+                serde_json::to_string(&snap).unwrap()
+            )
+        })
+        .to_string();
+        let rendered = block_on(read(&text)).unwrap();
+        assert!(
+            rendered.walled.is_none(),
+            "cleared challenge must not stay walled"
+        );
+        assert_eq!(rendered.http_status, Some(200));
+        assert_eq!(rendered.read_chars, 560);
+    }
+
+    #[test]
+    fn should_reload_challenge_targets_transient_challenges_not_hard_refusals() {
+        let cf = Rendered {
+            html: "<html><head><title>Just a moment...</title></head><body><p>Performing security verification</p></body></html>".into(),
+            final_url: Some("https://lviv.energy-ua.info/grupa/5-1".into()),
+            walled: Some("cloudflare".into()),
+            http_status: Some(403),
+            read_chars: 260,
+            elapsed: Duration::ZERO,
+            lane: 0,
+            cold: false,
+            url: "https://lviv.energy-ua.info/grupa/5-1".into(),
+            transcript: Vec::new(),
+            cookies: Vec::new(),
+            harvest_note: String::new(),
+        };
+        assert!(should_reload_challenge(
+            &cf,
+            "https://lviv.energy-ua.info/grupa/5-1"
+        ));
+
+        // Negative: 429 rate limit or hard Access Denied must NOT reload.
+        let rate = Rendered {
+            http_status: Some(429),
+            ..cf
+        };
+        assert!(!should_reload_challenge(
+            &rate,
+            "https://lviv.energy-ua.info/grupa/5-1"
+        ));
     }
 }

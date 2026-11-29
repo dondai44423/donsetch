@@ -202,7 +202,7 @@ pub(crate) fn rank_state(status: &str) -> u8 {
 fn state_word(status: &str) -> &'static str {
     let head = status.split(':').next().unwrap_or(status);
     match head {
-        "ok" | "cached" | "thin" | "answered" => "answered",
+        "ok" | "cached" | "thin" | "degraded" | "answered" => "answered",
         "no-results" | "empty" | "empty-parse" => "empty",
         "off-query" => "off",
         "rested" | "rate-limited" => "rested",
@@ -590,7 +590,7 @@ pub fn render_meta(out: &SearchOutcome) -> Value {
     let answered = out
         .report
         .iter()
-        .filter(|r| matches!(r.status.as_str(), "ok" | "cached" | "thin"))
+        .filter(|r| matches!(r.status.as_str(), "ok" | "cached" | "thin" | "degraded"))
         .count();
     let underfilled = out.results.len() < 3;
     let degraded = out.quality.degraded();

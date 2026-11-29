@@ -156,8 +156,17 @@ pub fn identity_for(
     {
         return Some(chosen);
     }
-    if let Some(first) = donsetch_fetch::identity::first_contact().into_iter().next() {
-        return Some(first);
+    if let Some(chrome) = donsetch_fetch::identity::first_contact()
+        .into_iter()
+        .find(|name| name.starts_with("chrome"))
+    {
+        return Some(chrome);
+    }
+    if let Some(chrome) = donsetch_fetch::identity::names()
+        .into_iter()
+        .find(|name| name.starts_with("chrome"))
+    {
+        return Some(chrome);
     }
     alpn.and_then(identity_of)
 }

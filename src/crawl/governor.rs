@@ -182,6 +182,12 @@ impl Governor {
             return;
         }
         let Some(path) = governor_path() else { return };
+        let file_age = std::fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.elapsed().ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         let Ok(raw) = std::fs::read_to_string(&path) else {
             return;
         };
@@ -201,7 +207,7 @@ impl Governor {
             if n >= GOVERNOR_HOST_CAP {
                 break;
             }
-            if age > GOVERNOR_TTL.as_secs() {
+            if age.saturating_add(file_age) > GOVERNOR_TTL.as_secs() {
                 continue;
             }
             hosts.insert(

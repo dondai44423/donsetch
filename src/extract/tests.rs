@@ -1084,7 +1084,7 @@ fn edge_non_html_passthrough_json() {
     )
     .unwrap();
     assert!(r.markdown.contains("test"));
-    assert_eq!(r.content_kind, ContentKind::Page);
+    assert_eq!(r.content_kind, ContentKind::Json);
 }
 
 #[test]
@@ -1097,6 +1097,7 @@ fn edge_non_html_passthrough_text() {
     )
     .unwrap();
     assert!(r.markdown.contains("Hello, plain text"));
+    assert_eq!(r.content_kind, ContentKind::Text);
 }
 
 #[test]

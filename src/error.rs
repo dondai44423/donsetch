@@ -111,6 +111,12 @@ impl From<std::io::Error> for FetchError {
 /// stack is short and greppable, so classification runs on
 /// that plus the io error chain.
 pub fn classify_handshake_error<E: std::error::Error>(e: &E) -> String {
+    classify_handshake_msg(&e.to_string())
+}
+
+/// String-level variant of [`classify_handshake_error`] used by the v5 fetch
+/// layer when transport errors arrive as formatted wire strings (`tls: ...`).
+pub fn classify_handshake_msg(text: &str) -> String {
     const MANY_IO: [&str; 6] = [
         "ConnectionReset",
         "connection reset by peer",
@@ -119,14 +125,14 @@ pub fn classify_handshake_error<E: std::error::Error>(e: &E) -> String {
         "connection refused",
         "ECONNRESET",
     ];
-    const MANY_EOF: [&str; 5] = [
+    const MANY_EOF: [&str; 6] = [
         "stream closed",
         "UnexpectedEof",
         "unexpected EOF",
+        "unexpected eof",
         "SYSCALL",
         "ECONNRESET",
     ];
-    let text = e.to_string();
     let low = text.to_lowercase();
 
     if MANY_IO.iter().any(|m| text.contains(m)) || low.contains("os error 104") {
@@ -135,7 +141,10 @@ pub fn classify_handshake_error<E: std::error::Error>(e: &E) -> String {
             EGRESS_HINT
         );
     }
-    if MANY_EOF.iter().any(|m| text.contains(m)) || low.contains("os error 54") {
+    if MANY_EOF.iter().any(|m| text.contains(m))
+        || low.contains("unexpected eof")
+        || low.contains("os error 54")
+    {
         return format!(
             "TLS handshake cut short (peer closed the connection). {}",
             EGRESS_HINT
@@ -156,7 +165,7 @@ pub fn classify_handshake_error<E: std::error::Error>(e: &E) -> String {
     {
         return "TLS handshake failed (protocol/cipher negotiation rejected by the peer)".into();
     }
-    text
+    text.to_owned()
 }
 
 /// True when a classified TLS message describes a certificate/trust

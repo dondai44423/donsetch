@@ -3022,7 +3022,9 @@ impl Worker {
             if verdict.class == Class::Content {
                 if self.persist {
                     if let Some(origin) = self.state.origins.get_mut(&host).map(Arc::make_mut) {
-                        origin.route = None;
+                        if origin.route.as_deref() != Some("replay") {
+                            origin.route = None;
+                        }
                     }
                     self.save_state();
                 }
@@ -3797,7 +3799,7 @@ impl Worker {
                 || identity_blind
                 || matches!(
                     verdict.class,
-                    Class::Shell | Class::HttpError | Class::Network
+                    Class::Shell | Class::Empty | Class::HttpError | Class::Network
                 )
             {
                 // An incomplete 2xx that is about to end the encounter still
@@ -4230,6 +4232,7 @@ pub fn class_name(class: Class) -> &'static str {
         Class::WallProgram => "wall_program",
         Class::Shell => "shell",
         Class::Incomplete => "incomplete",
+        Class::Empty => "empty",
         Class::Network => "network",
         Class::HttpError => "http_error",
     }

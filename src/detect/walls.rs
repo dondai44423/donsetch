@@ -33,6 +33,10 @@ pub enum Verdict {
     Paywall,
     /// 404 or content-less page dressed as success.
     SoftNotFound,
+    /// Upstream 5xx server error (transient origin/gateway failure, not a bot wall).
+    ServerError,
+    /// 2xx response with no body or extractable content (e.g. 204 No Content, 0-byte 200).
+    Empty,
 }
 
 /// An already-classified wall with an active human-only widget. Ordinary
@@ -58,10 +62,14 @@ pub fn browser_recovery(
     body: &[u8],
     verdict: Verdict,
 ) -> bool {
-    if matches!(status, 401 | 402 | 404 | 410)
+    if matches!(status, 204 | 205 | 401 | 402 | 404 | 410)
         || matches!(
             verdict,
-            Verdict::AuthWall | Verdict::Paywall | Verdict::SoftNotFound
+            Verdict::AuthWall
+                | Verdict::Paywall
+                | Verdict::SoftNotFound
+                | Verdict::ServerError
+                | Verdict::Empty
         )
     {
         return false;
@@ -322,15 +330,33 @@ pub fn detect(status: u16, headers: &[(String, String)], body: &[u8]) -> Verdict
     let text = String::from_utf8_lossy(scan).to_lowercase();
 
     match status {
+        204 | 205 => return Verdict::Empty,
         401 | 402 => return Verdict::AuthWall,
         404 | 410 => return Verdict::SoftNotFound,
-        403 | 429 | 503 => {
+        403 | 429 => {
             return classify_wall(&text, headers, is_cf, status, true);
         }
+        503 => {
+            let v = classify_wall(&text, headers, is_cf, status, true);
+            // A 503 with explicit vendor/challenge markers stays a bot challenge;
+            // a plain origin 503 with no wall markers is a transient server error.
+            return match v {
+                Verdict::Challenge(_) => v,
+                _ => Verdict::ServerError,
+            };
+        }
+        500..=599 => return Verdict::ServerError,
         _ => {}
     }
 
     if (200..300).contains(&status) {
+        if !cf_mitigated
+            && header(headers, "x-amzn-waf-action").is_none()
+            && header(headers, "sg-captcha").is_none()
+            && body.iter().all(|b| b.is_ascii_whitespace())
+        {
+            return Verdict::Empty;
+        }
         // Binary bodies (PDFs, images, archives) never carry HTML
         // challenge markers : marker-scanning their lossy-decoded
         // bytes is how an arXiv PDF behind Cloudflare ("attention
@@ -553,6 +579,10 @@ pub fn content_gate(body: &[u8]) -> Option<Verdict> {
 /// match counts only on a page that is not a substantive document
 /// (see `interstitial_heading`).
 const INTERSTITIAL_TITLES: &[&str] = &[
+    "sorry, you have been blocked",
+    "sorry, you've been blocked",
+    "sorry, you are blocked",
+    "you have been blocked",
     "you've been blocked by network security",
     "you are blocked by network security",
     "just a moment",
@@ -1124,7 +1154,10 @@ fn classify_wall(
     }
     // Cloudflare
     if is_cf || text.contains("cf-chl") || text.contains("cloudflare") {
-        if text.contains("attention required") {
+        if text.contains("attention required")
+            || text.contains("sorry, you have been blocked")
+            || (text.contains("you have been blocked") && text.contains("unable to access"))
+        {
             return Verdict::Blocked; // CF hard block page
         }
         if text.contains("just a moment")
@@ -1194,11 +1227,14 @@ fn classify_wall(
     }
     // Generic challenge signals on error statuses.
     if status == 403 || status == 503 || status == 429 {
-        if header(headers, "set-cookie").is_some() {
+        if status != 503 && header(headers, "set-cookie").is_some() {
             return Verdict::Challenge(Vendor::Generic); // cookie-warm retry candidate
         }
         if text.contains("captcha") || text.contains("are you a robot") || text.contains("bot") {
             return Verdict::Challenge(Vendor::Generic);
+        }
+        if status == 503 {
+            return Verdict::ServerError;
         }
         return Verdict::Blocked;
     }
@@ -1563,13 +1599,14 @@ mod tests {
     }
 
     #[test]
-    fn detect_500_is_blocked_not_content() {
-        // A 500 status code should NOT be ContentOk : it's a server error.
+    fn detect_500_is_server_error_not_content_or_wall() {
+        // A 500 status code is a transient server error, never ContentOk or a bot wall.
         let body = b"<html><body>500 Internal Server Error</body></html>";
         let v = detect(500, &[], body);
-        assert!(
-            matches!(v, Verdict::Blocked),
-            "got {v:?} : 500 must be Blocked, not ContentOk"
+        assert_eq!(
+            v,
+            Verdict::ServerError,
+            "got {v:?} : 500 must be ServerError"
         );
     }
 
@@ -1585,13 +1622,58 @@ mod tests {
     }
 
     #[test]
-    fn detect_502_is_blocked_not_content() {
-        // A 502 Bad Gateway should NOT be ContentOk.
+    fn detect_502_is_server_error_not_content_or_wall() {
+        // A 502 Bad Gateway is a transient server error, never ContentOk or a bot wall.
         let body = b"<html><body>502 Bad Gateway</body></html>";
         let v = detect(502, &[], body);
+        assert_eq!(
+            v,
+            Verdict::ServerError,
+            "got {v:?} : 502 must be ServerError"
+        );
+    }
+
+    #[test]
+    fn detect_204_and_empty_200_are_empty_not_wall() {
+        assert_eq!(detect(204, &[], b""), Verdict::Empty);
+        assert_eq!(detect(200, &[], b""), Verdict::Empty);
+        assert_eq!(detect(200, &[], b"   \n\t "), Verdict::Empty);
+        // Plain origin 503 with no vendor markers is ServerError; CF 503 stays Challenge.
+        assert_eq!(detect(503, &[], b""), Verdict::ServerError);
+        assert_eq!(
+            detect(
+                503,
+                &[("cf-mitigated".into(), "challenge".into())],
+                b"<html><title>Just a moment...</title></html>"
+            ),
+            Verdict::Challenge(Vendor::Cloudflare)
+        );
+    }
+
+    #[test]
+    fn detect_dom_smart_catches_sorry_you_have_been_blocked() {
+        let cf_block = format!(
+            "<html><head><title>Attention Required! | Cloudflare</title></head>\
+             <body><h1>Sorry, you have been blocked</h1><p>You are unable to access capterra.com. {}</p></body></html>",
+            "Why have I been blocked? This website is using a security service to protect itself. "
+                .repeat(6)
+        );
         assert!(
-            matches!(v, Verdict::Blocked),
-            "got {v:?} : 502 must be Blocked"
+            matches!(
+                detect_dom_smart(cf_block.as_bytes()),
+                Verdict::Challenge(_) | Verdict::Blocked
+            ),
+            "Cloudflare block page with 500+ chars must not pass as ContentOk"
+        );
+        // Even without "Attention Required" in title, H1 "Sorry, you have been blocked" is detected.
+        let generic_block = "<html><head><title>Blocked</title></head>\
+            <body><h1>Sorry, you have been blocked</h1><p>You are unable to access this website right now.</p></body></html>";
+        assert!(
+            matches!(
+                detect_dom_smart(generic_block.as_bytes()),
+                Verdict::Challenge(_) | Verdict::Blocked
+            ),
+            "Sorry, you have been blocked H1 must be detected"
         );
     }
 

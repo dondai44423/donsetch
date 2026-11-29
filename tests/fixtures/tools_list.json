@@ -2,7 +2,7 @@
   "tools": [
     {
       "name": "web_fetch",
-      "description": "Read a page, PDF or feed as markdown, or only the part that answers the question. Text starts with [meta] JSON, then evidence; cite [meta].url. ok:false, content_ok:false or thin:true is unresolved: follow next_action.\nCheapest view first:\n1. Is X there? must_contain: per-term found ×count with sections and excerpts, or not found. unverified = part of the page was unread, so absence proves nothing.\n2. Where is X? focus: matching passages only, best first, under their section path; a miss returns the outline.\n3. Long page: toc (sN ids, sizes), then section=\"sN\".\n4. No view: the page. A cut-off response has next_offset: repeat the call with offset. next_page names a paginated article's next part.\nWalls (login, paywall, bot) fail fast and say which. Sites with a structured source (GitHub, Reddit, Stack Overflow, Wikipedia, registries) come back from it.",
+      "description": "Read a page, PDF or feed as markdown, or only the part needed. Starts with [meta] JSON, then evidence; cite [meta].url. ok:false, content_ok:false or thin:true is unresolved: follow next_action.\nCheapest view first:\n1. must_contain: per-term found ×count, sections, excerpts (unverified = unread part).\n2. focus: matching passages under §sN path; miss returns outline.\n3. Long page: toc (sN ids), then section=\"sN\".\n4. No view: page; use next_offset with offset. next_page + next_page_kind.\nWalls fail fast. Structured sources (GitHub, Reddit, SO, Wiki, registries) auto-used.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -89,6 +89,19 @@
               }
             ],
             "description": "YouTube videos: append timestamped transcript (true for default/English, or lang code like \"es\"). Off by default to save tokens; views search it."
+          },
+          "tier2": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "force",
+              "off"
+            ],
+            "description": "Browser render: auto (wall/shell), force, or off (local only)."
+          },
+          "lang": {
+            "type": "string",
+            "description": "Explicit BCP-47 locale (e.g. \"en-US\", \"de-DE\")."
           },
           "deadline_ms": {
             "type": "integer",

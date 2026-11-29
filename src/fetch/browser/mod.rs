@@ -114,7 +114,10 @@ impl Tier2 {
             None => LaneWarmth::Cold,
             Some(stamp) => {
                 let idle = now().saturating_sub(stamp);
-                if idle + 5 < self.idle_secs() && self.lane_socket_alive(id) {
+                let limit = self.idle_secs();
+                // idle_secs == 0 means keep the lane alive for the process lifetime.
+                let within_window = limit == 0 || idle + 5 < limit;
+                if within_window && self.lane_socket_alive(id) {
                     LaneWarmth::Warm
                 } else {
                     LaneWarmth::Idle
@@ -172,7 +175,9 @@ impl Tier2 {
     /// answer inside it is killed and reported, never left running.
     pub async fn render(&self, url: &str, budget: Duration) -> Result<Rendered, String> {
         let started = Instant::now();
-        let lease = self.pool.lease().await;
+        let Ok(lease) = tokio::time::timeout(budget, self.pool.lease()).await else {
+            return Err("caller deadline exhausted waiting for a free browser lane".into());
+        };
         let cold = self.launch_ms(lease.id()) > 0;
         // Harvest rides along: the browser is already running for this render, and
         // the wire the page's own program uses only exists now. Fast path for a
@@ -220,11 +225,14 @@ impl Tier2 {
             ));
         }
         let page = render::page_budget(remaining);
-        let norm_req = url.trim_end_matches('/');
-        let force_reload = self
-            .pool
-            .last_url(lease.id())
-            .is_some_and(|prev| prev.trim_end_matches('/') == norm_req);
+        let norm_req = url.split('#').next().unwrap_or(url).trim_end_matches('/');
+        let force_reload = self.pool.last_url(lease.id()).is_some_and(|prev| {
+            prev.split('#')
+                .next()
+                .unwrap_or(&prev)
+                .trim_end_matches('/')
+                == norm_req
+        });
         let plan = render::plan(url, page, force_reload);
         // The command must not outlive the caller's deadline: a lane that cannot
         // start inside the budget is a wall reported on time, not a read that
@@ -242,6 +250,9 @@ impl Tier2 {
         {
             Ok(raw) => raw,
             Err(error) => {
+                // Clear last_url so a subsequent retry of this URL forces a
+                // fresh navigation instead of hitting Bladebro's `already here`.
+                self.pool.set_last_url(lease.id(), None);
                 if let Some(sensor) = sensor {
                     let _ = sensor.finish(Vec::new()).await;
                 }
@@ -249,7 +260,43 @@ impl Tier2 {
             }
         };
         let text = String::from_utf8_lossy(&raw).into_owned();
-        let mut rendered = render::read(&text).await?;
+        let mut rendered = match render::read(&text).await {
+            Ok(r) => r,
+            Err(error) => {
+                self.pool.set_last_url(lease.id(), None);
+                if let Some(sensor) = sensor {
+                    let _ = sensor.finish(Vec::new()).await;
+                }
+                return Err(error);
+            }
+        };
+        // G2: if pass 1 landed on a transient JS/Turnstile challenge and enough
+        // budget remains, do ONE reload on the same warm lane (preserving any
+        // clearance cookies minted on pass 1, never clicking/typing/solving).
+        let post_pass1_left = budget.saturating_sub(started.elapsed());
+        if post_pass1_left >= Duration::from_secs(7)
+            && render::should_reload_challenge(&rendered, url)
+        {
+            let retry_plan = render::reload_plan(render::page_budget(post_pass1_left));
+            if let Ok(retry_raw) = self
+                .pool
+                .run_with_stdin(
+                    &lease,
+                    &["run", "-", "--json"],
+                    Some(retry_plan.as_bytes()),
+                    post_pass1_left,
+                )
+                .await
+            {
+                let retry_text = String::from_utf8_lossy(&retry_raw);
+                if let Ok(retried) = render::read(&retry_text).await
+                    && (retried.read_chars > rendered.read_chars
+                        || (retried.walled.is_none() && rendered.walled.is_some()))
+                {
+                    rendered = retried;
+                }
+            }
+        }
         let landed = rendered
             .final_url
             .clone()
@@ -300,16 +347,16 @@ impl Tier2 {
 
     /// Start a lane's browser without rendering anything, so the next escalation
     /// is warm. Used by `donsetch browser warm`.
-    pub async fn warm(&self) {
+    pub async fn warm(&self) -> Result<(), String> {
         let lease = self.pool.lease().await;
-        let _ = self
-            .pool
+        self.pool
             .run(
                 &lease,
                 &["nav", "about:blank", "--json"],
                 Duration::from_secs(60),
             )
-            .await;
+            .await
+            .map(|_| ())
     }
 
     /// The installed binary's version, probed once.
@@ -527,11 +574,13 @@ pub fn stop_lanes_blocking() -> usize {
 }
 
 /// `donsetch browser reset`: shut every lane down and delete its data (profile,
-/// cookies, artifacts, mined state).
+/// cookies, artifacts, mined state). Stops all existing lane dirs (`0..4`) even
+/// when `browser.tier == Off` or `browser.lanes` was lowered.
 pub async fn reset() {
     if let Some(tier) = tier() {
         tier.shutdown(true).await;
     }
+    let _ = tokio::task::spawn_blocking(stop_lanes_blocking).await;
     let _ = tokio::fs::remove_dir_all(root()).await;
 }
 

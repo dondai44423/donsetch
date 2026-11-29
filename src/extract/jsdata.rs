@@ -997,7 +997,7 @@ fn score_string(s: &str, path: &str) -> (f32, bool) {
     if !t.contains(char::is_whitespace) && t.is_ascii() && machine_token(t) {
         return (0.0, false);
     }
-    let letters: usize = t.chars().filter(|c| c.is_ascii_alphabetic()).count();
+    let letters: usize = t.chars().filter(|c| c.is_alphabetic()).count();
     let tot: usize = t.chars().count();
     if letters == 0 || (letters as f32 / tot.max(1) as f32) < 0.25 {
         return (0.0, false); // numeric/emoji/data
@@ -1271,15 +1271,21 @@ fn extract_site(url: &str) -> Option<String> {
 }
 
 fn guess_lang(md: &str) -> String {
-    // Light heuristic: if it contains CJK, say so; else "en".
-    if md.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) {
-        "zh".into()
-    } else if md.chars().any(|c| ('\u{ac00}'..='\u{d7af}').contains(&c)) {
-        "ko".into()
-    } else if md.chars().any(|c| ('\u{3040}'..='\u{30ff}').contains(&c)) {
+    let info = super::language::detect_from_text(md);
+    // Check Kana before Han so Japanese text containing kanji isn't mislabeled "zh".
+    if info.scripts.contains(&super::language::Script::Kana) {
         "ja".into()
-    } else {
+    } else if info.script == super::language::Script::Hangul {
+        "ko".into()
+    } else if info.script == super::language::Script::Han {
+        "zh".into()
+    } else if matches!(
+        info.script,
+        super::language::Script::Latin | super::language::Script::Other
+    ) {
         "en".into()
+    } else {
+        "unknown".into()
     }
 }
 

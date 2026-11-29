@@ -226,9 +226,21 @@ fn query_tokens(query: &str) -> Vec<String> {
 pub fn official_domains(query: &str) -> Vec<&'static str> {
     let toks = query_tokens(query);
     let has = |t: &str| toks.iter().any(|q| q == t);
+    let non_tech = super::intent::has_non_tech_context(query);
     let mut out = Vec::new();
     for (entry_tokens, domains) in OFFICIAL {
         if entry_tokens.iter().all(|t| has(t)) {
+            // Do not hijack everyday/gaming queries for polysemous single-word
+            // homonyms (e.g. "remove rust from cast iron", "rust wipe schedule").
+            if non_tech
+                && entry_tokens.len() == 1
+                && matches!(
+                    entry_tokens[0],
+                    "rust" | "python" | "java" | "ruby" | "swift" | "go" | "dart" | "crystal"
+                )
+            {
+                continue;
+            }
             out.extend_from_slice(domains);
         }
     }

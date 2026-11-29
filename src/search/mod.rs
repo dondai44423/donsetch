@@ -1061,7 +1061,9 @@ impl Searcher {
     }
 
     pub fn byok_cache_put_with_lang(&self, query: &str, out: &SearchOutcome, lang: Option<&Lang>) {
-        if out.results.is_empty() {
+        if out.results.is_empty()
+            || (out.quality.single_provider && out.quality.confidence == quality::Confidence::Low)
+        {
             return;
         }
         let key = byok_cache_key(query, out.intent, lang);
@@ -1827,9 +1829,11 @@ impl Searcher {
             let engine = live
                 .iter()
                 .find(|e| **e == "yahoo")
-                .or_else(|| live.iter().find(|e| matches!(**e, "bing" | "ddg_html")))
-                .copied()
-                .or_else(|| live.contains(&"ddg").then_some("ddg_html"));
+                .or_else(|| {
+                    live.iter()
+                        .find(|e| matches!(**e, "bing" | "ddg" | "ddg_html"))
+                })
+                .copied();
             if let Some(engine) = engine
                 && let Some(scoped) = authority::official_queries(&compiled).into_iter().next()
                 && let Some(assignment) = assignments.iter_mut().find(|(name, _)| name == engine)
@@ -3023,6 +3027,7 @@ mod tests {
                     agreement: 2,
                     junk_ratio: 0.0,
                     coverage: 1.0,
+                    single_provider: false,
                 },
             ),
         );

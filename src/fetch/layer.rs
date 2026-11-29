@@ -33,6 +33,50 @@ tokio::task_local! {
     /// encounter plans inside it: it starts no attempt that cannot finish and
     /// ends on the best answer it has, instead of being cut off mid-search.
     pub static CALLER_DEADLINE: Instant;
+    /// Optional explicit BCP-47 locale override for the current fetch call
+    /// (from `web_fetch(..., lang=...)`), superseding `[persona] locale`.
+    pub static CALLER_LANG: Option<String>;
+}
+
+/// Format a BCP-47 language/locale tag (e.g. `en-US`, `de-DE`, `fr`) into a
+/// coherent HTTP `Accept-Language` header value. Values that already carry `,`
+/// or `;` are preserved as-is.
+pub(crate) fn format_accept_language(raw: &str) -> Option<String> {
+    let tag = raw.trim().replace('_', "-");
+    if tag.is_empty() {
+        return None;
+    }
+    if tag.contains(',') || tag.contains(';') {
+        return Some(tag);
+    }
+    let primary = tag.split('-').next().unwrap_or(&tag);
+    if primary.eq_ignore_ascii_case(&tag) {
+        if primary.eq_ignore_ascii_case("en") {
+            Some("en-US,en;q=0.9".to_string())
+        } else {
+            Some(format!("{primary},en;q=0.8"))
+        }
+    } else if primary.eq_ignore_ascii_case("en") {
+        Some(format!("{tag},en;q=0.9"))
+    } else {
+        Some(format!("{tag},{primary};q=0.9,en;q=0.8"))
+    }
+}
+
+/// Active locale override for the current task (explicit per-call `lang` first,
+/// else `[persona] locale` from config when non-empty).
+pub(crate) fn active_locale() -> Option<String> {
+    if let Ok(Some(lang)) = CALLER_LANG.try_with(Clone::clone) {
+        let trimmed = lang.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    let configured = crate::config::cfg().persona.locale.trim();
+    if !configured.is_empty() {
+        return Some(configured.to_string());
+    }
+    None
 }
 
 /// The longest deadline a caller can set (`deadline_ms` is clamped to it). A
@@ -355,8 +399,18 @@ impl LayerFetcher {
     }
 
     /// True when the session holds a mined request contract matching `(host, url)`.
+    /// Also checks apex/www sibling host so contracts mined after an apex->www
+    /// redirect are still found before `tier2_first` fires the browser.
     pub fn has_contract_for(&self, host: &str, url: &str) -> bool {
-        self.session.has_contract_for(host, url)
+        if self.session.has_contract_for(host, url) {
+            return true;
+        }
+        if let Some(apex) = host.strip_prefix("www.") {
+            self.session.has_contract_for(apex, url)
+        } else {
+            let www = format!("www.{host}");
+            self.session.has_contract_for(&www, url)
+        }
     }
 
     /// Clear all cookies and mined replay contracts for `host` (persisted).
@@ -719,21 +773,24 @@ fn hop_guard(
 }
 
 /// A link-initiated navigation's `referer` (Chrome's default
-/// `strict-origin-when-cross-origin`) and its `sec-fetch-site`.
+/// `strict-origin-when-cross-origin`), `sec-fetch-site`, and any explicit
+/// `Accept-Language` override from per-call `lang` or `[persona] locale`.
 fn navigation_headers(referer: Option<&str>, target: &str) -> Vec<(String, String)> {
-    let Some(referer) = referer else {
-        return Vec::new();
-    };
-    vec![
-        (
+    let mut headers = Vec::new();
+    if let Some(referer) = referer {
+        headers.push((
             "referer".into(),
             crate::fetch::client::referer_value(referer, target),
-        ),
-        (
+        ));
+        headers.push((
             "sec-fetch-site".into(),
             crate::fetch::client::fetch_site(referer, target).into(),
-        ),
-    ]
+        ));
+    }
+    if let Some(al) = active_locale().as_deref().and_then(format_accept_language) {
+        headers.push(("accept-language".into(), al));
+    }
+    headers
 }
 
 /// A failure's typed error: the refusal the hop guard recorded, or the class
@@ -764,7 +821,7 @@ fn map_error(raw: String) -> FetchError {
             Some(received) => FetchError::SlowTransfer(received),
             None => FetchError::Timeout,
         },
-        "tls" => FetchError::Tls(detail.to_owned()),
+        "tls" => FetchError::Tls(crate::error::classify_handshake_msg(detail)),
         "connect" => FetchError::Io(std::io::Error::other(detail.to_owned())),
         "proxy" => {
             // A proxy demanding credentials keeps the auth-fail shape the
@@ -930,6 +987,9 @@ fn verdict_for(
     detected: Verdict,
 ) -> Verdict {
     match (class, detected) {
+        (donsetch_fetch::Class::Empty, _) => Verdict::Empty,
+        (_, Verdict::Empty) => Verdict::Empty,
+        (_, Verdict::ServerError) => Verdict::ServerError,
         (donsetch_fetch::Class::Content, Verdict::Challenge(_) | Verdict::Blocked) => {
             Verdict::ContentOk
         }

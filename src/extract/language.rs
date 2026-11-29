@@ -169,12 +169,32 @@ pub fn detect_from_text(text: &str) -> LanguageInfo {
     }
 }
 
-/// Detect language from an HTML document. Checks
-/// `<html lang>`, `<meta http-equiv=content-language>`,
-/// then falls back to script analysis of text content.
+/// Detect language from an HTML document. Checks content-level `lang`,
+/// `<html lang>`, `<meta http-equiv=content-language>`, and cross-checks
+/// boilerplate `<html lang="en">` against the observed dominant script so an
+/// Arabic/CJK/Cyrillic page inside an English template wrapper does not falsely
+/// claim `"en"`.
 pub fn detect(doc: &Html) -> LanguageInfo {
     let mut info = script_analysis(doc);
+    let non_latin_dominant = !matches!(info.script, Script::Latin | Script::Other);
+    if let Some(lang) = content_lang(doc) {
+        info.code = lang;
+        info.source = Some("content_lang");
+        return info;
+    }
     if let Some(lang) = html_lang(doc) {
+        // Boilerplate `<html lang="en">` on a page whose dominant visible
+        // script is non-Latin (e.g. Arabic-first multilingual page) is a stale
+        // template default, not English content.
+        if lang == "en" && non_latin_dominant {
+            if let Some(meta_lang) = meta_content_language(doc)
+                && meta_lang != "en"
+            {
+                info.code = meta_lang;
+                info.source = Some("meta");
+            }
+            return info;
+        }
         info.code = lang;
         info.source = Some("html_lang");
     } else if let Some(lang) = meta_content_language(doc) {
@@ -182,6 +202,28 @@ pub fn detect(doc: &Html) -> LanguageInfo {
         info.source = Some("meta");
     }
     info
+}
+
+/// Element-level `lang` on the primary content container (`main`, `article`,
+/// `body`, or first `div[dir='rtl'][lang]`) when it overrides a generic wrapper.
+fn content_lang(doc: &Html) -> Option<String> {
+    for selector in &[
+        "main[lang]",
+        "article[lang]",
+        "body[lang]",
+        "div[dir='rtl'][lang]",
+    ] {
+        if let Ok(sel) = scraper::Selector::parse(selector)
+            && let Some(el) = doc.select(&sel).next()
+            && let Some(lang) = el.value().attr("lang")
+        {
+            let code = normalize_lang(lang);
+            if !code.is_empty() && code != "und" {
+                return Some(code);
+            }
+        }
+    }
+    None
 }
 
 fn html_lang(doc: &Html) -> Option<String> {
@@ -258,12 +300,18 @@ fn script_analysis(doc: &Html) -> LanguageInfo {
 /// Normalize a raw lang attribute to a short BCP-47 code.
 /// "en-US" → "en", "zh-Hant" → "zh", "ja-JP" → "ja".
 fn normalize_lang(raw: &str) -> String {
-    let raw = raw.trim().to_lowercase();
-    if raw.is_empty() {
+    // Handle comma- or semicolon-separated lists (e.g. `content="ar, en"`).
+    let first = raw
+        .split([',', ';'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    if first.is_empty() {
         return String::new();
     }
     // Take the primary subtag.
-    let primary = raw.split(['-', '_']).next().unwrap_or("");
+    let primary = first.split(['-', '_']).next().unwrap_or("");
     if primary.is_empty() {
         return String::new();
     }
@@ -462,5 +510,24 @@ mod tests {
         assert_eq!(char_script('я'), Script::Cyrillic);
         assert_eq!(char_script(' '), Script::Other);
         assert_eq!(char_script('1'), Script::Latin);
+    }
+
+    #[test]
+    fn stale_html_lang_en_does_not_override_dominant_arabic_and_comma_meta_parses() {
+        let arabic_in_en_wrapper = parse(
+            r#"<html lang="en"><body><p>هذا نص عربي طويل يظهر داخل صفحة متعددة اللغات بدون إعلان لغة صحيح</p></body></html>"#,
+        );
+        let info = detect(&arabic_in_en_wrapper);
+        assert_eq!(info.script, Script::Arabic);
+        assert_ne!(info.code, "en", "dominant Arabic must not report lang=en");
+
+        let with_body_lang =
+            parse(r#"<html lang="en"><body lang="ar"><p>هذا نص عربي طويل</p></body></html>"#);
+        assert_eq!(detect(&with_body_lang).code, "ar");
+
+        let comma_meta = parse(
+            r#"<html><head><meta http-equiv="content-language" content="ar, en"></head><body><p>مرحبا</p></body></html>"#,
+        );
+        assert_eq!(detect(&comma_meta).code, "ar");
     }
 }

@@ -247,11 +247,24 @@ impl Pool {
             .env("BLADE_IDLE_TIMEOUT", self.cfg.idle_secs.to_string())
             .env("BLADE_CMD_TIMEOUT", timeout.as_secs().max(5).to_string())
             // A host that hands these to donsetch must not reshape a lane: the
-            // lane's root, lane, profile and freshness are donsetch's to choose.
+            // lane's root, lane, profile, proxy and freshness are donsetch's to choose.
             .env_remove("BLADE_FRESH")
             .env_remove("BLADE_PROFILE_DIR")
             .env_remove("BLADE_LANE")
             .env_remove("BLADE_INCOGNITO")
+            .env_remove("BLADE_PROXY")
+            .env_remove("BLADE_LOCALE")
+            .env_remove("BLADE_TZ");
+        // Apply explicit per-call `lang` or `[persona] locale` / `[persona] timezone`
+        // when configured so Bladebro keeps Accept-Language, Emulation locale, and navigator aligned.
+        let persona = &crate::config::cfg().persona;
+        if let Some(locale) = crate::fetch::layer::active_locale() {
+            command.env("BLADE_LOCALE", locale);
+        }
+        if !persona.timezone.trim().is_empty() {
+            command.env("BLADE_TZ", persona.timezone.trim());
+        }
+        command
             .stdin(if stdin_bytes.is_some() {
                 std::process::Stdio::piped()
             } else {
@@ -319,16 +332,17 @@ impl Pool {
         if !home.is_dir() {
             return;
         }
-        let _ = tokio::process::Command::new(&self.cfg.binary)
-            .arg("stop")
+        let mut cmd = tokio::process::Command::new(&self.cfg.binary);
+        cmd.arg("stop")
             .env("BLADE_HOME", &home)
             .env("BLADE_NO_UPDATE_CHECK", "1")
             .env("BLADE_PLAIN", "1")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .status()
-            .await;
+            .kill_on_drop(true);
+        let _ = tokio::time::timeout(Duration::from_secs(10), cmd.status()).await;
+        let _ = tokio::fs::remove_file(home.join(STAMP)).await;
     }
 
     /// Every lane: stop its browser, and (with `wipe`) delete its data root.
@@ -353,14 +367,14 @@ impl Pool {
         if self.cfg.seed == SeedMode::Fresh {
             return Ok(());
         }
-        let profile_missing = !home.join("profile").is_dir();
-        let warmed_missing = !home.join(".warmed").is_file();
-        if !profile_missing && !warmed_missing {
-            return Ok(());
-        }
         let Some(src_home) = seasoned_home() else {
             return Ok(());
         };
+        let profile_missing = !home.join("profile").is_dir();
+        let warmed_missing = !home.join(".warmed").is_file() && src_home.join(".warmed").is_file();
+        if !profile_missing && !warmed_missing {
+            return Ok(());
+        }
         let dst_home = home.to_path_buf();
         tokio::task::spawn_blocking(move || seed_lane_home(&src_home, &dst_home))
             .await

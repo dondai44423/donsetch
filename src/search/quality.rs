@@ -41,13 +41,53 @@ pub struct Assessment {
     pub agreement: usize,
     pub junk_ratio: f64,
     pub coverage: f64,
+    /// True when produced by a single explicitly-configured BYOK provider
+    /// (where `families == 1` is by design, not a multi-engine failure).
+    #[serde(default)]
+    pub single_provider: bool,
 }
 
 impl Assessment {
     pub fn degraded(self) -> bool {
+        if self.single_provider {
+            return self.confidence == Confidence::Low || self.junk_ratio > 0.34;
+        }
         // Tolerate 1 discarded off-query lane out of 3+ attempted (<= 0.34)
         // when at least two independent families answered cleanly.
         self.confidence == Confidence::Low || self.families < 2 || self.junk_ratio > 0.34
+    }
+}
+
+/// Judge a single-provider BYOK answer honestly: one answering provider is by
+/// design, so healthy coverage is not flagged `degraded: true`. Only an actual
+/// provider degradation, empty set, or low query coverage marks it degraded.
+pub(crate) fn assess_byok(
+    query: &str,
+    results: &[super::rank::Merged],
+    provider_degraded: bool,
+) -> Assessment {
+    let facts = QueryFacts::new(query);
+    let coverage = results
+        .iter()
+        .take(3)
+        .map(|r| facts.coverage(&format!("{} {} {}", r.title, r.snippet, r.url)))
+        .sum::<f64>()
+        / results.len().clamp(1, 3) as f64;
+    let junk_ratio = if provider_degraded { 0.5 } else { 0.0 };
+    let confidence = if results.is_empty() || coverage < 0.15 {
+        Confidence::Low
+    } else if !provider_degraded && coverage >= 0.35 {
+        Confidence::High
+    } else {
+        Confidence::Medium
+    };
+    Assessment {
+        confidence,
+        families: usize::from(!results.is_empty()),
+        agreement: usize::from(!results.is_empty()),
+        junk_ratio,
+        coverage,
+        single_provider: true,
     }
 }
 
@@ -111,6 +151,7 @@ pub(crate) fn assess(
         agreement,
         junk_ratio,
         coverage,
+        single_provider: false,
     }
 }
 

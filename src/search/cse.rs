@@ -295,11 +295,17 @@ pub(super) async fn task(
         }
         requests += 1;
         let url = search_url(&query, &token, context.lang.as_ref());
+        let extra_headers: Vec<(String, String)> = context
+            .lang
+            .as_ref()
+            .and_then(|l| crate::fetch::layer::format_accept_language(&l.tag()))
+            .map(|al| vec![("accept-language".to_string(), al)])
+            .unwrap_or_default();
         let out = context
             .fetcher
             .fetch_once_via(
                 &url,
-                &[],
+                &extra_headers,
                 proxy.as_ref(),
                 false,
                 Some("https://cse.google.com/"),

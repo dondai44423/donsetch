@@ -94,7 +94,8 @@ pub async fn search(
         .map(|arr| {
             arr.iter()
                 .take(max)
-                .filter_map(|r| {
+                .enumerate()
+                .filter_map(|(pos, r)| {
                     let title = r
                         .get("title")
                         .and_then(Value::as_str)
@@ -128,7 +129,7 @@ pub async fn search(
                         .filter(|s| !s.is_empty() && s.len() <= 32)
                         .map(str::to_string);
                     // Score by position: 1st result = 1.0, decay.
-                    let score = 1.0 / (arr.iter().position(|x| x == r).unwrap_or(0) as f32 + 1.0);
+                    let score = 1.0 / (pos as f32 + 1.0);
                     Some(SearchHit {
                         title,
                         url,

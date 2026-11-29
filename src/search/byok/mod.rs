@@ -513,7 +513,8 @@ impl ByokSearcher {
                     }
                     let mut hits = outcome.hits;
                     resolve_redirect_hits(&mut hits).await;
-                    let results = to_merged(hits, &provider, max);
+                    let mut results = to_merged(hits, &provider, max);
+                    super::coverage::postprocess_byok(query, &mut results);
                     let mut report = std::mem::take(&mut walk);
                     report.push(EngineReport {
                         cache_age_ms: None,
@@ -529,8 +530,7 @@ impl ByokSearcher {
                         egress: "byok".into(),
                         requests: 0,
                     });
-                    let quality =
-                        super::quality::assess(query, &results, &report, &Default::default());
+                    let quality = super::quality::assess_byok(query, &results, outcome.degraded);
                     return Ok(SearchOutcome {
                         results,
                         intent,

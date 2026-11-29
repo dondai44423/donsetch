@@ -52,10 +52,11 @@ pub fn content_hash(text: &str) -> Option<u64> {
 
 /// Judge a rendered page.
 pub async fn judge(rendered: &Rendered, url: &str) -> Judgement {
-    // The lane's own report first: it sees the page as a browser. An explicit
-    // HTTP block / rate-limit status (401/403/429/503) is never content, even
-    // when the error body has visible text (live case: Chewy 429 rate-limit).
-    let http_blocked = matches!(rendered.http_status, Some(401 | 403 | 429 | 503));
+    // The lane's own report first: it sees the page as a browser. Any HTTP
+    // error status (>= 400: 400/401/403/404/429/500/502/503/504) is never
+    // content, even when the error body has visible text (live cases: Chewy
+    // 429 rate-limit, origin 502 Bad Gateway pages).
+    let http_blocked = rendered.http_status.is_some_and(|s| s >= 400);
     let lane_says_content = rendered.walled.is_none() && !http_blocked && rendered.read_chars > 0;
     if !lane_says_content {
         return Judgement {
@@ -227,5 +228,20 @@ mod tests {
             !judged.cacheable,
             "a login redirect must never be stored in the render cache"
         );
+    }
+
+    #[test]
+    fn http_5xx_and_404_error_pages_are_never_accepted_or_cached() {
+        for status in [400, 404, 500, 502, 503, 504] {
+            let mut page = rendered(
+                "<html><body><h1>502 Bad Gateway</h1><p>The upstream server failed to respond.</p></body></html>",
+                64,
+                None,
+            );
+            page.http_status = Some(status);
+            let judged = block_on(judge(&page, "https://a.test/x"));
+            assert!(!judged.ok, "HTTP {status} must never pass judge as ok");
+            assert!(!judged.cacheable, "HTTP {status} must never be cached");
+        }
     }
 }

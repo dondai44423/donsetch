@@ -29,7 +29,11 @@ Returns clean Markdown (or a requested slice) across HTML, PDFs, feeds, JSON, pl
 | `since_last` | `--since-last` | Diff against the previous stored read (standalone view; returns full page on first read) |
 | `image_text` | `--image-text` | OCR up to 4 content images (`ocr` build required) |
 | `transcript` | `--transcript` / `--transcript=<lang>` | YouTube videos: fetch and append timestamped transcript (`true` for default/English, or BCP-47 code like `es`); off by default to save tokens, searchable by `focus`, `must_contain`, and `section` |
+| `tier2` | `--tier2` | Per-call browser render control: `auto` (default, escalate only on wall/shell), `force` (render directly in the owned browser), or `off` (stay strictly local HTTP/V8) |
+| `lang` | `--lang` | Explicit BCP-47 locale (e.g. `en-US`, `de-DE`) for `Accept-Language` and Tier-2 browser locale emulation (overrides `[persona] locale` for this call) |
 | `deadline_ms` | `--deadline-ms` | Hard call budget: 500–600,000 ms (per URL in batches) |
+
+- **Robots policy:** `web_fetch` is direct single-URL retrieval and does not fetch or enforce `robots.txt` (unlike `web_crawl`, which enforces `robots.txt` by default via `respect_robots: true`); configure `[rules.url]` for operator-level URL allow/deny policy.
 
 - **Mutually exclusive views:** `must_contain`, `focus`, `toc`, and `since_last` cannot combine with one another (`section` narrows `must_contain`, `focus`, or full reads; `offset` paginates full/section reads).
 - **PDFs:** detected by `Content-Type` or `%PDF` magic bytes; fuses PDFium glyphs + pixels for layout, tables, and AcroForms, running PP-OCR on scanned/corrupt regions with explicit uncertainty markers. OCR ONNX sessions bound intra-op threads (`[fetch] ocr_threads`, default auto capped at 4) and unload after idle (`[fetch] ocr_idle_secs`, default 120 s) so long-lived MCP daemons return to baseline memory and threads.

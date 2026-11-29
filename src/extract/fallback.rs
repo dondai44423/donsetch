@@ -146,6 +146,30 @@ fn heading_level(tag: &str) -> Option<usize> {
 /// panic=abort turns into a one-request remote abort.
 const MAX_DEPTH: usize = 300;
 
+fn is_hidden_fallback_el(e: &scraper::node::Element) -> bool {
+    if e.attr("hidden").is_some() || e.attr("aria-hidden") == Some("true") {
+        return true;
+    }
+    if let Some(style) = e.attr("style") {
+        let compact: String = style
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if compact.contains("display:none") || compact.contains("visibility:hidden") {
+            return true;
+        }
+    }
+    if let Some(class) = e.attr("class")
+        && class
+            .split_whitespace()
+            .any(|c| matches!(c, "sr-only" | "visually-hidden" | "screen-reader-text"))
+    {
+        return true;
+    }
+    false
+}
+
 fn collect_fallback_text(
     el: scraper::ElementRef,
     paragraphs: &mut Vec<String>,
@@ -168,7 +192,7 @@ fn collect_fallback_text(
             }
             Node::Element(e) => {
                 let name = e.name();
-                if SKIP_FALLBACK_TAGS.contains(&name) {
+                if SKIP_FALLBACK_TAGS.contains(&name) || is_hidden_fallback_el(e) {
                     continue;
                 }
                 let Some(child_el) = scraper::ElementRef::wrap(child) else {

@@ -148,6 +148,10 @@ pub fn render(meta: &Meta, url: &str, kept: &[&Block], opts: &super::ExtractOpti
     // opens its own section is the section's content: a repeat
     // there is structure, never boilerplate.
     let mut prev_heading = false;
+    // Track a standalone "By" / "By:" lead-in paragraph so a split author link
+    // right after it (e.g. WSJ's `By \n\n [Author Name]`) merges into
+    // `By Author Name` instead of having the short linked name dropped.
+    let mut pending_byline_lead = false;
     // Section markers, spliced at their recorded positions.
     let mut markers = omitted.iter().peekable();
     for (idx, block) in kept.iter().enumerate() {
@@ -158,6 +162,9 @@ pub fn render(meta: &Meta, url: &str, kept: &[&Block], opts: &super::ExtractOpti
             out.push_str(marker);
             out.push_str("\n\n");
             markers.next();
+        }
+        if pending_byline_lead && !matches!(block, Block::Para { .. }) {
+            pending_byline_lead = false;
         }
         match block {
             Block::Heading { level, text, .. } => {
@@ -179,6 +186,27 @@ pub fn render(meta: &Meta, url: &str, kept: &[&Block], opts: &super::ExtractOpti
             Block::Para {
                 md, link_density, ..
             } => {
+                let trimmed_md = md.trim();
+                if trimmed_md.eq_ignore_ascii_case("by") || trimmed_md.eq_ignore_ascii_case("by:") {
+                    pending_byline_lead = true;
+                    continue;
+                }
+                if pending_byline_lead {
+                    pending_byline_lead = false;
+                    // Merge a split author line (even if short & linked) with the held "By".
+                    if !trimmed_md.is_empty()
+                        && trimmed_md.len() <= 80
+                        && !trimmed_md.contains('\n')
+                    {
+                        out.push_str("By ");
+                        out.push_str(trimmed_md);
+                        out.push_str("\n\n");
+                        last_path = block.path().to_vec();
+                        last_was_heading = false;
+                        prev_heading = false;
+                        continue;
+                    }
+                }
                 // Bare-link / one-word lines: pure noise.
                 if md.len() < 25 && *link_density > 0.9 {
                     continue;

@@ -234,12 +234,19 @@ pub(super) async fn engine_task_with_budget(
     if !allowance.take(&engine) {
         return (label, Err(("budget-skipped".into(), egress_id, true)));
     }
+    let extra_headers: Vec<(String, String)> = lang
+        .as_ref()
+        .and_then(|l| crate::fetch::layer::format_accept_language(&l.tag()))
+        .map(|al| vec![("accept-language".to_string(), al)])
+        .unwrap_or_default();
     let mut request_count = 1;
     let mut out = match tokio::time::timeout_at(deadline, async {
         if let Some(ua) = google_ua {
             fetcher.fetch_once_via_user_agent(&url, lane, ua).await
         } else {
-            fetcher.fetch_once_via(&url, &[], lane, false, None).await
+            fetcher
+                .fetch_once_via(&url, &extra_headers, lane, false, None)
+                .await
         }
     })
     .await
@@ -353,6 +360,8 @@ pub(super) async fn engine_task_with_budget(
                 Verdict::AuthWall => "blocked:login".to_string(),
                 Verdict::Paywall => "blocked:paywall".to_string(),
                 Verdict::SoftNotFound => "no-results".to_string(),
+                Verdict::Empty => "empty".to_string(),
+                Verdict::ServerError => format!("http:{}", out.status),
                 Verdict::Blocked | Verdict::ContentOk => format!("blocked:{}", out.status),
             }
         };

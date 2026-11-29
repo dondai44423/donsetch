@@ -1213,6 +1213,9 @@ impl GhostState {
             {
                 affected.push(host.clone());
                 profile.browser = crate::fetch::browser::policy::BrowserMemory::default();
+                profile.wall_fail_streak = 0;
+                profile.last_wall_fail = 0;
+                profile.needs_tier2 = false;
                 self.dirty_profiles.insert(host.clone());
             }
         }

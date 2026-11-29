@@ -62,8 +62,13 @@ pub fn metadata(doc: &Html) -> Meta {
         .filter(|t| !t.is_empty());
 
     let byline = meta_attr(doc, "meta[name='author']", "content")
-        .or_else(|| meta_attr(doc, "meta[property='article:author']", "content"))
-        .or_else(|| json_ld_find(doc, "\"author\"", "\"name\""));
+        .and_then(|s| clean_byline(&s))
+        .or_else(|| {
+            meta_attr(doc, "meta[property='article:author']", "content")
+                .and_then(|s| clean_byline(&s))
+        })
+        .or_else(|| json_ld_author(doc).and_then(|s| clean_byline(&s)))
+        .or_else(|| json_ld_find(doc, "\"author\"", "\"name\"").and_then(|s| clean_byline(&s)));
 
     let published = meta_attr(doc, "meta[property='article:published_time']", "content")
         .or_else(|| meta_attr(doc, "meta[name='date']", "content"))
@@ -113,6 +118,93 @@ fn meta_attr(doc: &Html, selector: &str, attr: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn clean_byline(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    if let Some(rest) = s
+        .strip_prefix("By ")
+        .or_else(|| s.strip_prefix("by "))
+        .or_else(|| s.strip_prefix("BY "))
+    {
+        s = rest.trim();
+    }
+    if s.is_empty()
+        || s.eq_ignore_ascii_case("by")
+        || s.eq_ignore_ascii_case("by:")
+        || s.starts_with("http://")
+        || s.starts_with("https://")
+        || s.starts_with("www.")
+        || s.len() > 200
+    {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+/// Extract author name(s) from structured `application/ld+json` blocks using
+/// `serde_json` (handles string authors, Person/Organization objects, arrays
+/// of authors, and `@graph` containers without spilling into `publisher`).
+fn json_ld_author(doc: &Html) -> Option<String> {
+    let sel = scraper::Selector::parse("script[type='application/ld+json']").ok()?;
+    for script in doc.select(&sel) {
+        let text: String = script.text().collect();
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(text.trim()) else {
+            continue;
+        };
+        if let Some(author) = extract_author_from_value(&val) {
+            return Some(author);
+        }
+    }
+    None
+}
+
+fn extract_author_from_value(val: &serde_json::Value) -> Option<String> {
+    match val {
+        serde_json::Value::Object(map) => {
+            if let Some(author) = map.get("author") {
+                let mut names = Vec::new();
+                collect_author_names(author, &mut names);
+                if !names.is_empty() {
+                    return Some(names.join(", "));
+                }
+            }
+            if let Some(graph) = map.get("@graph")
+                && let Some(found) = extract_author_from_value(graph)
+            {
+                return Some(found);
+            }
+            None
+        }
+        serde_json::Value::Array(arr) => arr.iter().find_map(extract_author_from_value),
+        _ => None,
+    }
+}
+
+fn collect_author_names(val: &serde_json::Value, out: &mut Vec<String>) {
+    match val {
+        serde_json::Value::String(s) => {
+            if let Some(clean) = clean_byline(s)
+                && !out.iter().any(|existing| existing == &clean)
+            {
+                out.push(clean);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            if let Some(name) = map.get("name").and_then(|v| v.as_str())
+                && let Some(clean) = clean_byline(name)
+                && !out.iter().any(|existing| existing == &clean)
+            {
+                out.push(clean);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                collect_author_names(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Minimal hand-rolled JSON-LD value finder. JSON-LD in the
 /// wild is malformed often enough that a real parser fails
 /// more than a tolerant string search.
@@ -128,6 +220,17 @@ fn json_ld_find(doc: &Html, key: &str, subkey: &str) -> Option<String> {
         let start = ki + key.len();
         let end = text.floor_char_boundary(text.len().min(start + 300));
         let region = &text[start..end];
+        // Do not spill past a closing object/array boundary into an unrelated
+        // sibling like `"publisher":{"name":...}` when searching for a subkey.
+        let region = if !subkey.is_empty() {
+            let trimmed = region.trim_start_matches([':', ' ', '\n', '\r', '\t']);
+            if trimmed.starts_with("[]") || trimmed.starts_with("{}") {
+                continue;
+            }
+            region.split('}').next().unwrap_or(region)
+        } else {
+            region
+        };
         let hay = if subkey.is_empty() {
             region
         } else {

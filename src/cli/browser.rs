@@ -291,11 +291,20 @@ async fn warm() {
     cli::print_title(&format!("{DISPLAY_NAME} Browser tier"));
     println!();
     let started = std::time::Instant::now();
-    tier.warm().await;
-    cli::check_pass(
-        "lane",
-        &format!("warm in {:.1}s", started.elapsed().as_secs_f64()),
-    );
+    match tier.warm().await {
+        Ok(()) => cli::check_pass(
+            "lane",
+            &format!("warm in {:.1}s", started.elapsed().as_secs_f64()),
+        ),
+        Err(error) => {
+            cli::check_fail(
+                "lane",
+                &format!("warm failed: {error}"),
+                "Run `donsetch browser status` or `donsetch browser install --force` to inspect the lane.",
+            );
+            std::process::exit(1);
+        }
+    }
 }
 
 fn normalize_reset_host(raw: &str) -> String {

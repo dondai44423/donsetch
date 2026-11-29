@@ -158,7 +158,34 @@ const EVERYDAY_CONTEXT: &[&str] = &[
     "delivery",
     "postal",
     "gemstone",
+    // Gaming terms that disambiguate homonyms like "rust" (Facepunch survival game).
+    "facepunch",
+    "wipe",
+    "wipes",
+    "devblog",
+    "raiding",
+    "monument",
+    "skins",
+    "sulfur",
+    "loot",
+    "pvp",
+    "pve",
+    "steamcharts",
+    "xbox",
+    "playstation",
+    "ps4",
+    "ps5",
 ];
+
+/// True when the query contains an everyday or gaming context word that pins
+/// a polysemous tech homonym (`rust`, `swift`, `python`, etc.) away from
+/// programming.
+pub(crate) fn has_non_tech_context(query: &str) -> bool {
+    query
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|t| !t.is_empty() && EVERYDAY_CONTEXT.contains(&t))
+}
 const PAPER_SIGNALS: &[&str] = &[
     "paper", "arxiv", "doi", "journal", "citation", "preprint", "ablation",
 ];

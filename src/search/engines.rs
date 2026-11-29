@@ -636,6 +636,13 @@ pub fn serp_url_in(engine: &str, query: &str, lang: Option<&super::lang::Lang>) 
                 .unwrap_or_default(),
             "yahoo" => format!("&vl=lang_{}", l.code()),
             "yandex" if yandex_lang(l.code()) => format!("&lang={}", l.code()),
+            "brave" => {
+                let mut extra = format!("&lang={}", l.code());
+                if let Some(region) = l.region() {
+                    extra.push_str(&format!("&country={}", region.to_ascii_lowercase()));
+                }
+                extra
+            }
             _ => String::new(),
         };
         url.push_str(&extra);

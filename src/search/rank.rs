@@ -579,14 +579,14 @@ pub(crate) fn pool(
     // tie window — an even blend re-promoted SEO restatements of the query over
     // the pages three indexes already rank well. Tiers still sort first: a
     // resolver's record is proof the query named the page.
-    {
+    let tie_window = crate::config::cfg().search.tie_window;
+    if tie_window > 0.0 {
         let vote: Vec<f64> = results.iter().map(|r| r.score).collect();
         let evidence = super::fuse::reweight(&facts, &results);
-        for (r, fused) in results.iter_mut().zip(super::fuse::fuse(
-            &vote,
-            &evidence,
-            crate::config::cfg().search.tie_window,
-        )) {
+        for (r, fused) in results
+            .iter_mut()
+            .zip(super::fuse::fuse(&vote, &evidence, tie_window))
+        {
             r.score = fused;
         }
     }
@@ -711,23 +711,48 @@ pub(crate) fn family_count(r: &Merged) -> usize {
 pub fn source_type(raw: &str) -> &'static str {
     let host = host_of(raw);
     let host = host.trim_start_matches("www.");
-    match host {
-        "youtube.com" | "music.youtube.com" | "m.youtube.com" | "youtu.be" | "vimeo.com" => "video",
-        "reddit.com" | "stackoverflow.com" | "news.ycombinator.com" | "github.com" => "community",
-        "arxiv.org" | "aclanthology.org" | "openreview.net" => "paper",
-        "rfc-editor.org" | "en.wikipedia.org" | "britannica.com" => "reference",
-        "wsj.com" | "reuters.com" | "apnews.com" | "bbc.com" | "nytimes.com" | "techcrunch.com" => {
-            "publisher"
-        }
-        "openai.com"
-        | "anthropic.com"
-        | "microsoft.com"
-        | "developer.mozilla.org"
-        | "docs.python.org"
-        | "rust-lang.org" => "official",
-        _ if host.ends_with(".gov") || host.ends_with(".edu") => "institutional",
-        _ => "web",
+    let is_or_sub = |root: &str| host == root || host.ends_with(&format!(".{root}"));
+    if is_or_sub("youtube.com") || host == "youtu.be" || is_or_sub("vimeo.com") {
+        return "video";
     }
+    if is_or_sub("reddit.com")
+        || is_or_sub("stackoverflow.com")
+        || host == "news.ycombinator.com"
+        || host == "github.com"
+    {
+        return "community";
+    }
+    if is_or_sub("arxiv.org") || is_or_sub("aclanthology.org") || is_or_sub("openreview.net") {
+        return "paper";
+    }
+    if is_or_sub("rfc-editor.org") || is_or_sub("wikipedia.org") || is_or_sub("britannica.com") {
+        return "reference";
+    }
+    if is_or_sub("wsj.com")
+        || is_or_sub("reuters.com")
+        || is_or_sub("apnews.com")
+        || is_or_sub("bbc.com")
+        || is_or_sub("nytimes.com")
+        || is_or_sub("techcrunch.com")
+    {
+        return "publisher";
+    }
+    if is_or_sub("openai.com")
+        || is_or_sub("anthropic.com")
+        || is_or_sub("microsoft.com")
+        || host == "developer.mozilla.org"
+        || is_or_sub("python.org")
+        || is_or_sub("rust-lang.org")
+        || host == "rust-lang.github.io"
+        || host == "docs.rs"
+        || host == "crates.io"
+    {
+        return "official";
+    }
+    if host.ends_with(".gov") || host.ends_with(".edu") {
+        return "institutional";
+    }
+    "web"
 }
 
 /// Total results before truncation : the cache and retry gates read it.

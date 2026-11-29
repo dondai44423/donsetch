@@ -336,6 +336,14 @@ pub fn decide(ask: &Ask<'_>) -> Decision {
     if ask.proxied {
         return Decision::no("proxied read");
     }
+    // Empty 2xx (204/0-byte 200) and plain 5xx server errors (500/502/504) are
+    // terminal origin states, never bot walls that a browser render can solve.
+    if ask.class == Class::Empty
+        || matches!(ask.status, 204 | 205)
+        || (ask.class == Class::HttpError && !ask.walled)
+    {
+        return Decision::no("non-wall origin status");
+    }
     // What the local engine made of the answer. A page it read as content is
     // never escalated, whatever a later stage thinks: the caller owns that call.
     // A refusal status alone is not enough either — 403 on a page the engine
@@ -350,7 +358,7 @@ pub fn decide(ask: &Ask<'_>) -> Decision {
                 | Class::Shell
                 | Class::Incomplete
         )
-        || (!matches!(ask.class, Class::Content | Class::Network)
+        || (!matches!(ask.class, Class::Content | Class::Network | Class::Empty)
             && matches!(ask.status, 403 | 429 | 503));
     if !escalatable {
         return Decision::no("local engine did not report a wall");

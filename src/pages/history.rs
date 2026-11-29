@@ -220,7 +220,8 @@ struct Section {
 }
 
 /// Sections compare by their words: link targets are left out, so a read
-/// that kept links and one that did not see the same page.
+/// that kept links and one that did not see the same page. Fenced code blocks
+/// (` ``` ` / `~~~`) and non-heading `#comment` lines are ignored.
 fn split_sections(md: &str) -> Vec<Section> {
     let md = crate::extract::view::link_text(md);
     let mut out: Vec<Section> = Vec::new();
@@ -228,13 +229,39 @@ fn split_sections(md: &str) -> Vec<Section> {
         title: "(intro)".to_string(),
         body: String::new(),
     };
+    let mut in_fence: Option<char> = None;
     for line in md.lines() {
         let t = line.trim_start();
-        if t.starts_with('#') && t.len() > 1 {
+        if let Some(fence) = in_fence {
+            if t.starts_with(&fence.to_string().repeat(3)) {
+                in_fence = None;
+            }
+            cur.body.push_str(line);
+            cur.body.push('\n');
+            continue;
+        }
+        if t.starts_with("```") {
+            in_fence = Some('`');
+            cur.body.push_str(line);
+            cur.body.push('\n');
+            continue;
+        }
+        if t.starts_with("~~~") {
+            in_fence = Some('~');
+            cur.body.push_str(line);
+            cur.body.push('\n');
+            continue;
+        }
+        let hashes = t.bytes().take_while(|&b| b == b'#').count();
+        let is_heading = (1..=6).contains(&hashes)
+            && t.as_bytes()
+                .get(hashes)
+                .is_some_and(|b| b.is_ascii_whitespace());
+        if is_heading {
             out.push(std::mem::replace(
                 &mut cur,
                 Section {
-                    title: t.trim_start_matches('#').trim().to_string(),
+                    title: t[hashes..].trim().to_string(),
                     body: String::new(),
                 },
             ));
@@ -245,6 +272,63 @@ fn split_sections(md: &str) -> Vec<Section> {
     }
     out.push(cur);
     out
+}
+
+/// Produce a bounded concrete excerpt of what changed between `old` and `new`.
+///
+/// When the whole page is a single unheaded block (`(intro)`, e.g. JSON or
+/// short dynamic endpoints like `httpbin.org/uuid`), returns the bounded new
+/// content directly so the agent does not have to waste a second round-trip
+/// (which on a dynamic endpoint would return a different value anyway).
+/// Returns `(excerpt, truncated)`.
+pub fn changed_excerpt(old: &str, new: &str, max_chars: usize) -> Option<(String, bool)> {
+    let old_sec = split_sections(old);
+    let new_sec = split_sections(new);
+    let new_trimmed = new.trim();
+    if new_trimmed.is_empty() {
+        return None;
+    }
+    // Single-block document (no markdown headings): emit bounded new content
+    // directly instead of an unactionable "changed: (intro)" label.
+    if new_sec.len() == 1 && old_sec.len() == 1 && new_sec[0].title == "(intro)" {
+        let mut out = String::new();
+        let mut truncated = false;
+        for (count, ch) in new_trimmed.chars().enumerate() {
+            if count >= max_chars {
+                truncated = true;
+                break;
+            }
+            out.push(ch);
+        }
+        return Some((out, truncated));
+    }
+    // Multi-section document: include concise bounded line-level additions
+    // from changed/added sections so small factual edits are immediately visible.
+    let old_lines: std::collections::HashSet<String> = old
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    let mut added = Vec::new();
+    let mut chars = 0usize;
+    let mut truncated = false;
+    for line in new.lines() {
+        let t = line.trim();
+        if t.is_empty() || old_lines.contains(t) {
+            continue;
+        }
+        let line_chars = t.chars().count();
+        if chars + line_chars + 3 > max_chars {
+            truncated = true;
+            break;
+        }
+        added.push(format!("+ {t}"));
+        chars += line_chars + 3;
+    }
+    if added.is_empty() {
+        return None;
+    }
+    Some((added.join("\n"), truncated))
 }
 
 fn norm_body(s: &str) -> String {
@@ -475,5 +559,28 @@ mod tests {
             prior.text.is_none(),
             "a changed partial read must not retain stale full text"
         );
+    }
+
+    #[test]
+    fn changed_excerpt_returns_bounded_text_for_single_block_and_ignores_code_fence_hashes() {
+        let old = "{\n  \"uuid\": \"11111111-1111-1111-1111-111111111111\"\n}\n";
+        let new = "{\n  \"uuid\": \"22222222-2222-2222-2222-222222222222\"\n}\n";
+        let (excerpt, truncated) = changed_excerpt(old, new, 500).expect("excerpt present");
+        assert!(
+            excerpt.contains("22222222"),
+            "must include new UUID: {excerpt}"
+        );
+        assert!(!truncated);
+
+        // Code-fence `# comment` lines must not become bogus section titles.
+        let doc = "# Setup\n\n```bash\n#!/bin/bash\n# install deps\necho hi\n```\n";
+        let secs = split_sections(doc);
+        assert_eq!(
+            secs.len(),
+            2,
+            "only (intro) + Setup, got {:?}",
+            secs.iter().map(|s| &s.title).collect::<Vec<_>>()
+        );
+        assert_eq!(secs[1].title, "Setup");
     }
 }

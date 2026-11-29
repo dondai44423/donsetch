@@ -1609,6 +1609,18 @@ pub struct Rendered {
 /// of the document was not read (a partial listing, a size cap), which
 /// turns a probe's missing term into `unverified` rather than absent.
 pub fn render(markdown: &str, view: &View, incomplete: Option<&str>) -> Rendered {
+    render_with_lang(markdown, view, incomplete, None)
+}
+
+/// Like [`render`], supplying the extracted document's language code so
+/// `focus` mode runs language-aware stemming and stopword filtering instead
+/// of falling back to `"unknown"`.
+pub fn render_with_lang(
+    markdown: &str,
+    view: &View,
+    incomplete: Option<&str>,
+    doc_lang: Option<&str>,
+) -> Rendered {
     let doc = Doc::parse(markdown);
     let page = |text: &str, status: &'static str, state: Value| {
         let (slice, next, past_end) = window(text, view);
@@ -1674,7 +1686,13 @@ pub fn render(markdown: &str, view: &View, incomplete: Option<&str>) -> Rendered
         return page(&text, "outline", json!({"sections": doc.headings.len()}));
     }
     if let Some(query) = view.focus.as_deref().filter(|q| !q.trim().is_empty()) {
-        let lang = language::detect_from_text(&markdown[lo..hi]);
+        let mut lang = language::detect_from_text(&markdown[lo..hi]);
+        if let Some(code) = doc_lang
+            && !code.is_empty()
+            && code != "unknown"
+        {
+            lang.code = code.to_string();
+        }
         let range = (if scope.is_some() { lo } else { doc.body }, hi);
         let focused = render_focus(&doc, range, scope, query, &lang);
         let text = format!("{also_note}{}", focused.text);

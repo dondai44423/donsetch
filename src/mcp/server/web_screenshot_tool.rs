@@ -54,14 +54,49 @@ fn deadline_arg(args: &Value) -> Duration {
     )
 }
 
+/// Classify a captured screenshot's live DOM and HTTP status using the same
+/// wall detector as `web_fetch` so blocked/challenge/error captures never claim
+/// `ok: true` silently.
+pub(super) fn classify_screenshot_capture(
+    requested_url: &str,
+    final_url: &str,
+    http_status: u16,
+    title: &str,
+    html: &str,
+) -> crate::detect::walls::Verdict {
+    use crate::detect::walls::{self, Verdict};
+    if final_url.starts_with("chrome-error://") {
+        return Verdict::Blocked;
+    }
+    if crate::detect::substance::login_redirect(requested_url, final_url) {
+        return Verdict::AuthWall;
+    }
+    if http_status >= 400 {
+        let v = walls::detect(http_status, &[], html.as_bytes());
+        if v != Verdict::ContentOk {
+            return v;
+        }
+    }
+    if !html.is_empty() {
+        let dom_v = walls::detect_dom_smart(html.as_bytes());
+        if dom_v != Verdict::ContentOk {
+            return dom_v;
+        }
+    }
+    if donsetch_fetch::contract::refusal_title(title, "").is_some() {
+        return Verdict::Blocked;
+    }
+    Verdict::ContentOk
+}
+
 pub async fn web_screenshot_tool(
-    _daemon: &Arc<Daemon>,
+    daemon: &Arc<Daemon>,
     args: &Value,
     mut ctx: Option<super::ToolCtx>,
 ) -> Value {
     let started = std::time::Instant::now();
     let budget = deadline_arg(args);
-    let url_in = match args.get("url").and_then(Value::as_str) {
+    let raw_url = match args.get("url").and_then(Value::as_str) {
         Some(u) if !u.trim().is_empty() => u.to_string(),
         _ => {
             return tool_error("web_screenshot needs a url string");
@@ -73,6 +108,15 @@ pub async fn web_screenshot_tool(
         .and_then(Value::as_u64)
         .unwrap_or(600)
         .min(WAIT_MS_MAX);
+    // Support S/L handles from web_search/web_fetch just like web_fetch does.
+    let url_in = if crate::handles::is_handle(raw_url.trim().trim_start_matches('@')) {
+        match super::fetch_tool::resolve_fetch_url(daemon, &raw_url).await {
+            Ok(resolved) => resolved,
+            Err(err) => return err,
+        }
+    } else {
+        raw_url
+    };
     // Cloned before the work future takes `url_in` for its debug block.
     let deadline_error_url = url_in.clone();
 
@@ -92,8 +136,8 @@ pub async fn web_screenshot_tool(
             let target = ensure_url_safe(target.as_str())
                 .await
                 .map_err(|error| fetch_failure(&error, &url_in, ToString::to_string))?;
-            let (png, final_url) =
-                crate::browser::capture_page_png(target.as_str(), full_page, wait_ms)
+            let capture =
+                crate::browser::capture_page_png_with_meta(target.as_str(), full_page, wait_ms)
                     .await
                     .map_err(|error| match error {
                         FetchError::Browser(e) => tool_error(format!("web_screenshot: {e}")),
@@ -103,9 +147,68 @@ pub async fn web_screenshot_tool(
                     })?;
             let filename = format!("capture-{}.png", crate::handles::random_base62(16));
             let path = crate::paths::resolve_screenshot_path(&filename).map_err(tool_error)?;
-            crate::browser::save_screenshot(&path, &png)
+            crate::browser::save_screenshot(&path, &capture.png)
                 .map_err(|e| tool_error(format!("web_screenshot: saving capture failed: {e}")))?;
-            let b64 = BASE64_STANDARD.encode(&png);
+            let verdict = classify_screenshot_capture(
+                target.as_str(),
+                &capture.final_url,
+                capture.http_status,
+                &capture.title,
+                &capture.html,
+            );
+            let is_ok = verdict == crate::detect::walls::Verdict::ContentOk
+                && !capture.final_url.starts_with("chrome-error://");
+            let b64 = BASE64_STANDARD.encode(&capture.png);
+            let mut structured = json!({
+                "ok": is_ok,
+                "url": capture.final_url,
+                "verdict": format!("{verdict:?}"),
+                "full_page": full_page,
+                "bytes": capture.png.len(),
+                "path": path
+            });
+            if capture.http_status > 0 {
+                structured["http_status"] = json!(capture.http_status);
+            }
+            if !capture.title.is_empty() {
+                structured["title"] = json!(capture.title);
+            }
+            let summary = if is_ok {
+                format!(
+                    "Captured {} ({} view, {} PNG bytes)",
+                    capture.final_url,
+                    if full_page { "full-page" } else { "viewport" },
+                    capture.png.len()
+                )
+            } else {
+                let code = if capture.final_url.starts_with("chrome-error://") {
+                    "browser.error"
+                } else {
+                    match verdict {
+                        crate::detect::walls::Verdict::Challenge(_) => "wall.challenge",
+                        crate::detect::walls::Verdict::Blocked => "wall.blocked",
+                        crate::detect::walls::Verdict::AuthWall => "wall.auth",
+                        crate::detect::walls::Verdict::Paywall => "wall.paywall",
+                        crate::detect::walls::Verdict::SoftNotFound => "content.notfound",
+                        crate::detect::walls::Verdict::ServerError => "server.error",
+                        crate::detect::walls::Verdict::Empty => "content.empty",
+                        crate::detect::walls::Verdict::ContentOk => "browser.error",
+                    }
+                };
+                structured["content_ok"] = json!(false);
+                structured["code"] = json!(code);
+                structured["next_action"] = json!(super::errors::next_action_for(
+                    Some(verdict),
+                    capture.http_status,
+                    super::errors::verdict_kind(verdict, capture.http_status),
+                ));
+                format!(
+                    "Captured {} ({} view, {} PNG bytes) — page returned {verdict:?} ({code})",
+                    capture.final_url,
+                    if full_page { "full-page" } else { "viewport" },
+                    capture.png.len()
+                )
+            };
             Ok(json!({
                 "content": [
                     {
@@ -115,20 +218,10 @@ pub async fn web_screenshot_tool(
                     },
                     {
                         "type": "text",
-                        "text": format!(
-                            "Captured {final_url} ({} view, {} PNG bytes)",
-                            if full_page { "full-page" } else { "viewport" },
-                            png.len()
-                        )
+                        "text": summary
                     }
                 ],
-                "structuredContent": {
-                    "ok": true,
-                    "url": final_url,
-                    "full_page": full_page,
-                    "bytes": png.len(),
-                    "path": path
-                },
+                "structuredContent": structured,
                 "isError": false,
                 "_meta": {
                     "com.donsetch/screenshot-debug": {
@@ -561,5 +654,41 @@ mod tests {
                 "the denied host was reached"
             );
         }
+    }
+
+    #[test]
+    fn screenshot_classifier_flags_cloudflare_block_and_chrome_error_not_real_pages() {
+        let cf_block = format!(
+            "<html><head><title>Attention Required! | Cloudflare</title></head>\
+             <body><h1>Sorry, you have been blocked</h1><p>You are unable to access capterra.com. {}</p></body></html>",
+            "Security service details. ".repeat(20)
+        );
+        let v = super::classify_screenshot_capture(
+            "https://www.capterra.com/",
+            "https://www.capterra.com/",
+            403,
+            "Attention Required! | Cloudflare",
+            &cf_block,
+        );
+        assert_ne!(v, crate::detect::walls::Verdict::ContentOk);
+
+        let err = super::classify_screenshot_capture(
+            "https://bad.invalid/",
+            "chrome-error://chromewebdata/",
+            0,
+            "",
+            "",
+        );
+        assert_eq!(err, crate::detect::walls::Verdict::Blocked);
+
+        // Negative: normal loaded page returns ContentOk.
+        let ok = super::classify_screenshot_capture(
+            "https://example.com/",
+            "https://example.com/",
+            200,
+            "Example Domain",
+            "<html><head><title>Example Domain</title></head><body><h1>Example Domain</h1><p>This domain is for use in illustrative examples in documents.</p></body></html>",
+        );
+        assert_eq!(ok, crate::detect::walls::Verdict::ContentOk);
     }
 }

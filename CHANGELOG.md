@@ -1,5 +1,37 @@
 # Changelog
 
+## [5.7.1] - 2026-11-29
+
+### Added
+
+- **Per-call tier-2 and locale controls on `web_fetch`:**
+  - `tier2` (`--tier2 auto|force|off`): choose automatic escalation (default), force a direct owned-browser render (respecting the global `browser.tier = off` kill-switch), or forbid browser escalation for strictly local HTTP/V8 latency-critical calls.
+  - `lang` (`--lang <BCP-47>`): explicit per-call `Accept-Language` and Tier-2 browser locale emulation (`BLADE_LOCALE`), plus wiring `[persona] locale` and `[persona] timezone` (`BLADE_TZ`) across Tier 1 and Tier 2 (and stripping ambient `BLADE_PROXY`).
+- **Richer structured output for agents:**
+  - `ContentKind::Json` and `ContentKind::Text` for non-HTML JSON APIs and plain-text endpoints instead of lumping them under `Page`.
+  - `next_page_kind` (`"pagination"` vs `"navigation"`) alongside `next_page` (with `<base href>` support) so agents can distinguish multi-page articles from book/doc chapter navigation.
+  - `script` surfaced in `web_fetch` `[meta]` for non-Latin documents, `S`/`L` handle resolution in `web_screenshot`, and explicit `robots.txt` policy documentation for `web_fetch` vs `web_crawl`.
+
+### Fixed
+
+- **Authoritative HTTP status & transport error taxonomy (no more false bot walls on 204/5xx/EOF):**
+  - Empty `2xx` responses (`204 No Content`, `205`, 0-byte/whitespace `200`) now classify as `Class::Empty` / `Verdict::Empty` (`code: "content.empty"`, `errorKind: "permanent"`) on attempt 1 with zero identity retries and zero Tier-2/unlocker escalation.
+  - Upstream `5xx` errors (`500`, `502`, `504`, and plain origin `503` without vendor/WAF markers) now classify as `Verdict::ServerError` (`code: "server.error"`, `errorKind: "transient"`) instead of `wall.blocked` + `permanent`, never triggering Tier-2/unlocker escalation or crawl wall circuit breakers (while Cloudflare/vendor `503` challenges remain `Challenge`).
+  - Wired `classify_handshake_msg` into the v5 fetch layer and made `fetch_error_code` / `fetch_error_kind` exhaustive across `Tls`, `Io`, `Http`, `Timeout`, `TooManyRedirects`, `InvalidUrl`, and `Browser` so transport/EOF failures (e.g. `httpstat.us/500`) report honest `network.*` / `tls.*` transient codes instead of falling through to `content.extract`.
+- **Tier-2 Cloudflare stealth auto-clear, challenge reload, and reliability fixes:**
+  - Fixed Cloudflare managed JS / Turnstile challenges (verified live on `https://lviv.energy-ua.info/grupa/5-1`) that Bladebro cleared but DonSeTch failed: `READY` now waits on `"Performing security verification"`, `"checking if the site connection is secure"`, and active challenge iframes (up to 10 s when budget allows, still 0 ms on real pages and terminal hard blocks), `render::read` unwraps post-wait `SNAPSHOT_JS` (`location.href`, `navigation.responseStatus`, `outerHTML`) so cleared step-1 `⚠ blocked:`/`403` logs no longer reject solved pages, and Tier 2 performs one bounded `reload` + `wait(condition="network")` pass on transient challenges when budget permits.
+  - Fixed the `HarvestSlot` permanent per-host leak (and concurrent release deadlock) in MCP mode so background harvesting runs whenever needed instead of once per daemon lifetime.
+  - Moved `FailClass::Block` recording after Tier 2 so normal Tier-1 walls on 4-URL batches no longer arm the 15-minute Tier-2 IP-health lockout; removed the `try_bypass` early-skip so configured unlockers still run when Tier 2 renders and `judge` rejects the page; hardened `judge` to reject all HTTP `>= 400` statuses (never caching 500/502/504 error pages as `200 ContentOk`); fixed post-extraction Tier-2 rescue to recompute `login_redirected`, `auth_gate`, `not_the_page`, and `page_content`; stopped `tier2_first` failures on known-walled hosts from burning 20 s on doomed Tier-1 searches; improved tight-deadline `with_tier2_reserve` sharing and coalesced `rendered_age_ms` reporting; preserved mined `replay` routes across static HTML fetches and apex/`www.` host redirects; fixed `browser.idle_secs = 0` warmth detection, lane lease deadline timeouts, CDP `Sensor` cleanup on read errors, macOS Chrome cookie identity binding, `donsetch browser reset` (stopping lanes even when `tier = off` or `lanes` lowered, and clearing wall streaks/needs_tier2), and `donsetch browser warm` error reporting.
+- **Crawl + Tier-2 fixes:** prevented 204/5xx pages from tripping host wall circuit breakers, handled Cloudflare 503 challenges before the throttle loop, stopped `browser:cache` hits from burning host escalation caps or poisoning `"direct"` HTTP lane latency EWMA, reused cached seed renders in `full`/`run` mode instead of aborting with 0 pages, bounded crawl escalations by `deadline_at`, and fixed governor disk TTL expiration.
+- **Batching, screenshots, change tracking, and extraction fixes:**
+  - Fixed batch `web_fetch` `max_chars` double-charging slice markers, frontmatter/title accounting mismatches, and silent 0-char `ok: true` delivery (returning `code: "input.budget"` with recommended minimum `max_chars` when the budget leaves zero content).
+  - `web_screenshot` now classifies the captured page's DOM/title/HTTP status (including Cloudflare `"Sorry, you have been blocked"` and `chrome-error://`) and reports honest `ok: false`, `verdict`, `code`, and `next_action` alongside the PNG capture.
+  - `since_last` change reports now emit bounded new content/diffs directly (fixing unactionable `changed: (intro)` on single-block/JSON endpoints like `httpbin.org/uuid`), and `split_sections` ignores `#` inside fenced code blocks.
+  - Fixed non-Latin SPA extraction in `jsdata.rs` (`is_alphabetic()`), wired extracted document language into `view` `focus` stemming/stopwords, skipped hidden DOM elements in `fallback.rs`, cross-checked stale `<html lang="en">` against dominant non-Latin scripts and comma-separated `meta content-language`, and fixed split WSJ `"By"` + linked author lines and structured JSON-LD author parsing.
+- **Search quality, BYOK honesty, disambiguation, and locale:**
+  - Fixed single-provider BYOK searches unconditionally reporting `degraded: true`, `confidence: "medium"`, and `"limited independent evidence; retry for confirmation"` (`assess_byok`), recognized `"degraded"` engine reports properly, skipped caching `Confidence::Low` BYOK junk, and applied `-term` exclusions, coverage penalties, and official-domain lifting to BYOK results.
+  - Added lexical homonym sense disambiguation (demoting off-domain gaming/corrosion senses like `sulfur.gg`/Facepunch on programming queries like `"rust 2026 edition changes"` while preventing gaming/everyday queries from hijacking `official_domains`), fixed the dead `ddg_html` official-recall branch, extended `rank::source_type` to official/community/reference subdomains (`*.rust-lang.org`, `docs.rs`, `crates.io`, `rust-lang.github.io`, `*.wikipedia.org`), skipped dead BM25+/RM3 compute when `tie_window == 0.0`, wired Brave `lang`/`country` and `Accept-Language` on explicit `lang`, updated plugin `RESERVED_NAMES`, and eliminated quadratic rank lookup in `byok/parallel.rs`.
+
 ## [5.7.0] - 2026-11-29
 
 ### Added

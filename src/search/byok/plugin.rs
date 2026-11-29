@@ -61,7 +61,20 @@ pub const MAX_TIMEOUT_MS: u64 = 300_000;
 /// Keyless engine ids and reserved words: a plugin must not be
 /// able to masquerade as one of these (attribution honesty).
 const RESERVED_NAMES: &[&str] = &[
-    "google", "bing", "ddg", "ddg_lite", "ddg_html", "mojeek", "yahoo", "brave", "local",
+    "google",
+    "google-cse",
+    "bing",
+    "ddg",
+    "ddg_lite",
+    "ddg_html",
+    "mojeek",
+    "yahoo",
+    "yandex",
+    "brave",
+    "keenable",
+    "exa-mcp",
+    "parallel-mcp",
+    "local",
 ];
 
 // ── config ────────────────────────────────────────────────
