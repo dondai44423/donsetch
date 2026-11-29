@@ -110,6 +110,9 @@ fn an_unknown_flag_is_refused_not_ignored() {
 
     for args in [
         vec!["status", "--bogus"],
+        vec!["browser", "--bogus"],
+        vec!["browser", "status", "--bogus"],
+        vec!["browser", "on", "--json"],
         vec!["proxy", "list", "--json"],
         vec!["keys", "list", "--json"],
         vec!["adapters", "--json"],
@@ -214,6 +217,7 @@ fn the_two_help_routes_cannot_drift() {
         "keys",
         "status",
         "doctor",
+        "browser",
         "adapters",
         "rules",
         "search-bench",
@@ -544,4 +548,46 @@ fn issue_477_search_failure_receipt_reports_byok_census_on_cli() {
             .contains("donsetch keys add"),
         "Case A should still recommend adding a key: {doc_a}"
     );
+}
+
+#[test]
+fn browser_harvest_cli_toggles_and_documents_tradeoff() {
+    let sb = Sandbox::new("browser-harvest-cli");
+    // Default status reports harvest=auto and explains what disabling gains/loses.
+    let st = sb.run(&["browser", "harvest"]);
+    assert_eq!(st.status.code(), Some(0), "{}", stderr(&st));
+    let st_out = stdout(&st);
+    assert!(st_out.contains("auto"), "{st_out}");
+    assert!(st_out.contains("off gains"), "{st_out}");
+    assert!(st_out.contains("off loses"), "{st_out}");
+
+    // Toggle off -> writes harvest = "off" to toml and surfaces in --json.
+    let off = sb.run(&["browser", "harvest", "off"]);
+    assert_eq!(off.status.code(), Some(0), "{}", stderr(&off));
+    assert!(stdout(&off).contains("gains"), "{}", stdout(&off));
+    assert!(stdout(&off).contains("loses"), "{}", stdout(&off));
+
+    let j_off = sb.run(&["browser", "--json"]);
+    assert_eq!(j_off.status.code(), Some(0), "{}", stderr(&j_off));
+    let parsed_off: serde_json::Value = serde_json::from_str(stdout(&j_off).trim()).unwrap();
+    assert_eq!(parsed_off["harvest"], "off", "{parsed_off}");
+
+    // Toggle back on -> writes harvest = "auto" and surfaces in --json.
+    let on = sb.run(&["browser", "harvest", "on"]);
+    assert_eq!(on.status.code(), Some(0), "{}", stderr(&on));
+    let j_on = sb.run(&["browser", "--json"]);
+    assert_eq!(j_on.status.code(), Some(0), "{}", stderr(&j_on));
+    let parsed_on: serde_json::Value = serde_json::from_str(stdout(&j_on).trim()).unwrap();
+    assert_eq!(parsed_on["harvest"], "auto", "{parsed_on}");
+
+    // Invalid sub-argument is refused cleanly with exit 1.
+    let bad = sb.run(&["browser", "harvest", "maybe"]);
+    assert_eq!(bad.status.code(), Some(1), "{}", stdout(&bad));
+
+    // Surgical single-host browser reset works cleanly and leaves lanes warm.
+    let reset_host = sb.run(&["browser", "reset", "https://example.com/path"]);
+    assert_eq!(reset_host.status.code(), Some(0), "{}", stderr(&reset_host));
+    let rh_out = stdout(&reset_host);
+    assert!(rh_out.contains("example.com"), "{rh_out}");
+    assert!(rh_out.contains("kept warm"), "{rh_out}");
 }

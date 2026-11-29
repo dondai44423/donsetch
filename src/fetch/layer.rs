@@ -322,9 +322,111 @@ impl LayerFetcher {
         }
     }
 
+    /// A copy of what the session has learned so far.
+    pub fn state_snapshot(&self) -> donsetch_fetch::state::State {
+        self.session.state()
+    }
+
+    /// Keep cookies a render harvested, for `(host, identity)`.
+    pub fn learn_cookies(
+        &self,
+        host: &str,
+        identity: &str,
+        cookies: Vec<donsetch_fetch::state::StoredCookie>,
+    ) {
+        self.session.learn_cookies(host, identity, cookies);
+    }
+
+    /// Forget them again: a harvested jar whose proof failed is worse than none.
+    pub fn forget_cookies(&self, host: &str, identity: &str) {
+        self.session.forget_cookies(host, identity);
+    }
+
+    /// Pin the proven identity for `host` so the next local encounter leads with
+    /// the jar that passed its proof.
+    pub fn prefer_identity(&self, host: &str, identity: &str) {
+        self.session.prefer_identity(host, identity);
+    }
+
+    /// Keep a request contract a render mined; the replay path re-checks it on
+    /// every use and drops it on a break.
+    pub fn learn_contract(&self, contract: donsetch_fetch::MinedContract) {
+        self.session.learn_contract(contract);
+    }
+
+    /// True when the session holds a mined request contract matching `(host, url)`.
+    pub fn has_contract_for(&self, host: &str, url: &str) -> bool {
+        self.session.has_contract_for(host, url)
+    }
+
+    /// Clear all cookies and mined replay contracts for `host` (persisted).
+    pub fn reset_host(&self, host: &str) {
+        self.session.reset_host(host);
+    }
+
+    /// Prove candidate cookies on an isolated worker snapshot (never mutating
+    /// the live shared jar), bounded by `timeout`.
+    pub async fn prove_cookies(
+        &self,
+        url: &str,
+        host: &str,
+        identity: &str,
+        cookies: &[donsetch_fetch::state::StoredCookie],
+        timeout: Duration,
+    ) -> donsetch_fetch::CookieProof {
+        let session = Arc::clone(&self.session);
+        let url = url.to_string();
+        let host = host.to_string();
+        let identity = identity.to_string();
+        let cookies = cookies.to_vec();
+        let allow_private = crate::config::cfg().fetch.allow_private_egress;
+        tokio::task::spawn_blocking(move || {
+            session.prove_cookies(&url, &host, &identity, &cookies, allow_private, timeout)
+        })
+        .await
+        .unwrap_or_else(|_| donsetch_fetch::CookieProof {
+            ok: false,
+            status: 0,
+            final_url: String::new(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        })
+    }
+
+    /// Prove a mined contract over plain HTTP against the current cookie jar
+    /// (plus any candidate cookies on the isolated proof worker) before storing
+    /// it, bounded by `timeout`.
+    pub async fn prove_contract(
+        &self,
+        doc_url: &str,
+        contract: &donsetch_fetch::MinedContract,
+        extra_cookies: &[donsetch_fetch::state::StoredCookie],
+        timeout: Duration,
+    ) -> donsetch_fetch::ContractProof {
+        let session = Arc::clone(&self.session);
+        let doc_url = doc_url.to_string();
+        let contract = contract.clone();
+        let extra_cookies = extra_cookies.to_vec();
+        let allow_private = crate::config::cfg().fetch.allow_private_egress;
+        tokio::task::spawn_blocking(move || {
+            session.prove_contract(&doc_url, &contract, &extra_cookies, allow_private, timeout)
+        })
+        .await
+        .unwrap_or_default()
+    }
+
     /// One request exactly as described: no identity search, no page cache, no
     /// engine. The answer is the reply, whatever its status.
     pub async fn once(&self, shot: OneShot<'_>) -> Result<FetchOutcome, FetchError> {
+        self.once_within(shot, ONCE_TIMEOUT).await
+    }
+
+    /// Like [`LayerFetcher::once`], with an explicit request timeout.
+    pub async fn once_within(
+        &self,
+        shot: OneShot<'_>,
+        timeout: Duration,
+    ) -> Result<FetchOutcome, FetchError> {
         if let Some(agent) = shot.user_agent
             && (agent.is_empty()
                 || !agent.is_ascii()
@@ -404,7 +506,7 @@ impl LayerFetcher {
             kind,
             headers,
             cookies: shot.use_jar,
-            timeout: ONCE_TIMEOUT,
+            timeout,
             cap: REQUEST_COUNT.try_with(|_| 3 << 20).ok(),
             policy: donsetch_fetch::Policy {
                 hop: Some(hop_guard(Arc::clone(&refusal), None, direct)),
@@ -521,6 +623,22 @@ fn engine_proxy(proxy: Option<&Proxy>) -> Result<Option<String>, FetchError> {
 /// Where v5 keeps its state file (its page cache is `pages/` beside it).
 pub fn state_path() -> std::path::PathBuf {
     crate::paths::cache_dir().join("v5").join("state.json")
+}
+
+/// Clear persisted v5 cookies and replay contracts for `hosts` safely using
+/// v5's cross-process merge lock (used by `donsetch browser reset [host]`).
+pub fn reset_persisted_hosts(hosts: &[String]) {
+    if hosts.is_empty() || crate::config::cfg().state.no_disk_state {
+        return;
+    }
+    let path = state_path();
+    if !path.is_file() {
+        return;
+    }
+    let session = donsetch_fetch::Session::at(path);
+    for host in hosts {
+        session.reset_host(host);
+    }
 }
 
 /// The blocking session call on a blocking thread, never on a runtime worker,

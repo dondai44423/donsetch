@@ -157,6 +157,7 @@ const KNOWN_COMMANDS: &[&str] = &[
     "keys",
     "proxy",
     "rules",
+    "browser",
     "status",
     "adapters",
     "stop",
@@ -367,6 +368,7 @@ async fn run() {
         "rules" => cli::rules::run(&args),
 
         "proxy" => cli::proxy::run(&args).await,
+        "browser" => cli::browser::run(&args).await,
         "status" => cli::status::run(&args).await,
         "adapters" => match args.get(2).map(String::as_str) {
             Some("--help" | "-h") => cli::adapters::help(),
@@ -459,6 +461,7 @@ async fn route_help(cmd: &str) {
             ]);
         }
         "doctor" | "--doctor" => cli::doctor::help(),
+        "browser" => cli::browser::help(),
         "update" | "-u" | "--update" => cli::update::help(),
         "rollback" | "--rollback" => cli::rollback::help(),
         "version" | "-v" | "-V" | "--version" => cli::version::help(),

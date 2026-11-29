@@ -205,6 +205,9 @@ pub type HopGuard = Arc<dyn Fn(&str, &str) -> Hop + Send + Sync>;
 pub type RequestStart = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 /// Called with a response's status, URL and headers before reading its body.
 pub type ResponseHead = Arc<dyn Fn(u16, &str, &[(String, String)]) + Send + Sync>;
+/// Called on cross-host redirect hops (`apex -> www`, etc.) to look up the
+/// `Cookie` header scoped strictly to the hop's own URL (RFC 6265 §5.1.3).
+pub type CookieLookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 /// The caller's rules for the requests of one fetch.
 #[derive(Clone)]
@@ -217,6 +220,9 @@ pub struct Policy {
     pub request_start: Option<RequestStart>,
     /// Observes status and headers before the body is read or rejected.
     pub response_head: Option<ResponseHead>,
+    /// Optional per-hop cookie lookup for redirect targets on other hosts
+    /// (e.g. `reuters.com -> www.reuters.com` carrying `.reuters.com` cookies).
+    pub hop_cookies: Option<CookieLookup>,
     /// Headers every navigation of this fetch carries over the identity's own
     /// (a link's `referer` and `sec-fetch-site`). Never sent on a subresource.
     pub navigation: Vec<(String, String)>,
@@ -307,6 +313,7 @@ impl Default for Policy {
             hop: None,
             request_start: None,
             response_head: None,
+            hop_cookies: None,
             navigation: Vec::new(),
             request_max: REQUEST_MAX,
             cancel: None,
@@ -997,10 +1004,12 @@ impl Wire {
                 hop_cookie_header(call.cookie, &kept, &url)
             } else if same {
                 call.cookie.map(str::to_string)
-            } else if let Some(jar) = here.as_ref().and_then(|k| hop_jars.get(k)) {
-                hop_cookie_header(None, jar, &url)
             } else {
-                None
+                let stored_for_hop = policy.hop_cookies.as_ref().and_then(|lookup| lookup(&url));
+                match here.as_ref().and_then(|k| hop_jars.get(k)) {
+                    Some(jar) => hop_cookie_header(stored_for_hop.as_deref(), jar, &url),
+                    None => stored_for_hop,
+                }
             };
             let mut owned_headers: Vec<(String, String)> = Vec::new();
             let headers: Vec<(&str, &str)> = if hop == 0 {
@@ -1051,9 +1060,9 @@ impl Wire {
             )?;
             if same {
                 kept.append(&mut response.cookies);
-            } else if let Some(key) = here {
+            } else if let Some(ref key) = here {
                 hop_jars
-                    .entry(key)
+                    .entry(key.clone())
                     .or_default()
                     .append(&mut response.cookies);
             }
@@ -1073,7 +1082,11 @@ impl Wire {
                 _ => None,
             };
             let Some(next) = next else {
-                response.cookies = kept;
+                response.cookies = if same {
+                    kept
+                } else {
+                    here.and_then(|k| hop_jars.remove(&k)).unwrap_or_default()
+                };
                 response.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
                 return Ok(response);
             };
@@ -1087,7 +1100,11 @@ impl Wire {
             match verdict {
                 Hop::Follow => {}
                 Hop::Stop => {
-                    response.cookies = kept;
+                    response.cookies = if same {
+                        kept
+                    } else {
+                        here.and_then(|k| hop_jars.remove(&k)).unwrap_or_default()
+                    };
                     response.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
                     return Ok(response);
                 }

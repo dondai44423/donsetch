@@ -682,8 +682,13 @@ pub(super) fn render_crawl_result(
         ));
     }
     if let Some(run) = &result.run {
+        let t2 = if run.tier2_renders > 0 {
+            format!(" · {} tier2 render(s)", run.tier2_renders)
+        } else {
+            String::new()
+        };
         text.push_str(&format!(
-            "job: {} · {} pages · {} requests · {} attempts · {} ms · {}\n",
+            "job: {} · {} pages · {} requests · {} attempts · {} ms{t2} · {}\n",
             run.job,
             run.fetched,
             run.requests,

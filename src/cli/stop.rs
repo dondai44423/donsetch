@@ -28,6 +28,13 @@ pub fn help() {
 pub fn run(args: &[String]) {
     crate::cli::args::Spec::new("stop", "donsetch stop", &[]).reject(&args[2..]);
 
+    // Tier 2 owns browsers too: a lane's daemon outlives an exited donsetch, so
+    // stopping means asking every lane to shut down, not just sweeping orphans.
+    let lanes = crate::fetch::browser::stop_lanes_blocking();
+    if lanes > 0 {
+        crate::diag!("[browse] stopped {lanes} tier-2 lane(s)");
+    }
+
     #[cfg(unix)]
     {
         // pkill -f matches a POSIX ERE against the full command line.

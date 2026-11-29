@@ -64,6 +64,7 @@ fn mcp_fetch_answers_instead_of_aborting() {
     }
     cmd.env("DONSETCH_NO_CONFIG_FILE", "1")
         .env("DONSETCH_ALLOW_PRIVATE_EGRESS", "1")
+        .env("DONSETCH_BROWSER__TIER", "off")
         .env("DONSETCH_CACHE_DIR", &dir);
 
     let mut child = cmd.spawn().expect("mcp daemon spawns");

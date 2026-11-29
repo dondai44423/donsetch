@@ -1,6 +1,6 @@
 # `donsetch-fetch` — the fetch layer
 
-Workspace crate (`crates/fetch/`) owning wire identity, per-origin state, strict page caching, native challenge contracts, public site interfaces, embedded V8 (challenge minting + data-plane content execution), and mined HTTP request replay. No browser, CSS cascade, layout, or rasteriser enters this path.
+Workspace crate (`crates/fetch/`) owning wire identity, per-origin state, strict page caching, native challenge contracts, public site interfaces, embedded V8 (challenge minting + data-plane content execution), and mined HTTP request replay. No browser, CSS cascade, layout, or rasteriser enters this crate; the product's optional tier 2 (an owned browser that renders a page this layer could only read as a wall) sits above it in `src/fetch/browser/` and hands its DOM back through the same extractor and contract.
 
 ## CLI & verification
 
@@ -63,6 +63,7 @@ Eight measured client profiles carry matching TLS (JA4/peetprint), HTTP/2 frames
 - **Isolation:** cookies, clearances, and scores bind strictly to `(host, identity)` and never cross hosts or fingerprints. Scores halve every 32 attempts; HTTP 429 preserves a sticky route while other failures drop it.
 - **Persistence:** `<cache>/donsetch/v5/state.json` (max 4,096 origins LRU), merged under a lock file via temp-file + rename, skipping disk reload when `(len, mtime, inode)` matches our last write.
 - **Minted credentials:** renew proactively at `0.9 × learned TTL` (`accepted_age` / `refused_age`), re-mint at most once per encounter on `202`/`401`/`403`, cap at 3 mints per 600 s per host, and back off 600 s → 6 h on failed mints.
+- **State harvested elsewhere:** `Session::learn_cookies` / `learn_contract` store a jar or a `MinedContract` that came from outside this crate's own wire (the product's browser tier), with the same `(host, identity)` binding and the same persistence as a learning fetch; `forget_cookies` drops a jar whose proof failed. Nothing is trusted on provenance alone — a contract is re-checked structurally on every replay and dropped on a break.
 
 ### 3 · Strict page cache (`cache.rs`)
 

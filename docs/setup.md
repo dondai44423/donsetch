@@ -96,7 +96,9 @@ Browser-origin requests are restricted. `DONSETCH_HTTP_CORS` enables CORS mode a
 
 ## Browser for screenshots
 
-Fetch, search, and crawl need no browser. Screenshots need an installed Chromium-family browser: Chromium, Chrome, or Edge on Windows.
+Fetch, search, and crawl work with no browser installed. Screenshots need an installed Chromium-family browser: Chromium, Chrome, or Edge on Windows.
+
+Fetch's tier 2 is separate and optional: when a page only answers a real browser, `web_fetch` renders it once in an owned [Bladebro](https://github.com/dondai44423/bladebro) browser (found on `PATH`, or `[browser] bladebro_path`). Without Bladebro, tier 2 is simply absent and the local engine is the whole system; `donsetch browser off` enforces that even when Bladebro is installed.
 
 DonSeTch checks normal install locations, Playwright browser caches, and `PATH`. It does not download a browser. To choose one:
 

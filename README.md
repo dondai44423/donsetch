@@ -35,7 +35,7 @@
 
 Find a source, read the useful part, follow a link, check a claim. DonSeTch gives agents that web loop over MCP or from your terminal, with about 2,000 tokens of tool schemas.
 
-**Page reads launch no browser.** Real client profiles, learned routes, and embedded V8 handle the fetch. Chromium is used separately for screenshots. Search needs no model download.
+**Page reads launch no browser by default.** Real client profiles, learned routes, and embedded V8 handle the fetch, and search never needs a model download or a browser. When a site answers the local engine with nothing but a wall or an empty shell, one owned [Bladebro](https://github.com/dondai44423/bladebro) browser renders that page once and the result is judged exactly like any other read — a rendered challenge page is still a wall. `donsetch browser off` keeps the local engine as the whole system.
 
 ## See it in action
 
@@ -159,6 +159,8 @@ Amounts match by value: `15M` can find `EUR 15 000 000`. An unread portion makes
 
 [Open the route map at full size →](assets/readme/fetch-route.svg)
 
+When the local engine honestly cannot read a page — a challenge it cannot mint, a shell that never hydrates — tier 2 renders that one page in an owned [Bladebro](https://github.com/dondai44423/bladebro) browser and feeds the resulting DOM through the same extractor, wall detector and content contract. The browser never gets the final word: a rendered challenge page is still a wall, and a short rendered page is content. The rendered page is then kept with its age, so the next read of that URL costs milliseconds instead of another browser; and what the render proves — the browser's cookie jar, the page's own request contract — is kept only where a local read proves it again, so a site that needed one render stops needing it. A host whose renders never carry content stops being escalated at all. Your agent sees one tool either way — the answer says which transport served it (`browser:lane0`, `browser:cache`) and carries the escalation trace.
+
 **The client stays consistent.** TLS, HTTP/2, headers, hints, and cookies belong to one identity. A clearance is spent by the identity that earned it. Successful identities and routes are learned per site.
 
 **JavaScript runs when it has a job.** A challenge can mint clearance in V8. An application shell can run its own program against a data-only DOM. Nothing is laid out or painted. When a successful content run reveals a reusable data request, the fetcher stores that request and replays it over HTTP on later encounters. A broken replay is discarded and re-learned.
@@ -257,7 +259,8 @@ Unlocker runs after a local wall, only with a configured key. Attempts can cost 
 | Situation | What happens |
 |---|---|
 | A page requires login | `wall.auth`. No sign-in, imported browser cookies, or stored login credentials. |
-| A human challenge remains | A named wall. No local hCaptcha, reCAPTCHA, Turnstile, or press-and-hold solver. An optional Unlocker may help. |
+| A page answers only a real browser | Tier 2 renders it once in an owned Bladebro browser (when one is installed), judges the DOM like any other read, and keeps the page with its age so the next read is cheap. `donsetch browser off` disables it. |
+| A human challenge remains | A named wall. donsetch runs no local hCaptcha, reCAPTCHA, Turnstile, or press-and-hold solver; the browser lane is a real browser and may clear a one-click check on its own, and a page that still shows a wall is reported as one. An optional Unlocker may help. |
 | Content needs layout or canvas | The fetch stays a declared shell if the program cannot produce readable content. Use a screenshot for pixels. |
 | A read hits its size or time limit | Partial content or a named failure, with continuation information when available. |
 | Local search engines rate-limit or cool down | Remaining healthy engines still cover most everyday queries; heavy research bursts can cool down every local engine at once, requiring an [optional search provider](#optional-keys) or [proxy pool](#proxies-without-the-guesswork). No invented results. |
@@ -273,7 +276,7 @@ Local processing still makes requests to the sites you ask for. Optional provide
 
 Run **`donsetch settings`** (alias `donsetch setting`) to configure every part of DonSeTch in an interactive terminal UI — no memorizing CLI flags or TOML keys:
 
-- **8 tabbed views** (`1`–`8` / `Tab`) with live cross-tab search (`/`): **Search** (including slow-network sequential mode, wave size, timeouts, keyless sources, SearXNG), **Fetch** (PDF, OCR threads/idle unload, DNS), **Providers** (add/remove/reset BYOK keys, switch default provider, register custom search plugins), **Proxies** (routing toggles, add/remove pool proxies, live latency/exit-IP probe), **Browser** (Chromium, external CDP, Unlocker bypass, TLS), **Server** (MCP/HTTP/auth), **Rules** (add/toggle/delete host rules + live URL tester), and **Presets** (one-click `Slow / High-RTT Network`, `Low-Memory MCP`, `Classic Web Engines Only`, `Balanced Default`).
+- **8 tabbed views** (`1`–`8` / `Tab`) with live cross-tab search (`/`): **Search** (including slow-network sequential mode, wave size, timeouts, keyless sources, SearXNG), **Fetch** (PDF, OCR threads/idle unload, DNS), **Providers** (add/remove/reset BYOK keys, switch default provider, register custom search plugins), **Proxies** (routing toggles, add/remove pool proxies, live latency/exit-IP probe), **Browser** (tier 2 and its lanes, Chromium, external CDP, Unlocker bypass, TLS), **Server** (MCP/HTTP/auth), **Rules** (add/toggle/delete host rules + live URL tester), and **Presets** (one-click `Slow / High-RTT Network`, `Low-Memory MCP`, `Classic Web Engines Only`, `Balanced Default`).
 - Every write validates against the full config schema before atomically updating `donsetch.toml` (preserving your comments) with `0600` permissions.
 
 ```bash
@@ -281,6 +284,11 @@ donsetch settings                            # Open the interactive terminal Set
 donsetch settings preset slow-network        # One-command slow-link preset (sequential + 15s timeout).
 donsetch settings set search.sequential true # Scriptable update for agents & automation.
 donsetch settings list --modified            # Inspect non-default settings (--json supported).
+donsetch browser status                      # Tier 2: the switch, the lanes, and what renders learned.
+donsetch browser off                         # Never start a browser for a fetch (on by default).
+donsetch browser harvest off                 # Speed-only mode: skip background state harvest (auto by default).
+donsetch browser warm                        # Start a lane now, so the next escalation is fast.
+donsetch browser reset [host]                 # Clear browser data, learned state & harvested cookies (all or one host).
 donsetch config show                         # Values and where each layer came from.
 donsetch doctor --deep                       # Live network, browser, and provider checks.
 donsetch status                              # Version, keys, proxies, and cache.

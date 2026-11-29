@@ -58,6 +58,7 @@ fn child(env_path: Option<PathBuf>) -> Child {
     }
     cmd.env("DONSETCH_NO_CONFIG_FILE", "1")
         .env("DONSETCH_ALLOW_PRIVATE_EGRESS", "1")
+        .env("DONSETCH_BROWSER__TIER", "off")
         .env("DONSETCH_CACHE_DIR", &dir);
     if let Some(path) = env_path {
         cmd.env("PATH", path);

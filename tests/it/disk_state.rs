@@ -36,6 +36,7 @@ fn fetch_with(cache: &std::path::Path, no_disk_state: bool) {
     cmd.args(["fetch", &page_server(), "--quiet"])
         .env("DONSETCH_NO_CONFIG_FILE", "1")
         .env("DONSETCH_ALLOW_PRIVATE_EGRESS", "1")
+        .env("DONSETCH_BROWSER__TIER", "off")
         .env("DONSETCH_CACHE_DIR", cache);
     if no_disk_state {
         cmd.env("DONSETCH_STATE__NO_DISK_STATE", "true");

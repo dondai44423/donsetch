@@ -684,6 +684,15 @@ impl Trace {
     pub(super) fn value(&self) -> Value {
         Value::Array(self.steps.clone())
     }
+
+    /// Did this call already record `stage`/`action`? Used to keep a second,
+    /// paid attempt from repeating an answer a browser already produced.
+    pub(super) fn ran(&self, stage: &str, action: &str) -> bool {
+        self.steps.iter().any(|step| {
+            step.get("stage").and_then(Value::as_str) == Some(stage)
+                && step.get("action").and_then(Value::as_str) == Some(action)
+        })
+    }
 }
 
 /// Classify a wall verdict into an errorKind for CLI exit codes.

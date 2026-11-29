@@ -127,6 +127,7 @@ pub async fn run(cmd: &str, args: &[String]) -> u8 {
             // A CLI invocation exits after this call; S-handles cannot be
             // resolved by the next process. Emit reusable URLs instead (#374).
             d.search_handles = false;
+            d.background_harvest = false;
             Arc::new(d)
         }
         Err(e) => {
@@ -888,6 +889,10 @@ pub fn print_top_help() {
         (
             "adapters",
             "Inspect built-in URL rewrite adapters and user plugins",
+        ),
+        (
+            "browser",
+            "Tier 2: the owned browser that renders a walled page (on, off, status, warm, reset)",
         ),
         (
             "stop",

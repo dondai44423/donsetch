@@ -21,7 +21,7 @@ pub mod fetch;
 mod http;
 pub mod hydrate;
 pub mod identity;
-mod mine;
+pub mod mine;
 mod splash;
 pub mod state;
 mod synthesize;
@@ -50,11 +50,12 @@ mod testkit;
 
 pub use classify::{Class, Wall};
 pub use contract::Contract;
-pub use fetch::{Attempt, Outcome};
+pub use fetch::{Attempt, ContractProof, CookieProof, Outcome};
 pub use http::{
-    add_trust_pem, default_hop, proxy_url, Cancel, Hop, HopGuard, Kind, Policy, RequestStart,
-    ResponseHead, CANCELLED, DOCUMENT_BODY_MAX, REDIRECTS_MAX,
+    add_trust_pem, base64, default_hop, proxy_url, Cancel, Hop, HopGuard, Kind, Policy,
+    RequestStart, ResponseHead, CANCELLED, DOCUMENT_BODY_MAX, REDIRECTS_MAX,
 };
+pub use mine::{BlueprintKind, MinedContract};
 
 use std::sync::Mutex;
 use std::time::Duration;
@@ -359,6 +360,123 @@ impl Session {
     /// A copy of what the session has learned so far.
     pub fn state(&self) -> state::State {
         lock(&self.state).clone()
+    }
+
+    /// Store cookies harvested outside this session's own wire — a browser
+    /// render — for `(host, identity)`, and write them when the session
+    /// persists. What is stored is what that identity's next request sends, so
+    /// the caller proves them with a real request (see [`Session::forget_cookies`]
+    /// for the failure path) rather than trusting the render's word.
+    pub fn learn_cookies(&self, host: &str, identity: &str, cookies: Vec<state::StoredCookie>) {
+        if cookies.is_empty() {
+            return;
+        }
+        let host = host.to_ascii_lowercase();
+        self.mutate(move |state| state.store_cookies(&host, identity, cookies));
+    }
+
+    /// Drop every cookie `identity` holds for `host`: a harvested set whose
+    /// proof did not hold is worse than none.
+    pub fn forget_cookies(&self, host: &str, identity: &str) {
+        let host = host.to_ascii_lowercase();
+        self.mutate(move |state| state.forget_cookies(&host, identity));
+    }
+
+    /// Remember `identity` as the preferred first-contact identity for `host`
+    /// once harvested cookies have been proven on a real local request.
+    pub fn prefer_identity(&self, host: &str, identity: &str) {
+        let host = host.to_ascii_lowercase();
+        let identity = identity.to_string();
+        self.mutate(move |state| {
+            state.origin_mut(&host).chosen = Some(identity);
+        });
+    }
+
+    /// Store a request contract mined outside this session's own lane — from a
+    /// browser render — and write it when the session persists. Marks the host's
+    /// route as `"replay"` so the next encounter tries the mined contract before
+    /// hitting a walled HTML shell; the replay path verifies it structurally on
+    /// every use and drops it on a break, so a stale contract costs one request,
+    /// never a wrong answer.
+    pub fn learn_contract(&self, contract: MinedContract) {
+        let host = contract.host.to_ascii_lowercase();
+        self.mutate(move |state| {
+            state.store_contract(contract);
+            state.origin_mut(&host).route = Some("replay".into());
+        });
+    }
+
+    /// True when the session holds a mined request contract matching `(host, url)`.
+    pub fn has_contract_for(&self, host: &str, url: &str) -> bool {
+        let host = host.to_ascii_lowercase();
+        lock(&self.state).contract_any(&host, url).is_some()
+    }
+
+    /// Clear all cookies and replay contracts stored for `host` (used by
+    /// `donsetch browser reset [host]`), persisting when the session persists.
+    pub fn reset_host(&self, host: &str) {
+        let host = host.to_ascii_lowercase();
+        self.mutate(move |state| {
+            state.forget_all_cookies_for_host(&host);
+            state.forget_contracts_for_host(&host);
+        });
+    }
+
+    /// Prove candidate cookies in complete isolation (cloned worker state; never
+    /// mutates the live shared jar). Returns a [`CookieProof`] checked against
+    /// the generic content contract (`Class::Content`).
+    pub fn prove_cookies(
+        &self,
+        url: &str,
+        host: &str,
+        identity: &str,
+        cookies: &[state::StoredCookie],
+        allow_private: bool,
+        timeout: std::time::Duration,
+    ) -> CookieProof {
+        let mut worker = lock(&self.idle).pop().unwrap_or_else(|| {
+            fetch::Worker::learning(state::State::default(), std::sync::Arc::clone(&self.cache))
+        });
+        let snapshot = lock(&self.state).clone();
+        worker.swap_state(snapshot);
+        let proof = worker.prove_cookies(url, host, identity, cookies, allow_private, timeout);
+        let _ = worker.swap_state(state::State::default());
+        lock(&self.idle).push(worker);
+        proof
+    }
+
+    /// Prove a mined contract against the session's current cookie jar (plus any
+    /// candidate `extra_cookies` on the isolated worker snapshot) with one
+    /// bounded plain-HTTP call before deciding whether to store it.
+    pub fn prove_contract(
+        &self,
+        doc_url: &str,
+        contract: &MinedContract,
+        extra_cookies: &[state::StoredCookie],
+        allow_private: bool,
+        timeout: std::time::Duration,
+    ) -> ContractProof {
+        let mut worker = lock(&self.idle).pop().unwrap_or_else(|| {
+            fetch::Worker::learning(state::State::default(), std::sync::Arc::clone(&self.cache))
+        });
+        let snapshot = lock(&self.state).clone();
+        worker.swap_state(snapshot);
+        let proof = worker.prove_contract(doc_url, contract, extra_cookies, allow_private, timeout);
+        let _ = worker.swap_state(state::State::default());
+        lock(&self.idle).push(worker);
+        proof
+    }
+
+    /// Apply one change to the shared state the way a learning call does:
+    /// diff against the prior copy, fold in, and write when persisting.
+    fn mutate(&self, change: impl FnOnce(&mut state::State)) {
+        let before = lock(&self.state).clone();
+        {
+            let mut shared = lock(&self.state);
+            change(&mut shared);
+        }
+        let after = lock(&self.state).clone();
+        self.learn(&before, &after);
     }
 }
 

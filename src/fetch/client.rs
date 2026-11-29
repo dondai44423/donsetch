@@ -100,6 +100,12 @@ impl Fetcher {
         &self.profile
     }
 
+    /// The v5 layer itself: learned state, harvested cookies and contracts, and
+    /// the one-request path a proof uses.
+    pub fn layer(&self) -> &crate::fetch::layer::LayerFetcher {
+        &self.v5
+    }
+
     /// Names of the cookies any identity holds for `host` (values stay inside
     /// the fetch layer).
     pub fn cookie_names(&self, host: &str) -> Vec<String> {

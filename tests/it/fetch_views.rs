@@ -80,6 +80,7 @@ fn hermetic(cmd: &mut Command, dir: &std::path::Path) {
     }
     cmd.env("DONSETCH_NO_CONFIG_FILE", "1")
         .env("DONSETCH_ALLOW_PRIVATE_EGRESS", "1")
+        .env("DONSETCH_BROWSER__TIER", "off")
         .env("DONSETCH_CACHE_DIR", dir);
 }
 

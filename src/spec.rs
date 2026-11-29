@@ -255,11 +255,11 @@ const REMOVED_FETCH_PARAMS: &[(&str, &str)] = &[
     ),
     (
         "tier",
-        "tier was removed: every web_fetch runs the local engine, with no browser tier",
+        "tier was removed: escalation is automatic — a page the local engine can only read as a wall or a shell is rendered once in the owned browser, then judged like any other page (`donsetch browser off` turns it off)",
     ),
     (
         "actions",
-        "actions was removed: every web_fetch runs the local engine, with no browser drive",
+        "actions was removed: the browser tier renders and reads only — it never clicks, types or signs in",
     ),
     ("shot", "shot was removed: use web_screenshot for captures"),
     (
@@ -1122,7 +1122,7 @@ mod tests {
         let schema = mcp_schema(tool);
         let props = &schema["inputSchema"]["properties"];
         for (name, replacement) in [
-            ("actions", "local engine"),
+            ("actions", "renders and reads only"),
             ("shot", "web_screenshot"),
             ("budget_tokens", "max_chars"),
             ("mode", "max_chars"),
@@ -1435,9 +1435,9 @@ mod tests {
         assert!(err.contains("unknown parameter"), "{err}");
     }
 
-    // The tier argument was removed with the browser tier (v5): every
-    // fetch runs the one local engine. A learned `tier` gets the
-    // removal spelled out, like `archive`.
+    // The tier argument was removed (v5) and stays removed: escalation is now
+    // automatic, so a learned `tier` gets told what replaced it instead of a
+    // bare unknown-parameter error.
     #[test]
     fn removed_tier_argument_gets_a_removal_note() {
         let err = check_args(
@@ -1446,7 +1446,8 @@ mod tests {
         )
         .expect_err("tier must not be accepted");
         assert!(err.contains("tier was removed"), "{err}");
-        assert!(err.contains("local engine"), "{err}");
+        assert!(err.contains("automatic"), "{err}");
+        assert!(err.contains("donsetch browser off"), "{err}");
     }
 
     #[test]

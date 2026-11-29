@@ -112,6 +112,7 @@ fn render_checks(checks: &[(String, String, String, String)]) {
                 "Installation",
                 "Chrome/Chromium",
                 "Browser launch",
+                "Browser tier (tier 2)",
                 "Auth profile",
                 "ONNX Runtime",
                 "PDFium",
@@ -422,6 +423,8 @@ pub async fn run(args: &[String]) {
     // Browser availability means a real launch and selftest, including in
     // default mode. Deep adds network/provider probes.
     report!("Browser launch", check_browser_launch().await);
+    // Tier 2: the browser that renders a page the local engine cannot read.
+    report!("Browser tier (tier 2)", check_browser_tier());
     if deep {
         // Captive portal: generate_204 must stay 204. A hotel/airport
         // login page answering 200/302 is the classic "TLS works but
@@ -1318,6 +1321,37 @@ fn probe_writable(dir: &Path) -> std::io::Result<()> {
     let file = options.open(&path)?;
     drop(file);
     std::fs::remove_file(path)
+}
+
+/// Tier 2: is there a browser to render a walled page, and is it allowed?
+/// A missing driver is not a failure — the local engine is then the whole
+/// system — so it reports a warning that says exactly that.
+fn check_browser_tier() -> CheckResult {
+    let cfg = &crate::config::cfg().browser;
+    if cfg.tier == crate::config::BrowserTier::Off {
+        return CheckResult::Pass("off: the local engine is the whole system".into());
+    }
+    match crate::fetch::browser::tier() {
+        Some(tier) => {
+            let version = tier.version().unwrap_or_else(|| "version unknown".into());
+            let lanes: Vec<String> = (0..tier.lanes())
+                .map(|id| match tier.launch_ms(id) {
+                    0 => format!("lane{id} warm"),
+                    ms if ms < 16_000 => format!("lane{id} idle"),
+                    _ => format!("lane{id} cold"),
+                })
+                .collect();
+            CheckResult::Pass(format!(
+                "{version} · {} · {} lane(s) {}",
+                tier.binary().display(),
+                tier.lanes(),
+                lanes.join(", ")
+            ))
+        }
+        None => CheckResult::Warn(
+            "off (no bladebro installed) — the local engine is the whole system".into(),
+        ),
+    }
 }
 
 fn check_cache_dir() -> CheckResult {

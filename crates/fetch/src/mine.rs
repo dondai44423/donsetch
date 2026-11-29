@@ -483,12 +483,14 @@ struct Templated {
 
 fn template(document_url: &str, entry: &TranscriptEntry) -> Option<Templated> {
     let doc = UrlParts::parse(document_url)?;
-    let request_body = entry
+    let raw_body = entry
         .request_body
+        .as_deref()
+        .filter(|b| !b.is_empty())
+        .and_then(crate::http::unbase64);
+    let body_text = raw_body
         .as_ref()
-        .and_then(|body| crate::http::unbase64(body))
-        .unwrap_or_default();
-    let body_text = String::from_utf8(request_body).ok();
+        .and_then(|bytes| String::from_utf8(bytes.clone()).ok());
 
     // Which document components actually parameterize the app's request? Only
     // components whose substitution changes the request URL, kept headers, or
@@ -590,10 +592,11 @@ fn template(document_url: &str, entry: &TranscriptEntry) -> Option<Templated> {
             }
             (Some(text), false)
         }
-        None => (
-            entry.request_body.clone().filter(|body| !body.is_empty()),
-            true,
-        ),
+        None => {
+            let raw_b64 = entry.request_body.clone().filter(|body| !body.is_empty());
+            let is_b64 = raw_b64.is_some();
+            (raw_b64, is_b64)
+        }
     };
     Some(Templated {
         shape,

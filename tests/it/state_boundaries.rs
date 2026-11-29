@@ -1,7 +1,7 @@
 //! Persisted learning boundaries use the actual library's disk writes, not
 //! the unit build's no-op save. Depends on nextest's per-test process sandbox.
 
-use donsetch::state::{GhostState, RouteDecision, cookies_fresh_at, now};
+use donsetch::state::{GhostState, now};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
@@ -32,21 +32,6 @@ fn persisted_observation_counters_saturate_without_losing_the_observation() {
             |s| s.record_cold_walled(HOST, Some("owned")),
             &["fetch_count", "walled_count", "t1_samples"],
         ),
-        (
-            "warm-ok",
-            |s| s.record_warm_ok(HOST, &[]),
-            &["fetch_count", "warm_ok_count", "warm_samples"],
-        ),
-        (
-            "warm-stale",
-            |s| s.record_warm_stale(HOST),
-            &[
-                "fetch_count",
-                "warm_fail_count",
-                "warm_fail_streak",
-                "warm_samples",
-            ],
-        ),
     ];
     let mut failures = Vec::new();
     let mut reached = 0;
@@ -64,14 +49,7 @@ fn persisted_observation_counters_saturate_without_losing_the_observation() {
                 assert_eq!(saved["profiles"][HOST][*field], json!(u32::MAX));
                 // A saturated count must not suppress the observation or save.
                 let p = &saved["profiles"][HOST];
-                match *name {
-                    "fetch" | "cold-ok" | "cold-wall" => {
-                        assert!(p["last_cold_check"].as_u64().unwrap() > 0)
-                    }
-                    "warm-ok" => assert!(p["last_refreshed"].as_u64().unwrap() > 0),
-                    "warm-stale" => assert!(p["observed_lifetime"].as_u64().unwrap() >= 120),
-                    _ => unreachable!(),
-                }
+                assert!(p["last_cold_check"].as_u64().unwrap() > 0);
             }));
             reached += 1;
             assert_eq!(std::fs::read(original).unwrap(), bytes, "seed changed");
@@ -80,7 +58,7 @@ fn persisted_observation_counters_saturate_without_losing_the_observation() {
             }
         }
     }
-    assert_eq!(reached, 13);
+    assert_eq!(reached, 6);
     assert!(
         failures.is_empty(),
         "persisted counter failures: {failures:?}"
@@ -88,46 +66,21 @@ fn persisted_observation_counters_saturate_without_losing_the_observation() {
 }
 
 #[test]
-fn persisted_future_solve_is_not_fresh_or_warm() {
-    for future in [now() + 3600, u64::MAX] {
+fn persisted_future_browser_backoff_does_not_create_an_immortal_lock() {
+    for future in [now() + 86_400 * 30, u64::MAX] {
         let seed = json!({"version": 3, "profiles": {HOST: {
-            "needs_tier2": true, "last_solved": future,
-            "last_cold_check": now(), "replay_ok": true,
-            "cookies": [{"name": "cf_clearance", "value": "owned", "domain": HOST}]
+            "browser": {
+                "fail_streak": 2,
+                "last_fail": future,
+                "tightened_until": future,
+                "tightened_reason": "rate limited (429) on this IP"
+            }
         }}});
-        let (mut state, original, bytes) = copied_state(&seed);
-        assert!(!cookies_fresh_at(&state.profiles[HOST], now()));
-        assert!(matches!(
-            state.route_for_class(HOST, "direct"),
-            RouteDecision::SkipToSolve
-        ));
-        assert_eq!(state.route_stats().2, 0);
-        state.profiles.get_mut(HOST).unwrap().last_solved = now();
-        assert!(cookies_fresh_at(&state.profiles[HOST], now()));
-        assert!(matches!(
-            state.route_for_class(HOST, "direct"),
-            RouteDecision::Warm(_)
-        ));
-        assert_eq!(std::fs::read(original).unwrap(), bytes);
-    }
-}
-
-#[test]
-fn persisted_future_cold_check_rearms_instead_of_skipping_http_forever() {
-    for future in [now() + 3600, u64::MAX] {
-        let seed = json!({"version": 3, "profiles": {HOST: {
-            "needs_tier2": true, "last_cold_check": future
-        }}});
-        let (mut state, original, bytes) = copied_state(&seed);
-        assert!(matches!(
-            state.route_for_class(HOST, "direct"),
-            RouteDecision::RecheckCold
-        ));
-        state.record_probe_inconclusive(HOST);
-        assert!(matches!(
-            GhostState::load().route_for_class(HOST, "direct"),
-            RouteDecision::SkipToSolve
-        ));
+        let (state, original, bytes) = copied_state(&seed);
+        let mem = state.browser_memory(HOST);
+        assert!(!mem.exhausted(now()));
+        assert!(mem.ip_cooldown(now()).is_none());
+        assert_eq!(state.route_stats().3, 0);
         assert_eq!(std::fs::read(original).unwrap(), bytes);
     }
 }
@@ -139,16 +92,9 @@ fn persisted_future_wall_failure_does_not_create_an_immortal_cooldown() {
             "wall_fail_streak": 2, "last_wall_fail": future
         }}});
         let (mut state, original, bytes) = copied_state(&seed);
-        assert!(matches!(
-            state.route_for_class(HOST, "direct"),
-            RouteDecision::Cold
-        ));
         assert_eq!(state.route_stats().3, 0);
         state.record_cold_walled(HOST, Some("owned"));
-        assert!(matches!(
-            GhostState::load().route_for_class(HOST, "direct"),
-            RouteDecision::SolveCooldown(_)
-        ));
+        assert_eq!(GhostState::load().route_stats().3, 1);
         assert_eq!(std::fs::read(original).unwrap(), bytes);
     }
 }
@@ -161,10 +107,23 @@ fn persisted_future_network_failure_is_not_recent_evidence() {
     ]}}});
     let (state, original, bytes) = copied_state(&seed);
     assert_eq!(state.recent_network_failures(HOST), 1);
-    assert!(matches!(
-        state.route_for_class(HOST, "direct"),
-        RouteDecision::Cold
-    ));
+    assert_eq!(state.recent_host_pressure(HOST), 1);
+    assert_eq!(std::fs::read(original).unwrap(), bytes);
+}
+
+#[test]
+fn persisted_legacy_v4_fields_load_cleanly_without_error() {
+    let seed = json!({"version": 3, "profiles": {HOST: {
+        "needs_tier2": true,
+        "fetch_count": 4,
+        "cookies": [{"name": "cf_clearance", "value": "owned", "domain": HOST}],
+        "replay_ok": true,
+        "observed_lifetime": 300,
+        "warm_ok_count": 2
+    }}});
+    let (state, original, bytes) = copied_state(&seed);
+    assert_eq!(state.profiles[HOST].fetch_count, 4);
+    assert!(state.profiles[HOST].needs_tier2);
     assert_eq!(std::fs::read(original).unwrap(), bytes);
 }
 

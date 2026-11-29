@@ -25,6 +25,33 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// Result of an isolated plain-HTTP cookie proof (never mutates shared state).
+#[derive(Clone, Debug)]
+pub struct CookieProof {
+    /// True only when the response was HTTP 2xx AND passed the generic content
+    /// contract as `Class::Content` (rejects walls, challenges, and 200 SPA shells).
+    pub ok: bool,
+    pub status: u16,
+    pub final_url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+/// Result of an isolated plain-HTTP contract proof (never mutates shared state).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ContractProof {
+    pub ok: bool,
+    pub sent_cookie: bool,
+}
+
+/// Host extracted from a final response URL, falling back to the requested host.
+fn response_host(url: &str, fallback: &str) -> String {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .unwrap_or_else(|| fallback.to_ascii_lowercase())
+}
+
 #[derive(Clone, Debug)]
 pub struct Options {
     /// Keep the response body on the outcome (inspection runs only).
@@ -566,30 +593,31 @@ impl Worker {
 
     /// A mined contract's replay: the request the app's own program made when
     /// it assembled this document, as plain HTTP, on the identity and jar that
-    /// mined it, before any JavaScript runs. `None` when there is no contract
-    /// for this URL shape, or it no longer answers; a failed replay is dropped
-    /// and the lane gets its turn, which mines a fresh one.
+    /// mined it, before any JavaScript runs (or before a walled HTML document is
+    /// even requested, when `origin.route == "replay"`). `None` when there is no
+    /// contract for this URL shape, or it no longer answers; a failed replay is
+    /// dropped and the encounter falls through normally.
     #[allow(clippy::too_many_arguments)]
     fn replay_contract(
         &mut self,
         url: &str,
         host: &str,
-        document: &crate::http::Response,
+        doc_url: &str,
         options: &Options,
         started: Instant,
         first_ms: f64,
         attempts: &mut Vec<Attempt>,
         spent_state: bool,
     ) -> Option<Outcome> {
-        let doc_host = url::Url::parse(&document.url)
+        let doc_host = url::Url::parse(doc_url)
             .ok()
             .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
             .unwrap_or_else(|| host.to_string());
         let (contract_host, contract) =
-            if let Some((c, _)) = self.state.contract_any(&doc_host, &document.url) {
+            if let Some((c, _)) = self.state.contract_any(&doc_host, doc_url) {
                 (doc_host, c)
             } else {
-                let (c, _) = self.state.contract_any(host, &document.url)?;
+                let (c, _) = self.state.contract_any(host, doc_url)?;
                 (host.to_string(), c)
             };
         // The contract is bound to the identity that mined it: the document may
@@ -600,7 +628,7 @@ impl Worker {
         if remaining.as_millis() < 700 {
             return None;
         }
-        let (request_url, headers, body) = contract.materialize(&document.url, &document.url)?;
+        let (request_url, headers, body) = contract.materialize(doc_url, doc_url)?;
         let limits = options.content.clone();
         let guard = crate::envelope::Guard::with_policy(
             limits.clone(),
@@ -681,12 +709,7 @@ impl Worker {
         match response {
             Ok(response) if (200..300).contains(&response.status) => {
                 let body_text = &response.body;
-                match contract.extract_payload(
-                    body_text,
-                    &request_url,
-                    &document.url,
-                    &contract_host,
-                ) {
+                match contract.extract_payload(body_text, &request_url, doc_url, &contract_host) {
                     Some(payload) => {
                         attempts.push(Attempt {
                             identity: identity.name.to_string(),
@@ -725,7 +748,7 @@ impl Worker {
                             host: host.to_string(),
                             // Preserve any redirect the document followed,
                             // while keeping the internal API URL private.
-                            final_url: document.url.clone(),
+                            final_url: doc_url.to_string(),
                             class: Class::Content,
                             identity: Some(identity.name.to_string()),
                             status: response.status,
@@ -791,6 +814,159 @@ impl Worker {
         None
     }
 
+    /// Prove candidate cookies on an isolated worker clone (never mutating shared
+    /// session state). Succeeds only when the live response is HTTP 2xx AND passes
+    /// the generic content contract as `Class::Content` (rejecting walls,
+    /// challenges, and unhydrated HTTP 200 SPA shells).
+    pub fn prove_cookies(
+        &mut self,
+        url: &str,
+        host: &str,
+        identity_name: &str,
+        cookies: &[StoredCookie],
+        allow_private: bool,
+        timeout: Duration,
+    ) -> CookieProof {
+        let empty = CookieProof {
+            ok: false,
+            status: 0,
+            final_url: url.to_string(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        let Some(identity) = identity::lookup(identity_name) else {
+            return empty;
+        };
+        let host = host.to_ascii_lowercase();
+        if !cookies.is_empty() {
+            self.state
+                .store_cookies(&host, identity.name, cookies.to_vec());
+        }
+        self.proxy = None;
+        self.guard_key = if allow_private {
+            WireGuardKey::PrivateHost(host.clone())
+        } else {
+            WireGuardKey::PublicOnly
+        };
+        self.guard = Some(crate::envelope::Guard::with_policy(
+            crate::envelope::Limits::default(),
+            if allow_private { &host } else { "" },
+            allow_private,
+        ));
+        self.policy = crate::http::Policy {
+            follow: true,
+            request_max: timeout,
+            hop_cookies: self.cookie_lookup(identity.name),
+            ..crate::http::Policy::default()
+        };
+        let cookie = self.state.cookie_header_for(url, identity.name);
+        let result = self.wire(identity).and_then(|wire| {
+            wire.call(
+                identity,
+                crate::http::Call {
+                    method: "GET",
+                    url,
+                    cookie: cookie.as_deref(),
+                    timeout,
+                    extra: &[],
+                    body: None,
+                    cap: Some(4 << 20),
+                    kind: crate::http::Kind::Navigate,
+                },
+            )
+        });
+        self.release();
+        let Ok(response) = result else {
+            return empty;
+        };
+        let contract = Contract::generic();
+        let content = verify_response(
+            response.status,
+            &response.headers,
+            &response.body,
+            &response.url,
+            &contract,
+            true,
+        );
+        let verdict = classify(Evidence {
+            status: response.status,
+            body: &response.body,
+            content_ok: content.passed,
+            headers: &response.headers,
+        });
+        let ok = (200..300).contains(&response.status)
+            && content.passed
+            && verdict.class == Class::Content;
+        CookieProof {
+            ok,
+            status: response.status,
+            final_url: response.url,
+            headers: response.headers,
+            body: response.raw.unwrap_or_else(|| response.body.into_bytes()),
+        }
+    }
+
+    /// Prove a mined request contract with one bounded plain-HTTP call on its
+    /// bound identity and cookie jar (including any candidate `extra_cookies`
+    /// staged on this isolated worker), without mutating shared state.
+    pub fn prove_contract(
+        &mut self,
+        doc_url: &str,
+        contract: &crate::mine::MinedContract,
+        extra_cookies: &[StoredCookie],
+        allow_private: bool,
+        timeout: Duration,
+    ) -> ContractProof {
+        let Some(identity) = identity::lookup(&contract.identity) else {
+            return ContractProof::default();
+        };
+        let Some((request_url, headers, body)) = contract.materialize(doc_url, doc_url) else {
+            return ContractProof::default();
+        };
+        let limits = Options::default().content;
+        let contract_host = contract.host.to_ascii_lowercase();
+        if !extra_cookies.is_empty() {
+            self.state
+                .store_cookies(&contract_host, identity.name, extra_cookies.to_vec());
+        }
+        let guard =
+            crate::envelope::Guard::with_policy(limits.clone(), &contract_host, allow_private);
+        if guard.check_url(&request_url).is_err() {
+            return ContractProof::default();
+        }
+        let Ok(wire) = Wire::guarded(identity, &guard, self.proxy.as_deref()) else {
+            return ContractProof::default();
+        };
+        let cookie = self.state.cookie_header_for(&request_url, identity.name);
+        let sent_cookie = cookie.is_some();
+        let extra: Vec<(&str, &str)> = headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        let Ok(response) = wire.call(
+            identity,
+            crate::http::Call {
+                method: &contract.method,
+                url: &request_url,
+                cookie: cookie.as_deref(),
+                timeout,
+                extra: &extra,
+                body: body.as_deref(),
+                cap: Some(limits.response_body_max),
+                kind: crate::http::Kind::Subresource,
+            },
+        ) else {
+            return ContractProof::default();
+        };
+        if !(200..300).contains(&response.status) {
+            return ContractProof::default();
+        }
+        let ok = contract
+            .extract_payload(&response.body, &request_url, doc_url, &contract_host)
+            .is_some();
+        ContractProof { ok, sent_cookie }
+    }
+
     /// One content-lane run on a shell document: the page's own program, in the
     /// engine, as the identity that received the document and against the state
     /// it owns. A produced document that passes the contract is content, and the
@@ -823,7 +999,7 @@ impl Worker {
             if let Some(outcome) = self.replay_contract(
                 url,
                 host,
-                response,
+                &response.url,
                 options,
                 started,
                 first_ms,
@@ -1392,6 +1568,17 @@ impl Worker {
         }
     }
 
+    /// Build a cheap `Arc`-snapshotted redirect-hop cookie lookup for `identity`.
+    fn cookie_lookup(&self, identity: &'static str) -> Option<crate::http::CookieLookup> {
+        if self.state.cookies.is_empty() {
+            return None;
+        }
+        let jar = self.state.cookies.clone();
+        Some(Arc::new(move |url: &str| {
+            crate::state::cookie_header_for_jar(&jar, url, identity)
+        }))
+    }
+
     fn wire(&mut self, identity: &'static Identity) -> Result<&Wire, String> {
         let guard_key = if self.guard.is_some() && self.proxy.is_none() {
             self.guard_key.clone()
@@ -1487,8 +1674,10 @@ impl Worker {
         }
         let stateless_redirect = is_stateless_redirect_url(&once.url);
         let cookie = if once.cookies && !stateless_redirect {
+            self.policy.hop_cookies = self.cookie_lookup(identity.name);
             self.state.cookie_header_for(&once.url, identity.name)
         } else {
+            self.policy.hop_cookies = None;
             None
         };
         let headers: Vec<(&str, &str)> = once
@@ -1515,7 +1704,9 @@ impl Worker {
         let response = result?;
         if once.cookies && !stateless_redirect {
             let cookies = response.cookies.iter().map(stored).collect();
-            self.state.store_cookies(&host, identity.name, cookies);
+            let final_host = response_host(&response.url, &host);
+            self.state
+                .store_cookies(&final_host, identity.name, cookies);
         }
         Ok(crate::Reply {
             status: response.status,
@@ -2225,6 +2416,31 @@ impl Worker {
             .origins
             .get(&host)
             .and_then(|origin| origin.route.clone());
+        // A mined request contract (from V8 or a tier-2 browser harvest) can
+        // answer directly over plain HTTP before touching a walled HTML shell.
+        // If it breaks, it is dropped immediately and the encounter proceeds.
+        let has_custom_predicates = contract.title_contains.is_some()
+            || contract.text_contains.is_some()
+            || contract.selectors.is_some()
+            || contract.allowed_origins.is_some();
+        if !has_custom_predicates
+            && routed.as_deref() == Some("replay")
+            && self.state.contract_any(&host, url).is_some()
+        {
+            if let Some(outcome) =
+                self.replay_contract(url, &host, url, options, started, 0.0, &mut attempts, false)
+            {
+                return outcome;
+            }
+            if self.persist {
+                if let Some(origin) = self.state.origins.get_mut(&host).map(Arc::make_mut) {
+                    if origin.route.as_deref() == Some("replay") {
+                        origin.route = None;
+                    }
+                }
+                self.save_state();
+            }
+        }
         if planned.is_some() && (routed.as_deref() == Some("data") || preferred) {
             if let Some(identity) = order.first().and_then(|name| identity::lookup(name)) {
                 data_tried = true;
@@ -2368,6 +2584,11 @@ impl Worker {
             };
             let pending_entry = self.pending.as_ref().map(|pending| pending.entry.clone());
             let mut validators_sent = !conditional.is_empty();
+            self.policy.hop_cookies = if stateless_redirect {
+                None
+            } else {
+                self.cookie_lookup(identity.name)
+            };
             let mut response = {
                 let wire = match self.wire(identity) {
                     Ok(wire) => wire,
@@ -2703,8 +2924,9 @@ impl Worker {
             // every request look like a browser that has never been here, and
             // loses the one thing the origin just offered.
             if !stateless_redirect {
+                let cookie_host = response_host(&response.url, &host);
                 self.state
-                    .store_cookies(&host, identity.name, cookies.clone());
+                    .store_cookies(&cookie_host, identity.name, cookies.clone());
             }
             // A browser answers a challenge that handed it a cookie with that
             // cookie. The same client asks once more, before any other identity
@@ -3530,10 +3752,14 @@ impl Worker {
                     }
                 }
             }
-            // A rate limit that names when to come back is about this address,
-            // not this client: asking again now as someone else is the burst
-            // that escalates a site. The wait is the answer.
-            let told_to_wait = response.status == 429 && retry_hint(&response.headers).is_some();
+            // A rate limit (429) that names Retry-After, returns an empty body
+            // (e.g. Kasada 0-byte 429), or repeats across two client classes is
+            // about this IP, not the fingerprint: hammering 3-4 identities wastes
+            // seconds and worsens IP reputation.
+            let told_to_wait = response.status == 429
+                && (retry_hint(&response.headers).is_some()
+                    || response.body.trim().is_empty()
+                    || last_answer.is_some_and(|(_, st, _)| st == 429));
             // Two identities in a row were shown the same text and no wall named
             // itself: the client is not what the site is reacting to, and the
             // next will be shown it too. Text, not bytes: a per-request nonce in

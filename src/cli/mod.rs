@@ -12,6 +12,7 @@
 
 pub mod adapters;
 pub mod args;
+pub mod browser;
 pub mod doctor;
 pub mod download;
 pub mod keys;

@@ -1,46 +1,20 @@
 //! Disk-backed self-improving fetch intelligence.
 //!
-//! Every fetch is both an action AND an observation. This store
-//! learns from each outcome and routes the next fetch more
-//! efficiently: domains known to be walled fail fast, warm
-//! clearance cookies ride when they can be trusted, and they are
-//! kept alive by write-back from successful warm fetches.
-//!
-//! One persistent store:
-//!
-//! - **Domain profiles**: per-host routing intelligence + cookie
-//!   vault. `route_for(host)` decides the route; `record_*`
-//!   methods observe outcomes.
+//! Every fetch is both an action AND an observation. This store records
+//! per-host wall history, tier-2 browser render outcomes (learned render TTL,
+//! harvest rungs, per-host IP-health backoff), human-only refusal stamps, and
+//! per-host personas. Wire cookies and request contracts live in
+//! `crates/fetch` (`v5/state.json`), bound to `(host, identity)`.
 //!
 //! File: ~/.cache/donsetch/ghost-state.json (atomic writes).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
 
 // ────────────────────────── types ──────────────────────────
-
-/// A cookie with its server-set expiry. `None` = session cookie
-/// (no server-declared expiry; the adaptive-TTL layer fills in).
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct CookieRecord {
-    pub name: String,
-    pub value: String,
-    pub domain: String,
-    #[serde(default)]
-    pub path: String,
-    #[serde(default)]
-    pub expires_at: Option<u64>, // unix seconds; None = session
-    #[serde(default)]
-    pub secure: bool,
-    #[serde(default)]
-    pub http_only: bool,
-    #[serde(default)]
-    pub same_site: String,
-}
 
 /// A recent human-only refusal, scoped to one URL, route and cookie epoch.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -59,30 +33,19 @@ fn human_url_hash(url: &str) -> String {
         .collect()
 }
 
-/// Per-domain intelligence. Evolves with every fetch outcome.
+/// Per-domain intelligence. Evolves with every fetch and tier-2 outcome.
+/// Unknown legacy v4 fields in existing `ghost-state.json` files are ignored
+/// cleanly on load (no `deny_unknown_fields`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DomainProfile {
     #[serde(default)]
     pub human_wall: Option<HumanWall>,
-    // === Clearance cookies (bot-wall state only) ===
-    #[serde(default)]
-    pub cookies: Vec<CookieRecord>,
-    /// When tier 2 last solved (unix seconds).
-    #[serde(default)]
-    pub last_solved: u64,
-    /// When tier 1 last refreshed cookies via Set-Cookie write-back.
-    #[serde(default)]
-    pub last_refreshed: u64,
 
-    // === Routing intelligence ===
+    // === Observation counters ===
     #[serde(default)]
     pub fetch_count: u32,
     #[serde(default)]
     pub walled_count: u32,
-    #[serde(default)]
-    pub warm_ok_count: u32,
-    #[serde(default)]
-    pub warm_fail_count: u32,
 
     // === Wall signature ===
     #[serde(default)]
@@ -90,84 +53,46 @@ pub struct DomainProfile {
     /// Known to be walled (a challenge was seen here).
     #[serde(default)]
     pub needs_tier2: bool,
-    /// Last time the host was tried cold (for wall-removal recheck).
+    /// Last time the host was tried cold (for wall-removal probe cadence).
     #[serde(default)]
     pub last_cold_check: u64,
 
-    // === Adaptive TTL ===
-    /// Shortest observed cookie lifetime (learned from warm-stale).
-    /// When cookies die before their stated expiry, the system
-    /// learns the real lifetime and re-solves proactively.
-    #[serde(default)]
-    pub observed_lifetime: Option<u64>,
-    /// Consecutive warm fetches that hit a wall. A single warm
-    /// failure is often transient (challenge rotation, vendor
-    /// hiccup); two in a row is a real stale.
-    #[serde(default)]
-    pub warm_fail_streak: u32,
-    /// Tier-1 replay of ghost-harvested cookies VERIFIED working
-    /// (the post-solve tier-1 retry came back ContentOk). Warm
-    /// routing is only offered after a verified replay : cookies
-    /// that the vendor binds to the browser fingerprint never
-    /// earn a doomed tier-1 roundtrip.
-    #[serde(default)]
-    pub replay_ok: bool,
-
-    // === Solve-failure memory (fail fast, honestly) ===
-    /// Consecutive ghost passes where the wall persisted even in a
-    /// REAL browser (challenge never cleared, content never came).
-    /// Two in a row puts the domain into a cooldown: the odds the
-    /// same host clears the same wall 20 minutes later are slim,
-    /// so fetches fail fast with an honest answer instead of
-    /// burning a full browser cycle per attempt.
+    // === Consecutive wall-failure memory ===
+    /// Consecutive cold local fetches that hit a wall.
     #[serde(default)]
     pub wall_fail_streak: u32,
-    /// Unix seconds of the most recent wall-persisted ghost pass.
+    /// Unix seconds of the most recent cold wall.
     #[serde(default)]
     pub last_wall_fail: u64,
-    /// Network class on which the persistent wall was observed. Separate
-    /// from the cookie vault's class: a failed solve must not relabel cookies.
+    /// Network class on which the persistent wall was observed.
     #[serde(default)]
     pub wall_egress_class: Option<String>,
 
-    // === v4 route memory (phase 0) ===
-    /// EWMA of cold (tier-1) success: 1.0 = clean history, 0.0 =
-    /// every cold attempt walled. Lets the router act on a FLAKY wall
-    /// the boolean flags miss (mixed history, no single verdict).
+    // === Flaky-wall EWMA & failure histogram ===
+    /// EWMA of cold (tier-1) success: 1.0 = clean history, 0.0 = every cold
+    /// attempt walled.
     #[serde(default = "default_ewma")]
     pub t1_ewma: f32,
     #[serde(default)]
     pub t1_samples: u32,
-    /// EWMA of warm-clearance success.
-    #[serde(default = "default_ewma")]
-    pub warm_ewma: f32,
-    #[serde(default)]
-    pub warm_samples: u32,
-    /// Recent classified failures (newest last, cap
-    /// FAILURES_PER_HOST). Failure-class discipline: transport errors
-    /// and auth/ratelimit land HERE, never in the wall flags, so a
-    /// flaky network can never poison a route decision.
+    /// Recent classified failures (newest last, cap FAILURES_PER_HOST).
+    /// Transport errors land here and never poison wall flags; Block/RateLimited
+    /// bursts feed the per-host IP-health guard.
     #[serde(default)]
     pub failures: VecDeque<(u64, FailClass)>,
-    /// The scheme this host was actually fetched over ("https" or
-    /// "http"). The background prober probes the real
-    /// origin, not a guessed https upgrade.
+    /// The scheme this host was actually fetched over ("https" or "http").
     #[serde(default = "default_scheme")]
     pub origin_scheme: String,
-    /// The port the origin was actually fetched on (0 = the
-    /// scheme's default). Host keys strip ports; without this the
-    /// prober would hit :443/:80 on dev servers and internal tools
-    /// and learn nothing (live-caught on the wall rig: probes died
-    /// on connection-refused against port 80).
+    /// The port the origin was actually fetched on (0 = scheme default).
     #[serde(default)]
     pub origin_port: u16,
-    /// v4 B1: which egress class these cookies were learned on
-    /// (`"direct"` or `"proxy"`). Cookies never cross egress
-    /// classes: a Warm route is refused when the live lane's class
-    /// differs. `None` = pre-B1 / unstamped (treat as match until
-    /// the next success stamps the real class).
+    /// Which egress class the host was last read on (`"direct"` or `"proxy"`).
     #[serde(default)]
     pub egress_class: Option<String>,
+    /// Tier 2: what this host's browser renders have produced, learned render
+    /// cache window, harvest rungs, and per-host IP-health backoff.
+    #[serde(default)]
+    pub browser: crate::fetch::browser::policy::BrowserMemory,
 }
 
 fn default_scheme() -> String {
@@ -182,10 +107,7 @@ fn state_version_v1() -> u32 {
     1
 }
 
-/// Current on-disk state format. Bump when a load-time migration
-/// becomes historical; migrations gate on `version < N` so they
-/// run exactly once per state file.
-/// v3 (B1): DomainProfile.egress_class; no destructive migration.
+/// Current on-disk state format.
 const STATE_VERSION: u32 = 3;
 
 impl DomainProfile {
@@ -194,10 +116,11 @@ impl DomainProfile {
         // LRU key. A future stamp (clock skew / corrupt file) is not
         // infinite activity: clamp to now so eviction still ages it.
         [
-            self.last_solved,
-            self.last_refreshed,
             self.last_cold_check,
             self.last_wall_fail,
+            self.browser.last_ok,
+            self.browser.last_fail,
+            self.browser.render_at,
             self.failures.back().map(|(t, _)| *t).unwrap_or(0),
         ]
         .into_iter()
@@ -207,9 +130,8 @@ impl DomainProfile {
     }
 }
 
-/// Why a fetch attempt failed, at the granularity routing decisions
-/// care about. Recorded for visibility and (phase 1) pacing; wall
-/// flags only move on challenge verdicts.
+/// Why a fetch attempt failed, at the granularity diagnostics and IP-health
+/// guards care about. Wall flags only move on challenge verdicts.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum FailClass {
@@ -225,25 +147,6 @@ pub enum FailClass {
     RateLimited,
     /// Anything else (5xx, paywall, dead link...).
     Other,
-}
-
-/// How to route a fetch to this host.
-#[derive(Debug)]
-pub enum RouteDecision {
-    /// No profile (first visit) or easy domain. Tier 1 cold.
-    Cold,
-    /// Known to need tier 2, cookies still fresh : inject them.
-    Warm(Vec<CookieRecord>),
-    /// Known to need tier 2, cookies stale, cold-check recent.
-    /// Skip the doomed tier-1 round-trip : go straight to solve.
-    SkipToSolve,
-    /// Known to need tier 2, but hasn't been cold-checked in a
-    /// while : try tier 1 cold. The wall may have been removed.
-    RecheckCold,
-    /// The wall PERSISTED through real-browser solves recently
-    /// (twice or more). Fail fast with an honest answer; retry in
-    /// the carried number of seconds. No browser cycle wasted.
-    SolveCooldown(u64),
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -274,6 +177,17 @@ pub struct GhostState {
     /// Atomic cookie change marker, last in canonical JSON for bounded reads.
     #[serde(default)]
     pub session_revision: Option<String>,
+    /// Profiles mutated in memory since the last persisted merge: prevents a
+    /// long-lived daemon or concurrent CLI process from clobbering other hosts
+    /// that another process learned meanwhile.
+    #[serde(skip)]
+    dirty_profiles: HashSet<String>,
+    #[serde(skip)]
+    dirty_personas: HashSet<String>,
+    #[serde(skip)]
+    cleared_browser_all: bool,
+    #[serde(skip)]
+    cleared_browser_hosts: HashSet<String>,
 }
 
 fn change_session_revision(state: &mut GhostState) {
@@ -536,68 +450,16 @@ pub fn current_egress_class(host: &str) -> &'static str {
 
 // ────────────────────────── constants ──────────────────────────
 
-/// Safety cap: never trust a solve older than this, even if the
-/// cookie's stated expiry is further out. Covers server-side
-/// invalidation (IP change, session revoke).
-const TTL_CAP: u64 = 2 * 60 * 60; // 2 hours
+/// Window over which Block/RateLimited bursts trigger the per-host IP-health guard.
+const IP_PRESSURE_WINDOW_SECS: u64 = 600;
+/// Number of recent Block/RateLimited events on one host that arms IP-health backoff.
+const IP_PRESSURE_BURST_LIMIT: usize = 4;
 
-/// If a domain is known to be walled, periodically try it cold
-/// anyway : the wall may have been removed.
-const RECHECK_INTERVAL: u64 = 24 * 60 * 60; // 24 hours
-
-/// Solve-cooldown backoff: 15 min base, doubling per consecutive
-/// wall-persisted failure, hard-capped at 2 hours. A permanently
-/// walled domain costs days of sub-second honest errors instead of
-/// a full browser cycle per fetch.
+/// Wall-streak cooldown duration used by status reporting (15 min base, capped at 2h).
 fn solve_cooldown_secs(streak: u32) -> u64 {
     let base: u64 = 15 * 60;
     let shifts = streak.saturating_sub(2).min(3);
     base << shifts
-}
-
-// ────────────────────────── cookie filtering ──────────────────────────
-
-/// Cookie name prefixes that bot-wall vendors use for clearance/
-/// verification cookies. We only persist these : tracking cookies
-/// (_ga, TDID, demdex, etc.) bloat the state file with no benefit.
-const CLEARANCE_PREFIXES: &[&str] = &[
-    "cf_",         // Cloudflare: cf_clearance, cf_chl, cf_ob_setup
-    "__cf",        // Cloudflare alt
-    "__dd",        // DataDome: __dd_cookie, __dd_s
-    "datadome",    // DataDome
-    "_dd_s",       // DataDome session
-    "bm_",         // Akamai: bm_sz, bm_mi, bm_sv, bm_lso
-    "_abck",       // Akamai Bot Manager
-    "ak_bmsb",     // Akamai bot sensor backup
-    "bmsts",       // Akamai bot session token
-    "senseguard",  // PerimeterX
-    "_px",         // PerimeterX: _pxhd, _px2, _pxff
-    "pxcts",       // PerimeterX session
-    "incap_ses",   // Imperva Incapsula
-    "visid_incap", // Imperva Incapsula
-    "nlbi_",       // Imperva load balancer
-    "__utmz",      // Sometimes used by walls for referrer tracking
-];
-
-/// Cookie names that are exact matches for clearance cookies.
-const CLEARANCE_EXACT: &[&str] = &["cf_clearance"];
-
-/// Is this a bot-wall clearance/verification cookie worth persisting?
-/// Filters out tracking/analytics cookies that bloat the state file.
-fn is_clearance_cookie(name: &str) -> bool {
-    if CLEARANCE_EXACT.contains(&name) {
-        return true;
-    }
-    CLEARANCE_PREFIXES.iter().any(|p| name.starts_with(p))
-}
-
-/// Filter a cookie list to only clearance cookies.
-fn filter_clearance(cookies: &[CookieRecord]) -> Vec<CookieRecord> {
-    cookies
-        .iter()
-        .filter(|c| is_clearance_cookie(&c.name))
-        .cloned()
-        .collect()
 }
 
 // ────────────────────────── helpers ──────────────────────────
@@ -611,41 +473,6 @@ pub fn now() -> u64 {
 
 fn path() -> PathBuf {
     crate::paths::cache_dir().join("ghost-state.json")
-}
-
-/// Are the stored cookies still fresh at time `now`?
-/// Testable: takes `now` as a parameter.
-pub fn cookies_fresh_at(profile: &DomainProfile, now: u64) -> bool {
-    if profile.cookies.is_empty() {
-        return false;
-    }
-    // Clock rollback or invalid persisted time is not fresh solve evidence.
-    let Some(age) = now.checked_sub(profile.last_solved) else {
-        return false;
-    };
-
-    // Server-set expiry: the earliest-expiring cookie is the
-    // weakest link : if it's past, the batch is stale.
-    if let Some(exp) = profile.cookies.iter().filter_map(|c| c.expires_at).min()
-        && now >= exp
-    {
-        return false;
-    }
-
-    // Observed lifetime: if cookies died before their stated
-    // expiry in the past, trust the observation over the server.
-    if let Some(observed) = profile.observed_lifetime
-        && age >= observed
-    {
-        return false;
-    }
-
-    // Safety cap.
-    if age >= TTL_CAP {
-        return false;
-    }
-
-    true
 }
 
 // ────────────────────────── GhostState impl ──────────────────────────
@@ -663,100 +490,34 @@ impl GhostState {
 
     pub fn load() -> Self {
         let p = path();
-        if let Ok(s) = std::fs::read_to_string(&p) {
-            // Try new format.
-            if let Ok(mut state) = serde_json::from_str::<Self>(&s) {
-                // One-time migration: prune tracking cookies from
-                // existing profiles. Pre-filter versions stored ALL
-                // cookies (_ga, TDID, demdex, etc.) : some domains
-                // had 1000+ cookies, making the state file 100MB+.
-                // After pruning, only clearance cookies remain.
-                let mut changed = false;
+        if let Ok(s) = std::fs::read_to_string(&p)
+            && let Ok(mut state) = serde_json::from_str::<Self>(&s)
+        {
+            let mut changed = false;
+            for profile in state.profiles.values_mut() {
+                // Corrupt or legacy floats must not skew flaky-wall detection.
+                if !profile.t1_ewma.is_finite() || !(0.0..=1.0).contains(&profile.t1_ewma) {
+                    profile.t1_ewma = default_ewma();
+                    changed = true;
+                }
+            }
+            if state.version < 2 {
                 for profile in state.profiles.values_mut() {
-                    let before = profile.cookies.len();
-                    profile.cookies = filter_clearance(&profile.cookies);
-                    if profile.cookies.len() != before {
+                    if profile.needs_tier2 && profile.browser.attempts == 0 {
+                        profile.needs_tier2 = false;
+                        profile.wall_vendor = None;
                         changed = true;
                     }
-                    // Corrupt or legacy floats must not steer routing:
-                    // a NaN / out-of-range EWMA is not evidence.
-                    for ewma in [&mut profile.t1_ewma, &mut profile.warm_ewma] {
-                        let value = *ewma;
-                        if !value.is_finite() || !(0.0..=1.0).contains(&value) {
-                            *ewma = default_ewma();
-                            changed = true;
-                        }
-                    }
                 }
-                // One-time un-poisoning (v2.2): pre-v2.2 code marked
-                // domains walled on ANY non-content verdict :
-                // a single 404 or rate-limit forced a walled route on
-                // every later fetch. Profiles that carry no wall
-                // knowledge (no cookies) are reset so they get a
-                // fresh cold chance.
-                // Gated on the state version: ungated,
-                // this migration ran on EVERY load and wiped the
-                // memory of legitimately-walled hosts between CLI
-                // invocations and daemon restarts (live-caught on
-                // the wall rig: needs_tier2 vanished between two CLI
-                // runs). Route amnesia, now ended.
-                if state.version < 2 {
-                    for profile in state.profiles.values_mut() {
-                        if profile.needs_tier2 && profile.cookies.is_empty() {
-                            profile.needs_tier2 = false;
-                            profile.wall_vendor = None;
-                            changed = true;
-                        }
-                        // Pre-v2.2 warm-stale learning clamped lifetimes
-                        // to as low as 1s (single-failure, unfloored).
-                        // Those observations are garbage : drop them.
-                        if profile.observed_lifetime.is_some_and(|o| o < 120) {
-                            profile.observed_lifetime = None;
-                            changed = true;
-                        }
-                    }
-                }
-                // Migrations consumed: stamp the current format so
-                // they never fire again for this file.
+            }
+            if state.version != STATE_VERSION {
                 state.version = STATE_VERSION;
-
-                if changed {
-                    state.save();
-                }
-                return state;
+                changed = true;
             }
-            // Try legacy format and migrate.
-            if let Ok(old) = serde_json::from_str::<LegacyState>(&s) {
-                let mut state = Self::default();
-                for (host, solved) in old.solved {
-                    state.profiles.insert(
-                        host,
-                        DomainProfile {
-                            cookies: filter_clearance(
-                                &solved
-                                    .cookies
-                                    .into_iter()
-                                    .map(|(n, v, d)| CookieRecord {
-                                        name: n,
-                                        value: v,
-                                        domain: d,
-                                        path: "/".to_string(),
-                                        expires_at: None,
-                                        secure: false,
-                                        http_only: false,
-                                        same_site: "Lax".to_string(),
-                                    })
-                                    .collect::<Vec<_>>(),
-                            ),
-                            last_solved: solved.at,
-                            needs_tier2: true,
-                            ..Default::default()
-                        },
-                    );
-                }
+            if changed {
                 state.save();
-                return state;
             }
+            return state;
         }
         Self::default()
     }
@@ -792,6 +553,7 @@ impl GhostState {
         if p.origin_scheme != scheme || p.origin_port != port {
             p.origin_scheme = scheme.to_string();
             p.origin_port = port;
+            self.dirty_profiles.insert(host.to_string());
             self.save();
         }
     }
@@ -818,6 +580,8 @@ impl GhostState {
             .iter()
             .filter(|(_, p)| {
                 p.needs_tier2
+                    && !p.browser.blocked_by_policy(n)
+                    && host_pressure_at(p, n) < 3
                     && n.checked_sub(p.last_cold_check)
                         .is_none_or(|age| age > stale_secs)
             })
@@ -882,6 +646,7 @@ impl GhostState {
         let n = now();
         let p = self.profiles.entry(host.to_string()).or_default();
         p.last_cold_check = n;
+        self.dirty_profiles.insert(host.to_string());
         self.save();
     }
 
@@ -916,6 +681,7 @@ impl GhostState {
                 host.to_string(),
                 crate::persona::Persona::mint(host, caps, generation, n),
             );
+            self.dirty_personas.insert(host.to_string());
             self.save();
         }
         self.personas.get(host)
@@ -935,6 +701,7 @@ impl GhostState {
         if let Some(p) = self.personas.get_mut(host) {
             p.quarantined_at = Some(now());
             p.quarantine_reason = Some(reason.to_string());
+            self.dirty_personas.insert(host.to_string());
             self.save();
         }
     }
@@ -953,6 +720,7 @@ impl GhostState {
             return false;
         }
         p.proxy_id = lane_id;
+        self.dirty_personas.insert(host.to_string());
         self.save();
         true
     }
@@ -985,7 +753,8 @@ impl GhostState {
         }
     }
 
-    /// Aggregate route-memory stats for `donsetch status`
+    /// Aggregate route-memory stats for `donsetch status` and `donsetch doctor`.
+    /// Returns `(hosts, walled, harvested_warm, cooldowns, flaky)`.
     pub fn route_stats(&self) -> (usize, usize, usize, usize, usize) {
         let n = now();
         let hosts = self.profiles.len();
@@ -993,16 +762,18 @@ impl GhostState {
         let warm = self
             .profiles
             .values()
-            .filter(|p| cookies_fresh_at(p, n) && p.replay_ok)
+            .filter(|p| p.browser.harvest_rung.is_some())
             .count();
         let cooldowns = self
             .profiles
             .values()
             .filter(|p| {
-                p.wall_fail_streak >= 2
-                    && p.last_wall_fail > 0
-                    && p.last_wall_fail <= n
-                    && n.saturating_sub(p.last_wall_fail) < solve_cooldown_secs(p.wall_fail_streak)
+                p.browser.blocked_by_policy(n)
+                    || (p.wall_fail_streak >= 2
+                        && p.last_wall_fail > 0
+                        && p.last_wall_fail <= n
+                        && n.saturating_sub(p.last_wall_fail)
+                            < solve_cooldown_secs(p.wall_fail_streak))
             })
             .count();
         let flaky = self
@@ -1031,6 +802,39 @@ impl GhostState {
         }
     }
 
+    /// Merge concurrent disk changes written by other `donsetch` processes
+    /// (e.g. CLI alongside an MCP daemon) without clobbering hosts this process
+    /// did not touch, while honoring local profile/persona updates and browser resets.
+    pub(crate) fn merge_with_disk(&mut self, disk: &GhostState) {
+        self.probes_total = self.probes_total.max(disk.probes_total);
+        self.prewarmed_served_total = self.prewarmed_served_total.max(disk.prewarmed_served_total);
+        if self.session_revision.is_none() {
+            self.session_revision = disk.session_revision.clone();
+        }
+        for (host, disk_profile) in &disk.profiles {
+            if self.dirty_profiles.contains(host) {
+                continue;
+            }
+            if self.cleared_browser_all || self.cleared_browser_hosts.contains(host) {
+                let mut cleaned = disk_profile.clone();
+                cleaned.browser = crate::fetch::browser::policy::BrowserMemory::default();
+                if self.cleared_browser_hosts.contains(host) {
+                    cleaned.wall_fail_streak = 0;
+                    cleaned.last_wall_fail = 0;
+                    cleaned.needs_tier2 = false;
+                }
+                self.profiles.insert(host.clone(), cleaned);
+            } else {
+                self.profiles.insert(host.clone(), disk_profile.clone());
+            }
+        }
+        for (host, disk_persona) in &disk.personas {
+            if !self.dirty_personas.contains(host) {
+                self.personas.insert(host.clone(), disk_persona.clone());
+            }
+        }
+    }
+
     /// The write itself. Callers already holding the state write
     /// lock (the cookie helpers) must call this, never `save()`: the
     /// lock is not re-entrant.
@@ -1039,22 +843,6 @@ impl GhostState {
         // derives Default (version 0) and would otherwise keep
         // re-running one-time migrations on every load.
         self.version = STATE_VERSION;
-        // LRU bound: route memory must never grow
-        // unbounded on a 24/7 daemon. Evict the coldest domains
-        // (oldest last-activity of any signal) past PROFILE_CAP.
-        if self.profiles.len() > PROFILE_CAP {
-            let mut by_activity: Vec<(String, u64)> = self
-                .profiles
-                .iter()
-                .map(|(h, p)| (h.clone(), p.last_activity()))
-                .collect();
-            by_activity.sort_by_key(|(_, a)| *a);
-            let evict = self.profiles.len() - PROFILE_CAP;
-            for (host, _) in by_activity.into_iter().take(evict) {
-                self.profiles.remove(&host);
-                self.personas.remove(&host);
-            }
-        }
         #[cfg(not(test))]
         {
             // Allow users to disable disk persistence entirely.
@@ -1067,19 +855,17 @@ impl GhostState {
                 if let Some(parent) = p.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
-                // Merge monotonic counters against the disk state as it
-                // exists RIGHT NOW: independent load() snapshots race
-                // (a stale in-memory copy saving later would otherwise
-                // rewind lifetimes). Max-merge is correct for counters:
-                // they only grow. Real case: the prewarm receipt.
+                // Merge untouched hosts, personas, and monotonic counters against
+                // disk under the cross-process lock so concurrent CLI + MCP
+                // processes never clobber each other's learned intelligence.
                 let disk = std::fs::read(&p)
                     .ok()
                     .and_then(|bytes| serde_json::from_slice::<GhostState>(&bytes).ok());
                 if let Some(disk) = &disk {
-                    self.probes_total = self.probes_total.max(disk.probes_total);
-                    self.prewarmed_served_total =
-                        self.prewarmed_served_total.max(disk.prewarmed_served_total);
+                    self.merge_with_disk(disk);
                 }
+                // LRU bound AFTER merging so the combined set stays capped.
+                self.evict_past_cap();
                 let bytes = serde_json::to_vec(self).map_err(std::io::Error::other)?;
                 // Unique per process: a mixed-version writer that does
                 // not share this advisory lock can never clobber this
@@ -1108,11 +894,36 @@ impl GhostState {
                 {
                     std::fs::write(&tmp, &bytes)?;
                 }
-                std::fs::rename(&tmp, &p)
+                std::fs::rename(&tmp, &p)?;
+                self.dirty_profiles.clear();
+                self.dirty_personas.clear();
+                self.cleared_browser_all = false;
+                self.cleared_browser_hosts.clear();
+                Ok(())
             })();
             persist?;
         }
+        #[cfg(test)]
+        {
+            self.evict_past_cap();
+        }
         Ok(())
+    }
+
+    fn evict_past_cap(&mut self) {
+        if self.profiles.len() > PROFILE_CAP {
+            let mut by_activity: Vec<(String, u64)> = self
+                .profiles
+                .iter()
+                .map(|(h, p)| (h.clone(), p.last_activity()))
+                .collect();
+            by_activity.sort_by_key(|(_, a)| *a);
+            let evict = self.profiles.len() - PROFILE_CAP;
+            for (host, _) in by_activity.into_iter().take(evict) {
+                self.profiles.remove(&host);
+                self.personas.remove(&host);
+            }
+        }
     }
 
     // ── Decision ──
@@ -1159,88 +970,16 @@ impl GhostState {
             observed_at: now(),
         };
         self.profiles.entry(host.into()).or_default().human_wall = Some(wall);
+        self.dirty_profiles.insert(host.to_string());
         self.save();
-    }
-
-    pub fn route_for(&self, host: &str) -> RouteDecision {
-        let class = current_egress_class(host);
-        self.route_for_class(host, class)
-    }
-
-    /// Route with an explicit egress class (v4 B1). A Warm cookie
-    /// vault learned on another class is never injected: clearance
-    /// bound to a home IP must not ride a proxy exit (and vice
-    /// versa). `None`/unstamped profiles stay usable until the next
-    /// success stamps the real class.
-    pub fn route_for_class(&self, host: &str, class: &str) -> RouteDecision {
-        if !route_memory_enabled() {
-            return RouteDecision::Cold;
-        }
-        let Some(profile) = self.profiles.get(host) else {
-            return RouteDecision::Cold;
-        };
-        let n = now();
-        // Solve-cooldown comes FIRST: a domain that kept walling
-        // cold recently fails fast until the cooldown lapses.
-        // Exponential backoff per failure streak, capped at 2 hours,
-        // so a permanently-walled domain costs an honest sub-second
-        // error instead of another doomed attempt per fetch.
-        let wall_class = profile
-            .wall_egress_class
-            .as_ref()
-            .or(profile.egress_class.as_ref());
-        if profile.wall_fail_streak >= 2 && wall_class.is_none_or(|c| c == class) {
-            let cooldown = solve_cooldown_secs(profile.wall_fail_streak);
-            if profile.last_wall_fail > 0
-                && profile.last_wall_fail <= n
-                && n - profile.last_wall_fail < cooldown
-            {
-                return RouteDecision::SolveCooldown(cooldown - (n - profile.last_wall_fail));
-            }
-        }
-        // Egress-class gate (B1): cookies never cross classes.
-        let class_ok = match &profile.egress_class {
-            None => true,
-            Some(c) => c == class,
-        };
-        if profile.needs_tier2 {
-            // Warm only when cookies are fresh AND cookie replay has
-            // actually been verified to work for this domain. Vendors
-            // that bind clearance to the browser fingerprint reject
-            // cookie replay forever : serving Warm there just burns a
-            // doomed roundtrip before every solve.
-            if class_ok && cookies_fresh_at(profile, n) && profile.replay_ok {
-                return RouteDecision::Warm(profile.cookies.clone());
-            }
-            // Cross-class or stale cookies. Should we recheck cold?
-            if n.checked_sub(profile.last_cold_check)
-                .is_none_or(|age| age > RECHECK_INTERVAL)
-            {
-                return RouteDecision::RecheckCold;
-            }
-            // Skip the doomed tier-1 attempt : go straight to solve.
-            return RouteDecision::SkipToSolve;
-        }
-        // Flaky-wall detection: the boolean flags only
-        // move on single verdicts, so a host whose wall appears
-        // intermittently never gets needs_tier2 set and burns a
-        // doomed tier-1 roundtrip plus an escalation on every fetch.
-        // With enough cold samples, a failing EWMA routes straight
-        // to solve instead.
-        if profile.t1_samples >= EWMA_MIN_SAMPLES && profile.t1_ewma < EWMA_BLOCK_THRESHOLD {
-            return RouteDecision::SkipToSolve;
-        }
-        // Easy domain : tier 1 cold.
-        RouteDecision::Cold
     }
 
     // ── Observation ──
 
     /// A fetch completed with a non-challenge, non-content verdict
     /// (404, rate-limit, paywall, auth wall). These say nothing
-    /// about walls or cookies : they must not poison the route.
-    /// The counters move and the cold-check clock restarts (this
-    /// WAS a tier-1 answer; the 24h recheck cadence follows it).
+    /// about walls: they must not poison wall flags.
+    /// The counters move and the cold-check clock restarts.
     pub fn record_fetch(&mut self, host: &str) {
         if !route_memory_enabled() || route_memory_readonly() {
             return;
@@ -1249,14 +988,14 @@ impl GhostState {
         let p = self.profiles.entry(host.to_string()).or_default();
         p.fetch_count = p.fetch_count.saturating_add(1);
         p.last_cold_check = n;
+        self.dirty_profiles.insert(host.to_string());
         self.save();
     }
 
-    /// Record a classified failure. Failure-class
-    /// discipline: this updates ONLY the failure histogram and the
-    /// counters; wall flags and EWMAs move exclusively on challenge
-    /// verdicts, so a flaky network or a dead link can never poison
-    /// a route decision.
+    /// Record a classified failure. Transport errors land here without touching
+    /// wall flags; a burst of `Block`/`RateLimited` events on one host arms the
+    /// per-host IP-health backoff so probing and escalations pause instead of
+    /// tightening DataDome/Akamai mid-session.
     pub fn record_failure(&mut self, host: &str, class: FailClass) {
         if !route_memory_enabled() || route_memory_readonly() {
             return;
@@ -1267,6 +1006,20 @@ impl GhostState {
         while p.failures.len() > FAILURES_PER_HOST {
             p.failures.pop_front();
         }
+        if matches!(class, FailClass::Block | FailClass::RateLimited)
+            && host_pressure_at(p, n) >= IP_PRESSURE_BURST_LIMIT
+        {
+            let reason = match class {
+                FailClass::RateLimited => "burst of rate limits (429) on this IP",
+                _ => "burst of bot blocks on this IP",
+            };
+            p.browser.note_ip_tightening(
+                reason,
+                crate::fetch::browser::policy::TIGHTEN_BASE_SECS,
+                n,
+            );
+        }
+        self.dirty_profiles.insert(host.to_string());
         self.save();
     }
 
@@ -1283,6 +1036,14 @@ impl GhostState {
         })
     }
 
+    /// Recent Block/RateLimited pressure on `host` in the last 10 minutes.
+    pub fn recent_host_pressure(&self, host: &str) -> usize {
+        let n = now();
+        self.profiles
+            .get(host)
+            .map_or(0, |p| host_pressure_at(p, n))
+    }
+
     /// The same intermittent wall signal counted by the status dashboard.
     pub fn is_flaky(&self, host: &str) -> bool {
         self.profiles.get(host).is_some_and(|p| {
@@ -1291,7 +1052,7 @@ impl GhostState {
     }
 
     /// A cold fetch succeeded. If the domain was previously known
-    /// to be walled, the wall is gone : clear the flag.
+    /// to be walled, the wall is gone: clear the wall flags.
     pub fn record_cold_ok(&mut self, host: &str) {
         if !route_memory_enabled() || route_memory_readonly() {
             return;
@@ -1302,26 +1063,22 @@ impl GhostState {
         p.t1_samples = p.t1_samples.saturating_add(1);
         p.fetch_count = p.fetch_count.saturating_add(1);
         p.last_cold_check = n;
-        p.warm_fail_streak = 0;
-        // The cold fetch got real content : whatever wall state
-        // existed is irrelevant now. Clear the wall + cooldown memory.
+        // The cold fetch got real content: whatever wall state existed is
+        // irrelevant now. Clear the wall + cooldown memory.
         p.wall_fail_streak = 0;
         p.last_wall_fail = 0;
         if p.needs_tier2 {
             p.needs_tier2 = false;
             p.wall_vendor = None;
-            // Stale clearance cookies : clear them.
-            p.cookies.clear();
-            p.observed_lifetime = None;
-            p.replay_ok = false;
         }
         p.egress_class = Some(current_egress_class(host).to_string());
+        self.dirty_profiles.insert(host.to_string());
         self.save();
     }
 
-    /// A cold fetch was walled : the domain is defended.
+    /// A cold fetch was walled: the domain is defended.
     /// (Callers: ONLY on an actual Challenge verdict. A 404 or a
-    /// rate-limit is not a wall : it must not burn route memory.)
+    /// rate-limit is not a wall: it must not burn wall flags.)
     pub fn record_cold_walled(&mut self, host: &str, vendor: Option<&str>) {
         if !route_memory_enabled() || route_memory_readonly() {
             return;
@@ -1337,9 +1094,6 @@ impl GhostState {
         if let Some(v) = vendor {
             p.wall_vendor = Some(v.to_string());
         }
-        // Consecutive cold walls arm the cooldown: the wall
-        // persisted across attempts, so later fetches fail fast
-        // until it is due for another honest try.
         let class = current_egress_class(host).to_string();
         if p.wall_egress_class.as_ref().is_some_and(|c| c != &class) {
             p.wall_fail_streak = 0;
@@ -1347,97 +1101,157 @@ impl GhostState {
         p.wall_egress_class = Some(class);
         p.wall_fail_streak = p.wall_fail_streak.saturating_add(1);
         p.last_wall_fail = n;
+        self.dirty_profiles.insert(host.to_string());
         self.save();
     }
 
-    /// Tier 1 warm succeeded : cookies are still valid. Refresh
-    /// the cookie vault from the response's Set-Cookie headers
-    /// so the on-disk cookies stay as fresh as the server's latest
-    /// response. Only clearance cookies are merged : tracking
-    /// cookies are filtered out to keep the state file compact.
-    pub fn record_warm_ok(&mut self, host: &str, refreshed: &[CookieRecord]) {
+    /// Tier 2: what this host's browser renders have produced so far. Read by
+    /// every escalation decision, so a host whose renders never carried content
+    /// stops costing a browser cycle per read.
+    pub fn browser_memory(&self, host: &str) -> crate::fetch::browser::policy::BrowserMemory {
+        self.profiles
+            .get(host)
+            .map(|profile| profile.browser.clone())
+            .unwrap_or_default()
+    }
+
+    /// Record one completed escalation: what it cost, whether the rendered page
+    /// carried content, its HTTP status, URL/text hashes (plus any per-URL
+    /// previous disk observation for multi-page TTL learning), and cache ceiling.
+    #[allow(clippy::too_many_arguments)]
+    pub fn note_browser_render(
+        &mut self,
+        host: &str,
+        ok: bool,
+        ms: u64,
+        wall: Option<&str>,
+        http_status: Option<u16>,
+        url_hash: u64,
+        text_hash: Option<u64>,
+        prev_obs: Option<(u64, u64)>,
+        ceiling_secs: u64,
+    ) {
         if !route_memory_enabled() || route_memory_readonly() {
             return;
         }
-        let n = now();
-        let p = self.profiles.entry(host.to_string()).or_default();
-        p.warm_ewma = ewma_update(p.warm_ewma, p.warm_samples, true);
-        p.warm_samples = p.warm_samples.saturating_add(1);
-        p.fetch_count = p.fetch_count.saturating_add(1);
-        p.warm_ok_count = p.warm_ok_count.saturating_add(1);
-        p.warm_fail_streak = 0;
-        // A verified warm replay proves the wall is passable:
-        // clear the cooldown memory.
-        p.wall_fail_streak = 0;
-        p.last_wall_fail = 0;
-        p.last_refreshed = n;
-        // Merge: replace by (name, domain), add new ones : but only
-        // clearance cookies.
-        for new in filter_clearance(refreshed) {
-            if let Some(existing) = p
-                .cookies
-                .iter_mut()
-                .find(|c| c.name == new.name && c.domain == new.domain)
+        let stamp = now();
+        let profile = self.profiles.entry(host.to_string()).or_default();
+        profile.browser.note_render(
+            ok,
+            ms,
+            wall,
+            http_status,
+            url_hash,
+            text_hash,
+            prev_obs,
+            ceiling_secs,
+            stamp,
+        );
+        self.dirty_profiles.insert(host.to_string());
+        self.save();
+    }
+
+    /// Record a render-cache reuse hit for `host`.
+    pub fn note_browser_render_reused(&mut self, host: &str) {
+        if !route_memory_enabled() || route_memory_readonly() {
+            return;
+        }
+        let profile = self.profiles.entry(host.to_string()).or_default();
+        profile.browser.note_render_reused();
+        self.dirty_profiles.insert(host.to_string());
+        self.save();
+    }
+
+    /// Record that a previously proven harvested rung failed to clear a live
+    /// tier-1 read (forcing browser escalation): increments `harvest_broken` and
+    /// clears `harvest_rung` so stale state does not keep stalling tier 1.
+    pub fn note_browser_harvest_broken(&mut self, host: &str) {
+        if !route_memory_enabled() || route_memory_readonly() {
+            return;
+        }
+        let Some(profile) = self.profiles.get_mut(host) else {
+            return;
+        };
+        if profile.browser.harvest_rung.is_some() {
+            profile.browser.harvest_broken = profile.browser.harvest_broken.saturating_add(1);
+            profile.browser.harvest_rung = None;
+            self.dirty_profiles.insert(host.to_string());
+            self.save();
+        }
+    }
+
+    pub fn note_browser_harvest(&mut self, host: &str, rung: Option<&str>, kept: bool) {
+        if !route_memory_enabled() || route_memory_readonly() {
+            return;
+        }
+        let profile = self.profiles.entry(host.to_string()).or_default();
+        if kept {
+            profile.browser.harvest_proven = profile.browser.harvest_proven.saturating_add(1);
+            if let Some(rung) = rung {
+                profile.browser.harvest_rung = Some(rung.to_string());
+            }
+        } else if profile.browser.harvest_rung.is_some() {
+            // A rung that was proven here and no longer holds: the host goes back
+            // to needing the browser, and the count says so.
+            profile.browser.harvest_broken = profile.browser.harvest_broken.saturating_add(1);
+            profile.browser.harvest_rung = None;
+        }
+        self.dirty_profiles.insert(host.to_string());
+        self.save();
+    }
+
+    /// Reset all tier-2 browser memory across every host in `ghost-state.json`
+    /// and return every host that had browser/harvest history (so callers can
+    /// also clear their harvested cookies and contracts from `v5/state.json`).
+    pub fn reset_browser_all(&mut self) -> Vec<String> {
+        let mut affected = Vec::new();
+        for (host, profile) in &mut self.profiles {
+            if profile.browser.attempts > 0
+                || profile.browser.harvest_rung.is_some()
+                || profile.browser.harvest_proven > 0
+                || profile.browser.tightened_until > 0
             {
-                *existing = new.clone();
-            } else {
-                p.cookies.push(new.clone());
+                affected.push(host.clone());
+                profile.browser = crate::fetch::browser::policy::BrowserMemory::default();
+                self.dirty_profiles.insert(host.clone());
             }
         }
-        p.egress_class = Some(current_egress_class(host).to_string());
+        self.cleared_browser_all = true;
         self.save();
+        affected
     }
 
-    /// A warm fetch was walled : cookies went stale. Learn the
-    /// real lifetime: it's at most `now - last_solved`. Next
-    /// time, trust the observation over the server's claim and
-    /// stop serving the dead cookies.
-    ///
-    /// Dampened: the FIRST warm failure keeps the cookies (vendor
-    /// challenges rotate; one wall is often transient : the next
-    /// warm fetch gets to prove the cookies still live). Only a
-    /// SECOND consecutive failure clears the vault and learns the
-    /// lifetime. The learned lifetime is floored at 120s: a fluke
-    /// wall one second after a fresh clearance must never clamp the
-    /// domain to a permanent skip (the stackoverflow bug).
-    pub fn record_warm_stale(&mut self, host: &str) {
-        if !route_memory_enabled() || route_memory_readonly() {
-            return;
-        }
-        let n = now();
-        let p = self.profiles.entry(host.to_string()).or_default();
-        p.warm_ewma = ewma_update(p.warm_ewma, p.warm_samples, false);
-        p.warm_samples = p.warm_samples.saturating_add(1);
-        p.fetch_count = p.fetch_count.saturating_add(1);
-        p.warm_fail_count = p.warm_fail_count.saturating_add(1);
-        p.warm_fail_streak = p.warm_fail_streak.saturating_add(1);
-        if p.warm_fail_streak >= 2 {
-            let elapsed = n.saturating_sub(p.last_solved).max(120);
-            p.observed_lifetime = Some(match p.observed_lifetime {
-                Some(prev) => prev.max(120).min(elapsed),
-                None => elapsed,
-            });
-            // Cookies are dead : clear so route_for doesn't serve them.
-            p.cookies.clear();
-            p.last_refreshed = 0;
-            p.replay_ok = false;
-        }
+    /// Surgically reset tier-2 browser, wall-streak, and backoff memory for one
+    /// host so it starts fresh without touching any other host or warm lanes.
+    pub fn reset_browser_host(&mut self, host: &str) -> bool {
+        let host_low = host.to_ascii_lowercase();
+        let existed = if let Some(profile) = self.profiles.get_mut(&host_low) {
+            profile.browser = crate::fetch::browser::policy::BrowserMemory::default();
+            profile.wall_fail_streak = 0;
+            profile.last_wall_fail = 0;
+            profile.needs_tier2 = false;
+            true
+        } else {
+            false
+        };
+        self.dirty_profiles.insert(host_low.clone());
+        self.cleared_browser_hosts.insert(host_low);
         self.save();
+        existed
     }
 }
 
-// ────────────────────────── legacy migration ──────────────────────────
-
-#[derive(Deserialize)]
-struct LegacyState {
-    #[serde(default)]
-    solved: HashMap<String, LegacySolved>,
-}
-
-#[derive(Deserialize)]
-struct LegacySolved {
-    cookies: Vec<(String, String, String)>,
-    at: u64,
+fn host_pressure_at(profile: &DomainProfile, now: u64) -> usize {
+    profile
+        .failures
+        .iter()
+        .filter(|(at, class)| {
+            matches!(class, FailClass::Block | FailClass::RateLimited)
+                && now
+                    .checked_sub(*at)
+                    .is_some_and(|age| age < IP_PRESSURE_WINDOW_SECS)
+        })
+        .count()
 }
 
 // ────────────────────────── tests ──────────────────────────
@@ -1446,25 +1260,6 @@ struct LegacySolved {
 mod tests {
     use super::*;
 
-    fn cr(name: &str, value: &str, domain: &str, exp: Option<u64>) -> CookieRecord {
-        CookieRecord {
-            name: name.into(),
-            value: value.into(),
-            domain: domain.into(),
-            path: "/".into(),
-            expires_at: exp,
-            secure: false,
-            http_only: false,
-            same_site: "Lax".into(),
-        }
-    }
-
-    // == vault epoch reconciliation ==
-
-    // A helper's fresh harvest must survive a live snapshot's next
-    // save: the helper stamped a newer epoch, so save() must NOT
-    // adopt disk here (memory IS the newer writer) and the harvest
-    // stands.
     #[test]
     fn wave450_network_diagnostics_never_become_wall_routes() {
         let mut state = GhostState::default();
@@ -1479,11 +1274,8 @@ mod tests {
         ]
         .into();
         assert_eq!(state.recent_network_failures("offline.example"), 3);
+        assert_eq!(state.recent_host_pressure("offline.example"), 1);
         assert_eq!(state.recent_network_failures("other.example"), 0);
-        assert!(matches!(
-            state.route_for_class("offline.example", "direct"),
-            RouteDecision::Cold
-        ));
         assert!(!state.is_flaky("offline.example"));
         let p = state.profiles.get_mut("offline.example").unwrap();
         p.t1_samples = EWMA_MIN_SAMPLES;
@@ -1497,14 +1289,10 @@ mod tests {
         assert!(!state.is_flaky("offline.example"));
     }
 
-    // == route memory ==
-
     #[test]
     fn ewma_math() {
-        // First sample takes the outcome exactly.
         assert_eq!(ewma_update(1.0, 0, false), 0.0);
         assert_eq!(ewma_update(0.0, 0, true), 1.0);
-        // Then smooths with alpha.
         let v = ewma_update(1.0, 3, false);
         assert!((v - 0.7).abs() < 1e-6, "got {v}");
         let v = ewma_update(0.0, 3, true);
@@ -1512,56 +1300,7 @@ mod tests {
     }
 
     #[test]
-    fn flaky_wall_routes_to_solve_via_ewma() {
-        // Discriminating: pre-fix route_for had no EWMA consult, so a
-        // host whose wall appears intermittently (never two verdicts
-        // in a row, needs_tier2 never sticks... it does stick, but a
-        // host that keeps clearing needs_tier2 via cold-ok would loop
-        // Cold forever) routes Cold and burns a doomed tier-1 attempt
-        // every fetch. Post-fix: enough failing samples = solve.
-        let mut state = GhostState::default();
-        let host = "flaky.example";
-        // Alternating wall/ok: the EWMA settles under the block
-        // threshold with enough samples either way; make it clearly
-        // failing: 4 walled, 1 ok.
-        for _ in 0..4 {
-            state.record_cold_walled(host, Some("cloudflare"));
-            state.record_cold_ok(host);
-        }
-        // The alternating history keeps needs_tier2 flipping off via
-        // record_cold_ok (that is the pre-fix loop). EWMA sees the
-        // truth.
-        let p = state.profiles.get(host).unwrap();
-        assert!(p.t1_samples >= EWMA_MIN_SAMPLES);
-        // 4 fails + 4 oks alternating ending on ok: ewma < 0.5?
-        // Sequence f,o,f,o,f,o,f,o = 0,0.3,0.21,0.447,0.313,0.519,
-        // 0.363,0.554 -> NOT below threshold. Force clearly-failing:
-        for _ in 0..3 {
-            state.record_cold_walled(host, Some("cloudflare"));
-        }
-        let p = state.profiles.get_mut(host).unwrap();
-        assert!(p.t1_ewma < EWMA_BLOCK_THRESHOLD, "ewma {}", p.t1_ewma);
-        // The three straight walls also armed the cooldown, which
-        // sits above this consult. Clear it and the boolean flag so
-        // only the EWMA consult can drive the decision under test.
-        p.wall_fail_streak = 0;
-        p.last_wall_fail = 0;
-        p.needs_tier2 = false;
-        assert!(matches!(state.route_for(host), RouteDecision::SkipToSolve));
-    }
-
-    #[test]
-    fn clean_ewma_stays_cold() {
-        let mut state = GhostState::default();
-        let host = "easy.example";
-        for _ in 0..6 {
-            state.record_cold_ok(host);
-        }
-        assert!(matches!(state.route_for(host), RouteDecision::Cold));
-    }
-
-    #[test]
-    fn failures_cap_and_never_poison_routing() {
+    fn failures_cap_and_network_errors_never_poison_wall_flags() {
         let mut state = GhostState::default();
         let host = "flaky-net.example";
         for _ in 0..40 {
@@ -1569,16 +1308,33 @@ mod tests {
         }
         let p = state.profiles.get(host).unwrap();
         assert_eq!(p.failures.len(), FAILURES_PER_HOST);
-        // 40 network failures and routing still says cold: a flaky
-        // network can never poison a route decision.
-        assert!(matches!(state.route_for(host), RouteDecision::Cold));
         assert!(!p.needs_tier2);
+        assert!(p.browser.ip_cooldown(now()).is_none());
+    }
+
+    #[test]
+    fn ip_pressure_burst_arms_per_host_backoff_and_pauses_probes() {
+        let mut state = GhostState::default();
+        let host = "tightening.example";
+        state.record_cold_walled(host, Some("datadome"));
+        state.profiles.get_mut(host).unwrap().last_cold_check = now().saturating_sub(40_000);
+        for _ in 0..IP_PRESSURE_BURST_LIMIT {
+            state.record_failure(host, FailClass::Block);
+        }
+        let mem = state.browser_memory(host);
+        assert!(
+            mem.ip_cooldown(now()).is_some(),
+            "burst must arm IP-health backoff"
+        );
+        assert!(
+            state.probe_candidates(6 * 3600, 3).is_empty(),
+            "background probes must skip a host under IP-health backoff"
+        );
     }
 
     #[test]
     fn lru_evicts_coldest_past_cap() {
         let mut state = GhostState::default();
-        // Oldest host first (all timestamps 0), then fresh ones.
         state
             .profiles
             .insert("ancient.example".into(), DomainProfile::default());
@@ -1596,44 +1352,35 @@ mod tests {
     }
 
     #[test]
-    fn kill_switch_disables_consult_and_record() {
+    fn kill_switch_disables_record() {
         unsafe { std::env::set_var("DONSETCH_NO_ROUTE_MEMORY", "1") };
         let mut state = GhostState::default();
         let host = "walled.example";
-        // Consult off: even a known-walled host routes Cold.
-        {
-            let p = DomainProfile {
+        state.profiles.insert(
+            host.into(),
+            DomainProfile {
                 needs_tier2: true,
                 ..Default::default()
-            };
-            state.profiles.insert(host.into(), p);
-        }
-        assert!(matches!(state.route_for(host), RouteDecision::Cold));
-        // Record off: nothing mutates.
+            },
+        );
         state.record_cold_ok(host);
         assert_eq!(state.profiles.get(host).unwrap().fetch_count, 0);
         unsafe { std::env::remove_var("DONSETCH_NO_ROUTE_MEMORY") };
     }
 
     #[test]
-    fn readonly_consults_but_never_writes() {
+    fn readonly_never_writes() {
         unsafe { std::env::set_var("DONSETCH_ROUTE_MEMORY_READONLY", "1") };
         let mut state = GhostState::default();
         let host = "walled2.example";
-        {
-            // Fresh cold check: otherwise RecheckCold (correctly)
-            // takes precedence over SkipToSolve.
-            let p = DomainProfile {
+        state.profiles.insert(
+            host.into(),
+            DomainProfile {
                 needs_tier2: true,
-                wall_fail_streak: 0,
                 last_cold_check: now(),
                 ..Default::default()
-            };
-            state.profiles.insert(host.into(), p);
-        }
-        // Consult on: known-walled host skips to solve.
-        assert!(matches!(state.route_for(host), RouteDecision::SkipToSolve));
-        // Record off.
+            },
+        );
         state.record_cold_ok(host);
         assert_eq!(state.profiles.get(host).unwrap().fetch_count, 0);
         state.record_failure(host, FailClass::Network);
@@ -1642,120 +1389,9 @@ mod tests {
     }
 
     #[test]
-    fn migration_gate_runs_once_for_v1_never_for_v2() {
-        // Discriminating (live-caught bug class): the un-poisoning
-        // migration used to fire on EVERY load, wiping needs_tier2
-        // of legitimately-walled-but-never-solved hosts between
-        // runs. Post-fix: version 1 files migrate once (the walled
-        // flag is correctly cleared one last time for possibly-
-        // poisoned old data) and stamp to version 2; version 2
-        // files NEVER migrate.
-        let mut state = GhostState {
-            version: 1,
-            ..Default::default()
-        };
-        let walled = DomainProfile {
-            needs_tier2: true,
-            ..Default::default()
-        };
-        state.profiles.insert("walled.example".into(), walled);
-        // Simulate the v1 migration pass (the gated block in load):
-        if state.version < 2 {
-            for profile in state.profiles.values_mut() {
-                if profile.needs_tier2 && profile.cookies.is_empty() {
-                    profile.needs_tier2 = false;
-                    profile.wall_vendor = None;
-                }
-            }
-        }
-        state.version = STATE_VERSION;
-        assert!(!state.profiles["walled.example"].needs_tier2);
-        assert_eq!(state.version, STATE_VERSION);
-
-        // Now the host legitimately re-earns its wall (a real
-        // challenge verdict), gets saved at version 2, and the next
-        // load must NOT clear it.
-        let mut state2 = state;
-        {
-            let p = state2.profiles.get_mut("walled.example").unwrap();
-            p.needs_tier2 = true;
-            p.wall_vendor = Some("cloudflare".into());
-        }
-        // Simulated second load: version 2, gate closed.
-        if state2.version < 2 {
-            panic!("v2 file must never enter the migration");
-        }
-        assert!(state2.profiles["walled.example"].needs_tier2);
-    }
-
-    /// B1 anti-amnesia: a pre-B1 (v2) state file loads without
-    /// wiping wall knowledge; egress_class starts unstamped (None).
-    #[test]
-    fn b1_egress_class_defaults_none_and_preserves_walls() {
-        let mut state = GhostState {
-            version: 2,
-            ..Default::default()
-        };
-        state.profiles.insert(
-            "cf.example".into(),
-            DomainProfile {
-                needs_tier2: true,
-                replay_ok: true,
-                wall_vendor: Some("cloudflare".into()),
-                last_solved: now(),
-                ..Default::default()
-            },
-        );
-        // v2 file: no migration that touches walls (only the <2 gate).
-        assert!(state.version >= 2);
-        assert!(state.profiles["cf.example"].needs_tier2);
-        assert!(state.profiles["cf.example"].egress_class.is_none());
-    }
-
-    /// B1: Warm cookies learned on `direct` are never injected when
-    /// the live lane is `proxy` (and vice versa).
-    #[test]
-    fn warm_cookies_never_cross_egress_classes() {
-        let mut state = GhostState::default();
-        let n = now();
-        state.profiles.insert(
-            "bank.example".into(),
-            DomainProfile {
-                needs_tier2: true,
-                replay_ok: true,
-                last_solved: n,
-                cookies: vec![CookieRecord {
-                    name: "cf_clearance".into(),
-                    value: "tok".into(),
-                    domain: "bank.example".into(),
-                    path: "/".into(),
-                    expires_at: Some(n + 3600),
-                    secure: true,
-                    http_only: true,
-                    same_site: "None".into(),
-                }],
-                egress_class: Some("direct".into()),
-                ..Default::default()
-            },
-        );
-        match state.route_for_class("bank.example", "direct") {
-            RouteDecision::Warm(c) => assert_eq!(c.len(), 1, "same class must warm"),
-            other => panic!("expected Warm on matching class, got {other:?}"),
-        }
-        match state.route_for_class("bank.example", "proxy") {
-            RouteDecision::Warm(_) => {
-                panic!("cross-class warm is a cookie/IP link; must not serve")
-            }
-            RouteDecision::SkipToSolve | RouteDecision::RecheckCold | RouteDecision::Cold => {}
-            other => panic!("unexpected cross-class route: {other:?}"),
-        }
-    }
-
-    #[test]
     fn probe_candidates_stalest_first_and_filtered() {
         let mut state = GhostState::default();
         let n = now();
-        // Stale walled host: candidate.
         state.profiles.insert(
             "stale.example".into(),
             DomainProfile {
@@ -1764,7 +1400,6 @@ mod tests {
                 ..Default::default()
             },
         );
-        // Staler walled host: candidate, first.
         state.profiles.insert(
             "staler.example".into(),
             DomainProfile {
@@ -1773,7 +1408,6 @@ mod tests {
                 ..Default::default()
             },
         );
-        // Fresh walled host: not yet.
         state.profiles.insert(
             "fresh.example".into(),
             DomainProfile {
@@ -1782,7 +1416,6 @@ mod tests {
                 ..Default::default()
             },
         );
-        // Stale but NOT walled: never probed (nothing to heal).
         state.profiles.insert(
             "easy.example".into(),
             DomainProfile {
@@ -1825,8 +1458,6 @@ mod tests {
             },
         );
         let rules = RuleSet::compile(&section).unwrap();
-        // The denied host is the stalest, so it would take the single
-        // slot if the filter ran after the limit.
         assert_eq!(
             state.probe_candidates_under(6 * 3600, 1, &rules),
             vec!["stale.example"]
@@ -1835,7 +1466,6 @@ mod tests {
             state.probe_candidates_under(6 * 3600, 3, &rules),
             vec!["stale.example", "other.example"]
         );
-        // The negative case: without the rule the stalest host leads.
         assert_eq!(
             state.probe_candidates_under(6 * 3600, 1, &RuleSet::empty()),
             vec!["www.walled.example"]
@@ -1844,9 +1474,6 @@ mod tests {
 
     #[test]
     fn probe_inconclusive_rearms_without_touching_evidence() {
-        // Discriminating: inconclusive must change ONLY the probe
-        // cadence field. Wall flags, EWMAs, fetch counters stay put;
-        // an inconclusive probe is not evidence in either direction.
         let mut state = GhostState::default();
         let host = "walled.example";
         state.profiles.insert(
@@ -1859,8 +1486,6 @@ mod tests {
             },
         );
         state.record_cold_walled(host, Some("cloudflare"));
-        // Simulate staleness (record_cold_walled stamps now(); the
-        // probe must re-arm from an OLD value to be observable).
         state.profiles.get_mut(host).unwrap().last_cold_check = 1;
         let before = state.profiles.get(host).unwrap().clone();
         state.record_probe_inconclusive(host);
@@ -1881,9 +1506,6 @@ mod tests {
         assert_eq!(state.probes_total, 2);
     }
 
-    // The readonly kill switch maps through the config layer
-    // (DONSETCH_ROUTE_MEMORY_READONLY); set before the first cfg() touch
-    // so the process-wide config sees it.
     #[test]
     fn note_probe_skips_when_readonly() {
         unsafe { std::env::set_var("DONSETCH_ROUTE_MEMORY_READONLY", "1") };
@@ -1909,7 +1531,6 @@ mod tests {
         let caps = test_caps();
         let first = state.ensure_persona("example.com", &caps).unwrap().clone();
         let second = state.ensure_persona("example.com", &caps).unwrap().clone();
-        // Longitudinal rule: same persona, unchanged, forever.
         assert_eq!(first, second);
         assert_eq!(first.generation, 1);
         assert!(first.quarantined_at.is_none());
@@ -1930,9 +1551,6 @@ mod tests {
 
     #[test]
     fn drifted_persona_remints_on_ensure() {
-        // The wire profile bumped (Chrome 150 -> 151): the old
-        // persona would claim a build the TLS layer no longer
-        // emits. ensure_persona must re-mint, not ship the tell.
         let mut state = GhostState::default();
         let old_caps = test_caps();
         state.ensure_persona("example.com", &old_caps).unwrap();
@@ -1964,7 +1582,6 @@ mod tests {
         let json = serde_json::to_string(&state).unwrap();
         let back: GhostState = serde_json::from_str(&json).unwrap();
         assert!(back.personas.contains_key("a.example"));
-        // LRU eviction removes the persona alongside the profile.
         let mut state = GhostState::default();
         state.personas.insert(
             "ancient.example".into(),
@@ -1987,8 +1604,8 @@ mod tests {
 
     #[test]
     fn old_state_json_migrates_with_defaults() {
-        // A 3.6.x state file (no v4 fields) must load with sane
-        // defaults: ewma 1.0 (clean prior), empty histogram.
+        // A legacy v3/v4 state file carrying retired cookie-vault fields must
+        // deserialize cleanly without errors and preserve live fields.
         let old = r#"{"fetch_count":3,"walled_count":1,"needs_tier2":true,
             "warm_ok_count":0,"warm_fail_streak":0,"warm_fail_count":0,
             "solve_fail_streak":0,"solve_fail_cooldown_until":0,
@@ -1996,238 +1613,24 @@ mod tests {
             "wall_vendor":null,"last_cold_check":0,"last_wall_fail":0}"#;
         let p: DomainProfile = serde_json::from_str(old).unwrap();
         assert_eq!(p.t1_ewma, 1.0);
-        assert_eq!(p.warm_ewma, 1.0);
         assert_eq!(p.t1_samples, 0);
         assert!(p.failures.is_empty());
         assert!(p.needs_tier2);
         assert_eq!(p.fetch_count, 3);
     }
 
-    // ── cookies_fresh_at ──
-
     #[test]
-    fn fresh_no_cookies() {
-        let p = DomainProfile::default();
-        assert!(!cookies_fresh_at(&p, 1000));
-    }
-
-    #[test]
-    fn fresh_server_expiry_ok() {
-        let p = DomainProfile {
-            cookies: vec![cr("cf", "x", ".a.com", Some(2000))],
-            last_solved: 1000,
-            ..Default::default()
-        };
-        assert!(cookies_fresh_at(&p, 1500));
-    }
-
-    #[test]
-    fn fresh_server_expiry_past() {
-        let p = DomainProfile {
-            cookies: vec![cr("cf", "x", ".a.com", Some(1500))],
-            last_solved: 1000,
-            ..Default::default()
-        };
-        assert!(!cookies_fresh_at(&p, 1500));
-    }
-
-    #[test]
-    fn fresh_earliest_expires_wins() {
-        let p = DomainProfile {
-            cookies: vec![
-                cr("a", "x", ".c.com", Some(5000)),
-                cr("b", "y", ".c.com", Some(1200)),
-            ],
-            last_solved: 1000,
-            ..Default::default()
-        };
-        assert!(!cookies_fresh_at(&p, 1200));
-        assert!(cookies_fresh_at(&p, 1199));
-    }
-
-    #[test]
-    fn fresh_observed_lifetime_shorter() {
-        // Server says 1h, but we learned cookies die at 300s.
-        let p = DomainProfile {
-            cookies: vec![cr("cf", "x", ".a.com", Some(100000))],
-            last_solved: 1000,
-            observed_lifetime: Some(300),
-            ..Default::default()
-        };
-        assert!(cookies_fresh_at(&p, 1299));
-        assert!(!cookies_fresh_at(&p, 1300));
-    }
-
-    #[test]
-    fn fresh_ttl_cap() {
-        // No server expiry, no observed lifetime : cap at 2h.
-        let p = DomainProfile {
-            cookies: vec![cr("s", "x", ".a.com", None)],
-            last_solved: 1000,
-            ..Default::default()
-        };
-        assert!(cookies_fresh_at(&p, 1000 + 2 * 3600 - 1));
-        assert!(!cookies_fresh_at(&p, 1000 + 2 * 3600));
-    }
-
-    #[test]
-    fn fresh_session_cookie_no_expiry() {
-        // Session cookie (None): relies on observed_lifetime or TTL_CAP.
-        let p = DomainProfile {
-            cookies: vec![cr("s", "x", ".a.com", None)],
-            last_solved: 1000,
-            ..Default::default()
-        };
-        assert!(cookies_fresh_at(&p, 1000));
-    }
-
-    // ── route_for ──
-
-    #[test]
-    fn route_unknown_domain_is_cold() {
-        let s = GhostState::default();
-        assert!(matches!(s.route_for("new.com"), RouteDecision::Cold));
-    }
-
-    #[test]
-    fn route_easy_domain_is_cold() {
+    fn cold_ok_clears_needs_tier2_and_wall_streak() {
         let mut s = GhostState::default();
-        s.profiles.insert(
-            "easy.com".into(),
-            DomainProfile {
-                needs_tier2: false,
-                ..Default::default()
-            },
-        );
-        assert!(matches!(s.route_for("easy.com"), RouteDecision::Cold));
-    }
-
-    #[test]
-    fn route_hard_fresh_is_warm() {
-        let mut s = GhostState::default();
-        s.profiles.insert(
-            "hard.com".into(),
-            DomainProfile {
-                needs_tier2: true,
-                replay_ok: true,
-                cookies: vec![cr("cf", "x", ".hard.com", Some(now() + 3600))],
-                last_solved: now(),
-                ..Default::default()
-            },
-        );
-        assert!(matches!(s.route_for("hard.com"), RouteDecision::Warm(_)));
-    }
-
-    #[test]
-    fn route_hard_stale_recent_is_skip() {
-        let mut s = GhostState::default();
-        s.profiles.insert(
-            "hard.com".into(),
-            DomainProfile {
-                needs_tier2: true,
-                cookies: vec![cr("cf", "x", ".hard.com", Some(100))],
-                last_solved: 100,
-                last_cold_check: now() - 100, // recent
-                ..Default::default()
-            },
-        );
-        assert!(matches!(
-            s.route_for("hard.com"),
-            RouteDecision::SkipToSolve
-        ));
-    }
-
-    #[test]
-    fn route_hard_stale_old_cold_check_is_recheck() {
-        let mut s = GhostState::default();
-        s.profiles.insert(
-            "hard.com".into(),
-            DomainProfile {
-                needs_tier2: true,
-                cookies: vec![cr("cf", "x", ".hard.com", Some(100))],
-                last_solved: 100,
-                last_cold_check: 1, // very old : > RECHECK_INTERVAL
-                ..Default::default()
-            },
-        );
-        assert!(matches!(
-            s.route_for("hard.com"),
-            RouteDecision::RecheckCold
-        ));
-    }
-
-    // ── observation: convergence ──
-
-    #[test]
-    fn cold_ok_clears_needs_tier2() {
-        let mut s = GhostState::default();
-        s.profiles.insert(
-            "walled.com".into(),
-            DomainProfile {
-                needs_tier2: true,
-                cookies: vec![cr("cf", "x", ".walled.com", Some(9999))],
-                last_solved: 100,
-                ..Default::default()
-            },
-        );
+        s.record_cold_walled("walled.com", Some("cloudflare"));
+        s.record_cold_walled("walled.com", Some("cloudflare"));
+        assert!(s.profiles["walled.com"].needs_tier2);
+        assert_eq!(s.profiles["walled.com"].wall_fail_streak, 2);
         s.record_cold_ok("walled.com");
         let p = &s.profiles["walled.com"];
         assert!(!p.needs_tier2);
-        assert!(p.cookies.is_empty()); // stale context cleared
-        assert!(p.observed_lifetime.is_none());
-    }
-
-    #[test]
-    fn warm_stale_learns_lifetime() {
-        let mut s = GhostState::default();
-        s.profiles.insert(
-            "hard.com".into(),
-            DomainProfile {
-                needs_tier2: true,
-                replay_ok: true,
-                cookies: vec![cr("cf", "x", ".hard.com", Some(9999))],
-                last_solved: 1000,
-                ..Default::default()
-            },
-        );
-        // Simulate: warm fetch at t=1300 was walled. Dampened
-        // learning: the first failure is tolerated (transient
-        // vendor rotation), the second confirms and learns.
-        s.record_warm_stale("hard.com");
-        let p = &s.profiles["hard.com"];
-        assert!(!p.cookies.is_empty(), "first failure tolerated");
-        s.record_warm_stale("hard.com");
-        let p = &s.profiles["hard.com"];
-        assert!(p.cookies.is_empty());
-        assert!(p.observed_lifetime.is_some());
-        assert_eq!(p.warm_fail_count, 2);
-    }
-
-    #[test]
-    fn warm_ok_refreshes_cookies() {
-        let mut s = GhostState::default();
-        s.profiles.insert(
-            "hard.com".into(),
-            DomainProfile {
-                needs_tier2: true,
-                cookies: vec![cr("cf_clearance", "old_val", ".hard.com", Some(9999))],
-                last_solved: 1000,
-                ..Default::default()
-            },
-        );
-        // Simulate: server sent a refreshed cookie + a new clearance cookie.
-        let refreshed = vec![
-            cr("cf_clearance", "new_val", ".hard.com", Some(9999)),
-            cr("datadome", "new_cookie", ".hard.com", Some(9999)),
-        ];
-        s.record_warm_ok("hard.com", &refreshed);
-        let p = &s.profiles["hard.com"];
-        assert_eq!(p.cookies.len(), 2);
-        assert_eq!(p.warm_ok_count, 1);
-        // Old cookie value was replaced.
-        assert_eq!(p.cookies[0].value, "new_val");
-        // New clearance cookie was added.
-        assert!(p.cookies.iter().any(|c| c.name == "datadome"));
+        assert_eq!(p.wall_fail_streak, 0);
+        assert!(p.wall_vendor.is_none());
     }
 
     #[test]
@@ -2239,61 +1642,6 @@ mod tests {
         assert_eq!(p.walled_count, 1);
         assert_eq!(p.wall_vendor.as_deref(), Some("cloudflare"));
         assert_eq!(p.wall_fail_streak, 1);
-        assert!(p.cookies.is_empty());
-    }
-
-    // ── replay gating + warm-stale dampening (v2.2) ──
-
-    #[test]
-    fn warm_requires_verified_replay() {
-        // Cookies fresh but replay never verified → SkipToSolve,
-        // not a doomed Warm roundtrip.
-        let mut s = GhostState::default();
-        s.profiles.insert(
-            "strict.com".into(),
-            DomainProfile {
-                needs_tier2: true,
-                replay_ok: false,
-                cookies: vec![cr("cf_clearance", "x", ".strict.com", Some(now() + 3600))],
-                last_solved: now(),
-                last_cold_check: now(),
-                ..Default::default()
-            },
-        );
-        assert!(matches!(
-            s.route_for("strict.com"),
-            RouteDecision::SkipToSolve
-        ));
-        // Verified replay flips it to Warm.
-        s.profiles.get_mut("strict.com").unwrap().replay_ok = true;
-        assert!(matches!(s.route_for("strict.com"), RouteDecision::Warm(_)));
-    }
-
-    #[test]
-    fn single_warm_failure_keeps_cookies() {
-        // Transient tolerance: one walled warm fetch must not kill
-        // the vault or learn a bogus lifetime.
-        let mut s = GhostState::default();
-        s.profiles.insert(
-            "hard.com".into(),
-            DomainProfile {
-                needs_tier2: true,
-                replay_ok: true,
-                cookies: vec![cr("cf_clearance", "x", ".hard.com", Some(now() + 3600))],
-                last_solved: now() - 5, // solved 5s ago
-                ..Default::default()
-            },
-        );
-        s.record_warm_stale("hard.com");
-        let p = &s.profiles["hard.com"];
-        assert!(!p.cookies.is_empty(), "first failure keeps cookies");
-        assert!(
-            p.observed_lifetime.is_none(),
-            "no learning on first failure"
-        );
-        assert!(p.replay_ok);
-        // Still Warm-routable (cookies alive).
-        assert!(matches!(s.route_for("hard.com"), RouteDecision::Warm(_)));
     }
 
     #[test]
@@ -2306,319 +1654,56 @@ mod tests {
     }
 
     #[test]
-    fn solve_cooldown_routes_fast_fail_then_heals() {
+    fn route_stats_counts_harvested_and_tier2_cooldowns() {
         let mut s = GhostState::default();
-        s.record_cold_walled("poison.com", Some("cf"));
-        s.record_cold_walled("poison.com", Some("cf"));
-        // Inside the cooldown: fail fast, no wasted attempt.
-        assert!(matches!(
-            s.route_for("poison.com"),
-            RouteDecision::SolveCooldown(_)
-        ));
-        // Cooldown lapsed: routable again (an honest attempt; the
-        // wall memory stays).
-        let p = s.profiles.get_mut("poison.com").unwrap();
-        p.last_wall_fail = now() - 16 * 60;
-        assert!(matches!(
-            s.route_for("poison.com"),
-            RouteDecision::SkipToSolve
-        ));
-    }
-
-    #[test]
-    fn warm_ok_clears_cooldown_memory() {
-        let mut s = GhostState::default();
-        s.record_cold_walled("heals.com", Some("Cloudflare"));
-        s.record_cold_walled("heals.com", Some("Cloudflare"));
-        let p = s.profiles.get_mut("heals.com").unwrap();
-        p.replay_ok = true;
-        // Fresh solve evidence: cookies_fresh_at needs last_solved
-        // inside its cap (the field rides legacy state otherwise).
-        p.last_solved = now();
-        s.record_warm_ok(
-            "heals.com",
-            &[cr("cf_clearance", "x", ".heals.com", Some(9_999_999_999))],
+        s.note_browser_render("a.example", true, 3000, None, None, 1, Some(99), None, 900);
+        s.note_browser_harvest("a.example", Some("contract"), true);
+        s.note_browser_render_reused("a.example");
+        s.note_browser_render(
+            "b.example",
+            false,
+            2000,
+            Some("akamai"),
+            Some(429),
+            2,
+            None,
+            None,
+            900,
         );
-        let p = &s.profiles["heals.com"];
-        assert_eq!(p.wall_fail_streak, 0);
-        assert_eq!(p.last_wall_fail, 0);
-        assert!(matches!(s.route_for("heals.com"), RouteDecision::Warm(_)));
+        let (hosts, _walled, warm, cooldowns, _flaky) = s.route_stats();
+        assert_eq!(hosts, 2);
+        assert_eq!(warm, 1, "harvested host counts as warm");
+        assert_eq!(cooldowns, 1, "429 IP-health backoff counts as cooldown");
+        assert_eq!(s.browser_memory("a.example").render_reused, 1);
     }
 
     #[test]
-    fn cold_ok_clears_cooldown_memory() {
-        let mut s = GhostState::default();
-        s.record_cold_walled("eases.com", Some("cf"));
-        s.record_cold_walled("eases.com", Some("cf"));
-        s.record_cold_ok("eases.com");
-        let p = &s.profiles["eases.com"];
-        assert_eq!(p.wall_fail_streak, 0);
-        assert!(!p.needs_tier2);
-    }
+    fn concurrent_process_merge_keeps_untouched_hosts_and_honors_browser_resets() {
+        let mut proc_a = GhostState::default();
+        proc_a.note_browser_render("alpha.test", true, 2000, None, None, 1, Some(10), None, 900);
+        proc_a.note_browser_harvest("alpha.test", Some("cookies"), true);
 
-    #[test]
-    fn one_wall_fail_is_not_a_cooldown() {
-        let mut s = GhostState::default();
-        s.record_cold_walled("once.com", Some("cf"));
-        assert!(
-            !matches!(s.route_for("once.com"), RouteDecision::SolveCooldown(_)),
-            "a single failure must not gate the domain"
+        let mut disk = GhostState::default();
+        disk.note_browser_render("beta.test", true, 3000, None, None, 2, Some(20), None, 900);
+        disk.note_browser_harvest("beta.test", Some("contract"), true);
+
+        // Process A saves without touching beta.test: merge keeps BOTH hosts.
+        proc_a.merge_with_disk(&disk);
+        assert_eq!(proc_a.browser_memory("alpha.test").ok, 1);
+        assert_eq!(proc_a.browser_memory("beta.test").ok, 1);
+        assert_eq!(
+            proc_a.browser_memory("beta.test").harvest_rung.as_deref(),
+            Some("contract")
         );
+
+        // Surgical reset on beta.test clears beta.test without touching alpha.test.
+        proc_a.reset_browser_host("beta.test");
+        proc_a.merge_with_disk(&disk);
+        assert_eq!(proc_a.browser_memory("beta.test").ok, 0);
+        assert_eq!(proc_a.browser_memory("beta.test").harvest_rung, None);
+        assert_eq!(proc_a.browser_memory("alpha.test").ok, 1);
     }
 
-    #[test]
-    fn wave450_cooldown_does_not_cross_egress_classes() {
-        let mut s = GhostState::default();
-        s.profiles.insert(
-            "wall.example".into(),
-            DomainProfile {
-                egress_class: Some("direct".into()),
-                wall_fail_streak: 2,
-                last_wall_fail: now(),
-                ..Default::default()
-            },
-        );
-        assert!(matches!(
-            s.route_for_class("wall.example", "direct"),
-            RouteDecision::SolveCooldown(_)
-        ));
-        assert!(matches!(
-            s.route_for_class("wall.example", "proxy"),
-            RouteDecision::Cold
-        ));
-    }
-
-    #[test]
-    fn second_consecutive_warm_failure_learns() {
-        let mut s = GhostState::default();
-        s.profiles.insert(
-            "hard.com".into(),
-            DomainProfile {
-                needs_tier2: true,
-                replay_ok: true,
-                cookies: vec![cr("cf_clearance", "x", ".hard.com", Some(9999))],
-                last_solved: now() - 3_600, // solved 1h ago
-                ..Default::default()
-            },
-        );
-        s.record_warm_stale("hard.com");
-        s.record_warm_stale("hard.com");
-        let p = &s.profiles["hard.com"];
-        assert!(p.cookies.is_empty(), "second failure clears cookies");
-        let learned = p.observed_lifetime.expect("learned after 2nd failure");
-        assert!(learned >= 120, "lifetime floored at 120s, got {learned}");
-        assert!(!p.replay_ok);
-        // Warm success resets the streak.
-        s.record_warm_ok("hard.com", &[]);
-        assert_eq!(s.profiles["hard.com"].warm_fail_streak, 0);
-    }
-
-    #[test]
-    fn one_second_fluke_never_poisons_lifetime() {
-        // The live stackoverflow bug: a wall 1s after solve clamped
-        // observed_lifetime to 1s → warm forever dead. The floor
-        // plus dampening make that impossible.
-        let mut s = GhostState::default();
-        s.profiles.insert(
-            "so.com".into(),
-            DomainProfile {
-                needs_tier2: true,
-                replay_ok: true,
-                cookies: vec![cr("cf_clearance", "x", ".so.com", Some(9999))],
-                last_solved: now() - 1,
-                ..Default::default()
-            },
-        );
-        s.record_warm_stale("so.com");
-        s.record_warm_stale("so.com");
-        let p = &s.profiles["so.com"];
-        let learned = p.observed_lifetime.expect("learned");
-        assert!(learned >= 120, "got {learned} : must be floored");
-    }
-
-    #[test]
-    fn non_challenge_outcomes_do_not_poison() {
-        // record_fetch moves counters only: a 404/429/paywall must
-        // never force a domain into ghost mode.
-        let mut s = GhostState::default();
-        s.record_fetch("newsite.com");
-        s.record_fetch("newsite.com");
-        let p = &s.profiles["newsite.com"];
-        assert_eq!(p.fetch_count, 2);
-        assert!(!p.needs_tier2);
-        assert!(matches!(s.route_for("newsite.com"), RouteDecision::Cold));
-    }
-
-    // ── convergence simulation ──
-
-    #[test]
-    fn convergence_lifecycle() {
-        // Simulate the full lifecycle of a domain through the loop.
-        let mut s = GhostState::default();
-        let host = "cf-protected.com";
-        let now = now();
-
-        // Visit 1: unknown → cold → walled; the vault carries
-        // verified clearance (a login session or legacy state).
-        assert!(matches!(s.route_for(host), RouteDecision::Cold));
-        s.record_cold_walled(host, Some("cloudflare"));
-        {
-            let p = s.profiles.get_mut(host).unwrap();
-            p.cookies = vec![cr(
-                "cf_clearance",
-                "tok1",
-                ".cf-protected.com",
-                Some(now + 3600),
-            )];
-            p.replay_ok = true;
-            p.last_solved = now;
-        }
-
-        // Visit 2: hard + fresh + replay-verified → warm
-        match s.route_for(host) {
-            RouteDecision::Warm(c) => assert_eq!(c.len(), 1),
-            other => panic!("expected Warm, got {other:?}"),
-        }
-
-        // Visit 2 outcome: warm ok → cookies refreshed
-        let refreshed = vec![cr(
-            "cf_clearance",
-            "tok2",
-            ".cf-protected.com",
-            Some(now + 7200),
-        )];
-        s.record_warm_ok(host, &refreshed);
-
-        // Visit 3: still warm (cookies refreshed, still fresh)
-        match s.route_for(host) {
-            RouteDecision::Warm(c) => {
-                assert_eq!(c[0].value, "tok2"); // write-back worked
-            }
-            other => panic!("expected Warm after refresh, got {other:?}"),
-        }
-
-        // Verify the domain profile converged
-        let p = &s.profiles[host];
-        assert_eq!(p.warm_ok_count, 1);
-        assert_eq!(p.walled_count, 1);
-        assert!(p.needs_tier2);
-    }
-
-    // ── legacy migration ──
-
-    #[test]
-    fn legacy_migration() {
-        // Verify LegacyState deserialization : the production
-        // load() uses this to migrate old state files.
-        let legacy_json = serde_json::json!({
-            "solved": {
-                "old.com": {
-                    "cookies": [["cf", "val", ".old.com"]],
-                    "at": 1000u64
-                }
-            },
-            "renders": {}
-        });
-        let old: LegacyState = serde_json::from_str(&legacy_json.to_string()).unwrap();
-        assert_eq!(old.solved.len(), 1);
-        assert_eq!(old.solved["old.com"].cookies[0].0, "cf");
-    }
-
-    // ── save is a no-op in test builds (see save() impl) ──
-
-    // ── cookie filtering ──
-
-    #[test]
-    fn clearance_filter_keeps_cf() {
-        let cookies = vec![
-            cr("cf_clearance", "tok", ".a.com", None),
-            cr("_ga", "GA1.2.xxx", ".a.com", None),
-        ];
-        let filtered = filter_clearance(&cookies);
-        assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].name, "cf_clearance");
-    }
-
-    #[test]
-    fn clearance_filter_keeps_datadome() {
-        let cookies = vec![
-            cr("datadome", "val", ".a.com", None),
-            cr("__dd_cookie", "val", ".a.com", None),
-            cr("TDID", "tracking", ".a.com", None),
-        ];
-        let filtered = filter_clearance(&cookies);
-        assert_eq!(filtered.len(), 2);
-    }
-
-    #[test]
-    fn clearance_filter_keeps_akamai() {
-        let cookies = vec![
-            cr("_abck", "val", ".a.com", None),
-            cr("bm_sz", "val", ".a.com", None),
-            cr("ak_bmsb", "val", ".a.com", None),
-            cr("bcookie", "tracking", ".a.com", None),
-        ];
-        let filtered = filter_clearance(&cookies);
-        assert_eq!(filtered.len(), 3);
-    }
-
-    #[test]
-    fn clearance_filter_keeps_perimeterx() {
-        let cookies = vec![
-            cr("_pxhd", "val", ".a.com", None),
-            cr("_px2", "val", ".a.com", None),
-            cr("demdex", "tracking", ".a.com", None),
-        ];
-        let filtered = filter_clearance(&cookies);
-        assert_eq!(filtered.len(), 2);
-    }
-
-    #[test]
-    fn clearance_filter_empty() {
-        let cookies = vec![
-            cr("_ga", "val", ".a.com", None),
-            cr("TDID", "val", ".a.com", None),
-            cr("demdex", "val", ".a.com", None),
-        ];
-        let filtered = filter_clearance(&cookies);
-        assert!(filtered.is_empty());
-    }
-
-    #[test]
-    fn warm_ok_stores_only_clearance() {
-        let mut s = GhostState::default();
-        let cookies = vec![
-            cr("cf_clearance", "tok", ".a.com", Some(now() + 3600)),
-            cr("_ga", "tracking", ".a.com", None),
-            cr("datadome", "val", ".a.com", Some(now() + 3600)),
-        ];
-        s.record_warm_ok("a.com", &cookies);
-        let p = &s.profiles["a.com"];
-        assert_eq!(p.cookies.len(), 2); // cf_clearance + datadome only
-    }
-
-    #[test]
-    fn warm_ok_filters_tracking_cookies() {
-        let mut s = GhostState::default();
-        s.profiles.insert(
-            "hard.com".into(),
-            DomainProfile {
-                needs_tier2: true,
-                cookies: vec![cr("cf_clearance", "old", ".hard.com", Some(9999))],
-                last_solved: 1000,
-                ..Default::default()
-            },
-        );
-        let refreshed = vec![
-            cr("cf_clearance", "new", ".hard.com", Some(9999)),
-            cr("_ga", "tracking", ".hard.com", None),
-            cr("TDID", "tracking", ".hard.com", None),
-        ];
-        s.record_warm_ok("hard.com", &refreshed);
-        let p = &s.profiles["hard.com"];
-        assert_eq!(p.cookies.len(), 1); // only cf_clearance updated
-        assert_eq!(p.cookies[0].value, "new");
-    }
     #[test]
     fn reliability_human_refusal_is_scoped_and_never_stores_url_tokens() {
         let mut state = GhostState::default();

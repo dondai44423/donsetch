@@ -9,8 +9,8 @@
 use super::model::ModelSummary;
 use super::model::plan::{Plan, PlanRow, PlanStop};
 use super::{
-    CrawlOptions, CrawlPage, CrawlResult, FetchedPage, FocusStats, InventoryStatus, PageFetcher,
-    StopReason,
+    CrawlEscalation, CrawlOptions, CrawlPage, CrawlResult, FetchedPage, FocusStats,
+    InventoryStatus, PageEscalator, PageFetcher, StopReason,
 };
 use crate::crawl::governor::Governor;
 use crate::detect::walls::{Vendor, Verdict};
@@ -25,6 +25,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const JOB_VERSION: u32 = 1;
 const JOB_CAP: usize = 50;
 const JOB_TTL_SECS: u64 = 7 * 86_400;
+/// Hard ceiling on tier-2 browser escalations across an entire crawl job (at
+/// most one escalation per host, never a render per page).
+const MAX_CRAWL_ESCALATIONS: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -93,6 +96,9 @@ pub struct RunSummary {
     /// Per-page wall times, for the paired gate artifact.
     pub page_ms: Vec<u64>,
     pub plan_requests: usize,
+    /// Tier-2 browser renders spent on this crawl (capped at 1 per host).
+    #[serde(default)]
+    pub tier2_renders: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -221,6 +227,13 @@ pub struct Job {
     pub started_at: u64,
     #[serde(default)]
     pub updated_at: u64,
+    /// Hosts that already spent their single tier-2 browser escalation in this
+    /// job (persisted across resumes so a host is never escalated twice).
+    #[serde(default)]
+    pub escalated_hosts: Vec<String>,
+    /// Total tier-2 browser renders spent in this job.
+    #[serde(default)]
+    pub tier2_renders: usize,
 }
 
 impl Job {
@@ -286,6 +299,8 @@ impl JobStore {
             wall: None,
             started_at: now,
             updated_at: now,
+            escalated_hosts: Vec::new(),
+            tier2_renders: 0,
         };
         self.save(&job)?;
         Ok(job)
@@ -468,6 +483,56 @@ fn wall_of(page: &FetchedPage) -> Option<WallReport> {
     })
 }
 
+/// Build a [`WallReport`] when seed preflight itself hit a wall and left no
+/// plan rows to execute, so `run`/`full` declares `RunStop::Walled` instead of
+/// silently collapsing to `RunStop::Empty`.
+pub(crate) fn wall_from_seed_failure(
+    seed: &str,
+    sf: &super::SeedFailure,
+    tier2_tried: bool,
+) -> Option<WallReport> {
+    if sf.status == 0 || sf.robots.is_some() || sf.denial.is_some() {
+        return None;
+    }
+    let verdict = sf.verdict.as_deref()?;
+    let (class, mut vendor) = if let Some(rest) = verdict.strip_prefix("Challenge(") {
+        let name = rest.trim_end_matches(')').to_ascii_lowercase();
+        (
+            "challenge",
+            (!name.is_empty() && name != "generic").then_some(name),
+        )
+    } else if verdict == "Blocked" {
+        ("blocked", None)
+    } else if verdict == "AuthWall" {
+        ("auth", None)
+    } else if verdict == "Paywall" {
+        ("paywall", None)
+    } else {
+        return None;
+    };
+    if vendor.is_none()
+        && let Some(err) = sf.error.as_deref()
+        && let Some(rest) = err.strip_prefix("tier 2 render also blocked (")
+    {
+        let v = rest.trim_end_matches(')').trim();
+        if !v.is_empty() {
+            vendor = Some(v.to_string());
+        }
+    }
+    let ask = if tier2_tried {
+        "the local engine and the owned browser both read only a wall — try another egress or another source"
+    } else {
+        "another egress or a real browser driver (bladebro)"
+    };
+    Some(WallReport {
+        url: sf.landing.clone().unwrap_or_else(|| seed.to_string()),
+        class: class.to_string(),
+        vendor,
+        status: sf.status,
+        ask: ask.to_string(),
+    })
+}
+
 fn vendor_name(v: Vendor) -> &'static str {
     match v {
         Vendor::Cloudflare => "cloudflare",
@@ -537,6 +602,17 @@ pub async fn execute(
     governor: Arc<Governor>,
     opts: &CrawlOptions,
     store: &JobStore,
+    job: Job,
+) -> Result<CrawlResult, String> {
+    execute_with_escalator(fetch, governor, None, opts, store, job).await
+}
+
+pub async fn execute_with_escalator(
+    fetch: PageFetcher,
+    governor: Arc<Governor>,
+    escalator: Option<PageEscalator>,
+    opts: &CrawlOptions,
+    store: &JobStore,
     mut job: Job,
 ) -> Result<CrawlResult, String> {
     let started = Instant::now();
@@ -545,6 +621,10 @@ pub async fn execute(
     // A completed or walled job is idempotent: resume returns exactly what
     // the earlier run produced, with no network request.
     if job.complete || job.wall.is_some() {
+        if job.wall.is_some() && job.stop.is_none() {
+            job.stop = Some(RunStop::Walled);
+            store.save(&job)?;
+        }
         return Ok(finish(job, started));
     }
     if job.stop.is_some_and(|s| s.terminal()) {
@@ -630,7 +710,7 @@ pub async fn execute(
                 fetch(row.url.clone(), lane.clone(), None, None),
             )
             .await;
-            let Some(page) = fetched.ok() else {
+            let Some(mut page) = fetched.ok() else {
                 job.attempts += 1;
                 job.requests += 1;
                 job.page_ms.push(t0.elapsed().as_millis() as u64);
@@ -667,10 +747,49 @@ pub async fn execute(
                     .push((row.url.clone(), super::policy_skip_reason(denial)));
                 break 'fetch;
             }
-            if let Some(wall) = wall_of(&page) {
-                job.wall = Some(wall);
-                stop = Some(RunStop::Walled);
-                break 'work;
+            if let Some(mut wall) = wall_of(&page) {
+                let already_escalated = job.escalated_hosts.iter().any(|h| h == &host);
+                let can_escalate = matches!(wall.class.as_str(), "challenge" | "blocked")
+                    && lane == "direct"
+                    && !already_escalated
+                    && job.escalated_hosts.len() < MAX_CRAWL_ESCALATIONS
+                    && escalator.is_some();
+                if can_escalate {
+                    let esc = escalator.as_ref().expect("checked");
+                    let remaining = deadline_at.saturating_duration_since(Instant::now());
+                    match esc(row.url.clone(), lane.clone(), page.clone(), remaining).await {
+                        CrawlEscalation::Content(rendered) => {
+                            job.escalated_hosts.push(host.clone());
+                            if rendered.lane != "browser:cache" {
+                                job.tier2_renders += 1;
+                            }
+                            page = *rendered;
+                        }
+                        CrawlEscalation::Walled { vendor } => {
+                            job.escalated_hosts.push(host.clone());
+                            job.tier2_renders += 1;
+                            if wall.vendor.is_none() {
+                                wall.vendor = vendor;
+                            }
+                            wall.ask = "the local engine and the owned browser both read only a wall — try another egress or another source".to_string();
+                            job.wall = Some(wall);
+                            stop = Some(RunStop::Walled);
+                            break 'work;
+                        }
+                        CrawlEscalation::Skipped => {
+                            job.wall = Some(wall);
+                            stop = Some(RunStop::Walled);
+                            break 'work;
+                        }
+                    }
+                } else {
+                    if already_escalated {
+                        wall.ask = "tier 2 escalated once on this host, but subsequent pages stayed walled — use web_fetch for single pages or try another egress".to_string();
+                    }
+                    job.wall = Some(wall);
+                    stop = Some(RunStop::Walled);
+                    break 'work;
+                }
             }
             if !matches!(page.verdict, Verdict::ContentOk) || !(200..300).contains(&page.status) {
                 if page.status == 0 {
@@ -707,7 +826,7 @@ pub async fn execute(
             let eo = ExtractOptions {
                 focus: None,
                 max_chars: Some(opts.per_page_max),
-                verified: true,
+                verified: !page.lane.starts_with("browser:"),
                 ..Default::default()
             };
             let extracted = tokio::time::timeout_at(
@@ -825,7 +944,9 @@ pub async fn execute(
                 RunStop::Covered
             });
         } else if rows.is_empty() {
-            stop = Some(if done == 0 {
+            stop = Some(if done == 0 && job.wall.is_some() {
+                RunStop::Walled
+            } else if done == 0 {
                 RunStop::Empty
             } else {
                 RunStop::Budget
@@ -877,7 +998,9 @@ fn finish(job: Job, started: Instant) -> CrawlResult {
         .collect();
     super::model::dossier::remember_pages(&host, &updates);
     let page_ms = job.page_ms.clone();
-    let stop = job.stop.unwrap_or(if job.complete {
+    let stop = job.stop.unwrap_or(if job.wall.is_some() {
+        RunStop::Walled
+    } else if job.complete {
         RunStop::Covered
     } else {
         RunStop::Budget
@@ -896,6 +1019,7 @@ fn finish(job: Job, started: Instant) -> CrawlResult {
         page_ms_p50: median_ms(page_ms.clone()),
         page_ms,
         plan_requests: job.model.as_ref().map(|m| m.requests).unwrap_or(0),
+        tier2_renders: job.tier2_renders,
     };
     let attempted: HashSet<&str> = job.attempted.iter().map(String::as_str).collect();
     let queued = job
@@ -937,6 +1061,8 @@ fn finish(job: Job, started: Instant) -> CrawlResult {
         run: Some(summary),
         inventory_urls: Vec::new(),
         delta: None,
+        seed_escalated_hosts: job.escalated_hosts,
+        seed_tier2_renders: job.tier2_renders,
     }
 }
 
@@ -1262,5 +1388,232 @@ mod tests {
             ..transport_err
         };
         assert_eq!(wall_of(&http_block).map(|w| w.status), Some(403));
+    }
+
+    #[tokio::test]
+    async fn tier2_escalates_once_per_host_and_lets_harvest_carry_remaining_pages() {
+        let unlocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let escalations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let unlocked_fetch = Arc::clone(&unlocked);
+        let fetch = mock(hits.clone(), move |url| {
+            if unlocked_fetch.load(std::sync::atomic::Ordering::SeqCst) {
+                page(
+                    url,
+                    200,
+                    Verdict::ContentOk,
+                    &format!(
+                        "<html><head><title>Page {url}</title></head><body><main><h1>Page {url}</h1><p>Harvested state let tier 1 read {url} cleanly at plain HTTP speed.</p></main></body></html>"
+                    ),
+                )
+            } else {
+                page(
+                    url,
+                    403,
+                    Verdict::Challenge(Vendor::DataDome),
+                    "<html><title>Access Denied</title></html>",
+                )
+            }
+        });
+        let unlocked_esc = Arc::clone(&unlocked);
+        let esc_count = Arc::clone(&escalations);
+        let escalator: PageEscalator = Arc::new(move |url, _lane, _t1, _rem| {
+            let unlocked_esc = Arc::clone(&unlocked_esc);
+            let esc_count = Arc::clone(&esc_count);
+            async move {
+                esc_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                unlocked_esc.store(true, std::sync::atomic::Ordering::SeqCst);
+                CrawlEscalation::Content(Box::new(FetchedPage {
+                    lane: "browser:lane0".into(),
+                    route: Some(RequestRoute::direct()),
+                    url: url.clone(),
+                    status: 200,
+                    headers: vec![("content-type".into(), "text/html".into())],
+                    body: format!("<html><head><title>Rendered {url}</title></head><body><main><h1>Rendered</h1><p>Rendered first page and harvested cookies for subsequent pages.</p></main></body></html>").into_bytes(),
+                    verdict: Verdict::ContentOk,
+                    latency: Duration::from_millis(50),
+                    cached: false,
+                    error_hint: None,
+                    denied: None,
+                }))
+            }
+            .boxed()
+        });
+        let store = temp_store("tier2-harvest");
+        let job = store
+            .create("https://ex.com/", fixture_plan(3), None)
+            .unwrap();
+        let result =
+            execute_with_escalator(fetch, governor(), Some(escalator), &options(), &store, job)
+                .await
+                .unwrap();
+        assert_eq!(result.pages.len(), 3, "all 3 pages read");
+        assert_eq!(
+            escalations.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "only 1 render"
+        );
+        assert_eq!(result.run.as_ref().unwrap().tier2_renders, 1);
+    }
+
+    #[tokio::test]
+    async fn tier2_never_renders_page_by_page_when_wall_persists_after_first_escalation() {
+        let escalations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        // Tier 1 stays walled on every page even after the 1 allowed escalation.
+        let fetch = mock(hits.clone(), |url| {
+            page(
+                url,
+                403,
+                Verdict::Challenge(Vendor::DataDome),
+                "<html><title>Blocked</title></html>",
+            )
+        });
+        let esc_count = Arc::clone(&escalations);
+        let escalator: PageEscalator = Arc::new(move |url, _lane, _t1, _rem| {
+            let esc_count = Arc::clone(&esc_count);
+            async move {
+                esc_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                CrawlEscalation::Content(Box::new(FetchedPage {
+                    lane: "browser:lane0".into(),
+                    route: Some(RequestRoute::direct()),
+                    url: url.clone(),
+                    status: 200,
+                    headers: vec![("content-type".into(), "text/html".into())],
+                    body: b"<html><head><title>First</title></head><body><main><h1>First</h1><p>First page rendered cleanly, but harvest did not unlock subsequent pages.</p></main></body></html>".to_vec(),
+                    verdict: Verdict::ContentOk,
+                    latency: Duration::from_millis(50),
+                    cached: false,
+                    error_hint: None,
+                    denied: None,
+                }))
+            }
+            .boxed()
+        });
+        let store = temp_store("tier2-cap");
+        let job = store
+            .create("https://ex.com/", fixture_plan(3), None)
+            .unwrap();
+        let result =
+            execute_with_escalator(fetch, governor(), Some(escalator), &options(), &store, job)
+                .await
+                .unwrap();
+        assert_eq!(
+            result.stop,
+            StopReason::Walled,
+            "second wall must halt the host"
+        );
+        assert_eq!(result.pages.len(), 1, "first rendered page is preserved");
+        assert_eq!(
+            escalations.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "never a render per page"
+        );
+        let wall = result.run.as_ref().unwrap().wall.as_ref().unwrap();
+        assert!(wall.ask.contains("escalated once"), "{}", wall.ask);
+    }
+
+    #[tokio::test]
+    async fn tier2_declares_wall_honestly_when_browser_also_blocked() {
+        let escalations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let fetch = mock(hits.clone(), |url| {
+            page(
+                url,
+                403,
+                Verdict::Challenge(Vendor::Akamai),
+                "<html><title>Access Denied</title></html>",
+            )
+        });
+        let esc_count = Arc::clone(&escalations);
+        let escalator: PageEscalator = Arc::new(move |_url, _lane, _t1, _rem| {
+            let esc_count = Arc::clone(&esc_count);
+            async move {
+                esc_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                CrawlEscalation::Walled {
+                    vendor: Some("akamai".into()),
+                }
+            }
+            .boxed()
+        });
+        let store = temp_store("tier2-both-walled");
+        let job = store
+            .create("https://ex.com/", fixture_plan(3), None)
+            .unwrap();
+        let result =
+            execute_with_escalator(fetch, governor(), Some(escalator), &options(), &store, job)
+                .await
+                .unwrap();
+        assert_eq!(result.stop, StopReason::Walled);
+        assert_eq!(result.pages.len(), 0);
+        assert_eq!(escalations.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(result.run.as_ref().unwrap().tier2_renders, 1);
+        let wall = result.run.as_ref().unwrap().wall.as_ref().unwrap();
+        assert!(wall.ask.contains("owned browser"), "{}", wall.ask);
+    }
+
+    #[tokio::test]
+    async fn tier2_never_escalates_auth_or_paywall() {
+        let escalations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let fetch = mock(hits.clone(), |url| {
+            page(
+                url,
+                401,
+                Verdict::AuthWall,
+                "<html><title>Sign in</title></html>",
+            )
+        });
+        let esc_count = Arc::clone(&escalations);
+        let escalator: PageEscalator = Arc::new(move |_url, _lane, _t1, _rem| {
+            let esc_count = Arc::clone(&esc_count);
+            async move {
+                esc_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                CrawlEscalation::Skipped
+            }
+            .boxed()
+        });
+        let store = temp_store("tier2-no-auth");
+        let job = store
+            .create("https://ex.com/", fixture_plan(2), None)
+            .unwrap();
+        let result =
+            execute_with_escalator(fetch, governor(), Some(escalator), &options(), &store, job)
+                .await
+                .unwrap();
+        assert_eq!(result.stop, StopReason::Walled);
+        assert_eq!(escalations.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn walled_seed_with_empty_plan_reports_walled_not_empty() {
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let fetch = mock(hits, |url| page(url, 403, Verdict::Blocked, ""));
+        let store = temp_store("walled-seed-empty");
+        let mut job = store
+            .create("https://hd.example/", fixture_plan(0), None)
+            .unwrap();
+        job.tier2_renders = 1;
+        let sf = super::super::SeedFailure {
+            requested: "https://hd.example/".into(),
+            landing: None,
+            status: 403,
+            verdict: Some("Challenge(Generic)".into()),
+            error: Some("tier 2 render also blocked (akamai)".into()),
+            robots: None,
+            denial: None,
+            has_sitemap_phase: true,
+        };
+        job.wall = wall_from_seed_failure("https://hd.example/", &sf, true);
+        let result = execute_with_escalator(fetch, governor(), None, &options(), &store, job)
+            .await
+            .unwrap();
+        assert_eq!(result.stop, StopReason::Walled);
+        let run = result.run.as_ref().unwrap();
+        assert_eq!(run.stop, RunStop::Walled);
+        assert_eq!(run.tier2_renders, 1);
+        let wall = run.wall.as_ref().unwrap();
+        assert_eq!(wall.vendor.as_deref(), Some("akamai"));
+        assert!(wall.ask.contains("owned browser"), "{}", wall.ask);
     }
 }

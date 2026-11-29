@@ -792,6 +792,119 @@ pub const SETTINGS: &[SettingSpec] = &[
         control: ControlKind::Toggle,
         cli_hint: "donsetch settings set browser.login_force false",
     },
+    // ── Tier 2 · Browser Rendering ───────────────────────────────────────────
+    SettingSpec {
+        tab: TabId::Browser,
+        group: "Tier 2 · Browser Rendering",
+        section: "browser",
+        key: "tier",
+        label: "Browser Tier",
+        summary: "Render a walled or shell page once in an owned browser (auto | off)",
+        help: "`auto` lets tier 2 start when the local engine reads only a wall or a shell: one owned Bladebro browser renders the page, and the rendered DOM is judged by the same extractor, wall detector and content contract as any served document. `off` never starts a browser for a fetch.",
+        control: ControlKind::Enum(&["auto", "off"]),
+        cli_hint: "donsetch browser off",
+    },
+    SettingSpec {
+        tab: TabId::Browser,
+        group: "Tier 2 · Browser Rendering",
+        section: "browser",
+        key: "lanes",
+        label: "Browser Lanes",
+        summary: "Browsers kept for tier 2, 1..=4 (one page each at a time)",
+        help: "One browser serves one page at a time, so a parallel batch queues behind the pool. Each lane holds a Chromium while warm.",
+        control: ControlKind::SliderInt {
+            min: 1,
+            max: 4,
+            step: 1,
+            coarse: 1,
+            unit: "",
+        },
+        cli_hint: "donsetch settings set browser.lanes 2",
+    },
+    SettingSpec {
+        tab: TabId::Browser,
+        group: "Tier 2 · Browser Rendering",
+        section: "browser",
+        key: "idle_secs",
+        label: "Lane Idle Window",
+        summary: "Seconds before a lane's browser shuts down (0 = process lifetime)",
+        help: "A warm lane answers in milliseconds and holds roughly 0.7 GB of Chromium; a lane past this window costs about 3 s to restart.",
+        control: ControlKind::SliderInt {
+            min: 0,
+            max: 3600,
+            step: 30,
+            coarse: 300,
+            unit: "s",
+        },
+        cli_hint: "donsetch settings set browser.idle_secs 300",
+    },
+    SettingSpec {
+        tab: TabId::Browser,
+        group: "Tier 2 · Browser Rendering",
+        section: "browser",
+        key: "deadline_floor_ms",
+        label: "Escalation Deadline Floor",
+        summary: "Never start a browser with less than this left on the caller's deadline",
+        help: "A render that cannot finish inside the caller's deadline is reported as the wall it is, instead of overrunning the call.",
+        control: ControlKind::SliderInt {
+            min: 500,
+            max: 30_000,
+            step: 500,
+            coarse: 3000,
+            unit: "ms",
+        },
+        cli_hint: "donsetch settings set browser.deadline_floor_ms 3000",
+    },
+    SettingSpec {
+        tab: TabId::Browser,
+        group: "Tier 2 · Browser Rendering",
+        section: "browser",
+        key: "render_ttl_secs",
+        label: "Rendered Page Window",
+        summary: "Seconds a rendered page may be served again before re-reading (0 = never)",
+        help: "A rendered page is a snapshot with its age reported; this window bounds how stale a reused render may be. The host's own observed change rate refines it in learned state.",
+        control: ControlKind::SliderInt {
+            min: 0,
+            max: 86_400,
+            step: 60,
+            coarse: 900,
+            unit: "s",
+        },
+        cli_hint: "donsetch settings set browser.render_ttl_secs 900",
+    },
+    SettingSpec {
+        tab: TabId::Browser,
+        group: "Tier 2 · Browser Rendering",
+        section: "browser",
+        key: "harvest",
+        label: "Harvest Render Evidence",
+        summary: "Capture cookies & API contracts from renders for faster future local reads (auto | off)",
+        help: "`auto` (default) attaches a passive DevTools sensor during a browser render to capture clearance cookies and mine plain-HTTP API contracts, keeping only what a live local proof verifies — so later pages on the same walled site (and `web_crawl` sibling pages) can drop down to sub-second plain HTTP with no browser. Setting `off` DISABLES the DevTools sensor and all harvest proofs. GAINS when `off`: ~0.7–2.4 s faster browser renders (matching raw Bladebro speed), skips the cold-lane pre-launch ping, lower Chromium memory overhead, and zero extra proof requests. LOSES when `off`: sibling URLs on a walled host will keep needing the browser whenever the render cache misses, and `web_crawl` will not unlock extra pages via harvested cookies. STILL WORKS when `off`: per-host learned render cache (`browser:cache`, ~50 ms same-URL hits), browser-first shortcutting, IP-health backoff, and native Bladebro stealth.",
+        control: ControlKind::Enum(&["auto", "off"]),
+        cli_hint: "donsetch browser harvest off",
+    },
+    SettingSpec {
+        tab: TabId::Browser,
+        group: "Tier 2 · Browser Rendering",
+        section: "browser",
+        key: "seed",
+        label: "Lane Profile Seed",
+        summary: "Season a new lane from the machine's Bladebro profile (auto | fresh)",
+        help: "`auto` copies the machine's seasoned Bladebro profile into a new lane once, so the first render is a returning visitor instead of a browser every vendor challenges. `fresh` starts an empty profile that seasons itself over time.",
+        control: ControlKind::Enum(&["auto", "fresh"]),
+        cli_hint: "donsetch settings set browser.seed auto",
+    },
+    SettingSpec {
+        tab: TabId::Browser,
+        group: "Tier 2 · Browser Rendering",
+        section: "browser",
+        key: "bladebro_path",
+        label: "Bladebro Binary",
+        summary: "Path to the bladebro binary (blank finds it on PATH)",
+        help: "Tier 2 drives Bladebro; without it, tier 2 is simply absent and the local engine stays the whole system.",
+        control: ControlKind::Text,
+        cli_hint: "donsetch settings set browser.bladebro_path /usr/local/bin/bladebro",
+    },
     SettingSpec {
         tab: TabId::Browser,
         group: "Bright Data Web Unlocker (BYOK)",
@@ -1343,6 +1456,34 @@ pub fn get_value(cfg: &DonsetchConfig, spec: &SettingSpec) -> TomlEditValue {
         ("browser", "probe_scan_secs") => TomlEditValue::Int(cfg.browser.probe_scan_secs as i64),
         ("browser", "probe_stale_secs") => TomlEditValue::Int(cfg.browser.probe_stale_secs as i64),
         ("browser", "login_force") => TomlEditValue::Bool(cfg.browser.login_force),
+        ("browser", "tier") => TomlEditValue::Str(
+            match cfg.browser.tier {
+                crate::config::BrowserTier::Auto => "auto",
+                crate::config::BrowserTier::Off => "off",
+            }
+            .to_string(),
+        ),
+        ("browser", "lanes") => TomlEditValue::Int(cfg.browser.lanes as i64),
+        ("browser", "idle_secs") => TomlEditValue::Int(cfg.browser.idle_secs as i64),
+        ("browser", "deadline_floor_ms") => {
+            TomlEditValue::Int(cfg.browser.deadline_floor_ms as i64)
+        }
+        ("browser", "render_ttl_secs") => TomlEditValue::Int(cfg.browser.render_ttl_secs as i64),
+        ("browser", "harvest") => TomlEditValue::Str(
+            match cfg.browser.harvest {
+                crate::config::HarvestMode::Auto => "auto",
+                crate::config::HarvestMode::Off => "off",
+            }
+            .to_string(),
+        ),
+        ("browser", "seed") => TomlEditValue::Str(
+            match cfg.browser.seed {
+                crate::config::SeedMode::Auto => "auto",
+                crate::config::SeedMode::Fresh => "fresh",
+            }
+            .to_string(),
+        ),
+        ("browser", "bladebro_path") => TomlEditValue::Str(cfg.browser.bladebro_path.clone()),
         // debug
         ("debug", "ghost") => TomlEditValue::Bool(cfg.debug.ghost),
         ("debug", "search") => TomlEditValue::Bool(cfg.debug.search),
@@ -1551,6 +1692,50 @@ pub fn set_in_memory(
         ("browser", "probe_scan_secs") => cfg.browser.probe_scan_secs = as_int()? as u64,
         ("browser", "probe_stale_secs") => cfg.browser.probe_stale_secs = as_int()? as u64,
         ("browser", "login_force") => cfg.browser.login_force = as_bool()?,
+        ("browser", "tier") => {
+            cfg.browser.tier = match as_str()?.as_str() {
+                "auto" | "on" => crate::config::BrowserTier::Auto,
+                "off" => crate::config::BrowserTier::Off,
+                other => {
+                    return Err(format!(
+                        "browser.tier: expected auto or off (got {other:?})"
+                    ));
+                }
+            };
+        }
+        ("browser", "lanes") => {
+            let lanes = as_int()?;
+            if !(1..=4).contains(&lanes) {
+                return Err(format!("browser.lanes: expected 1..=4 (got {lanes})"));
+            }
+            cfg.browser.lanes = lanes as usize;
+        }
+        ("browser", "idle_secs") => cfg.browser.idle_secs = as_int()? as u64,
+        ("browser", "deadline_floor_ms") => cfg.browser.deadline_floor_ms = as_int()? as u64,
+        ("browser", "render_ttl_secs") => cfg.browser.render_ttl_secs = as_int()? as u64,
+        ("browser", "harvest") => {
+            cfg.browser.harvest = match as_str()?.as_str() {
+                "auto" => crate::config::HarvestMode::Auto,
+                "off" => crate::config::HarvestMode::Off,
+                other => {
+                    return Err(format!(
+                        "browser.harvest: expected auto or off (got {other:?})"
+                    ));
+                }
+            };
+        }
+        ("browser", "seed") => {
+            cfg.browser.seed = match as_str()?.as_str() {
+                "auto" => crate::config::SeedMode::Auto,
+                "fresh" => crate::config::SeedMode::Fresh,
+                other => {
+                    return Err(format!(
+                        "browser.seed: expected auto or fresh (got {other:?})"
+                    ));
+                }
+            };
+        }
+        ("browser", "bladebro_path") => cfg.browser.bladebro_path = as_str()?,
         ("debug", "ghost") => cfg.debug.ghost = as_bool()?,
         ("debug", "search") => cfg.debug.search = as_bool()?,
         ("debug", "pdf") => cfg.debug.pdf = as_bool()?,

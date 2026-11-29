@@ -45,6 +45,10 @@ pub struct Daemon {
     handles: Arc<Mutex<crate::handles::HandleTable>>,
     /// Session-local search references are useful only to a persistent caller.
     pub(crate) search_handles: bool,
+    /// Persistent MCP servers run tier-2 harvest proofs asynchronously so a
+    /// rendered page returns immediately (0 ms harvest delay); one-shot CLI
+    /// commands run bounded proofs inline before exiting.
+    pub(crate) background_harvest: bool,
     history: Arc<std::sync::Mutex<crate::pages::history::PageHistory>>,
     /// Background route-memory prober handle;
     /// aborted on shutdown.
@@ -64,8 +68,11 @@ impl Daemon {
         crate::state::ensure_session_identity();
         let state = Arc::new(Mutex::new(GhostState::load()));
 
-        let (crawler, _gov) =
-            crawl_real::build(Arc::clone(&fetcher), std::sync::Arc::clone(&egress));
+        let (crawler, _gov) = crawl_real::build(
+            Arc::clone(&fetcher),
+            std::sync::Arc::clone(&egress),
+            Arc::clone(&state),
+        );
 
         let searcher = Arc::new(Searcher::new_shared(
             Fetcher::new(profile.clone())?.with_egress(std::sync::Arc::clone(&egress)),
@@ -81,6 +88,7 @@ impl Daemon {
             crawler,
             handles: Arc::new(Mutex::new(crate::handles::HandleTable::load())),
             search_handles: true,
+            background_harvest: true,
             history: Arc::new(std::sync::Mutex::new(
                 crate::pages::history::PageHistory::load(),
             )),

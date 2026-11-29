@@ -247,6 +247,26 @@ pub type PageFetcher = Arc<
 >;
 //            (url, lane_id, referer, redirect_policy) -> page
 
+/// Outcome of one capped tier-2 browser escalation during a crawl.
+pub enum CrawlEscalation {
+    /// Tier 2 did not run (off, unavailable, proxied lane, cooldown/exhausted, or budget floor).
+    Skipped,
+    /// One owned browser rendered real content (and harvested cookies/contracts
+    /// into shared state so subsequent pages on this host ride tier 1).
+    Content(Box<FetchedPage>),
+    /// One owned browser rendered the page and confirmed it is still walled/empty.
+    Walled { vendor: Option<String> },
+}
+
+/// Pluggable tier-2 escalation for crawl: at most one browser render per host,
+/// capped per crawl, never a render per page. Real = Bladebro via `crawl::real`;
+/// tests = mock or `None`.
+pub type PageEscalator = Arc<
+    dyn Fn(String, String, FetchedPage, Duration) -> BoxFuture<'static, CrawlEscalation>
+        + Send
+        + Sync,
+>;
+
 /// Crawl surface mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CrawlMode {
@@ -393,6 +413,11 @@ pub struct CrawlResult {
     pub inventory_urls: Vec<String>,
     /// Delta accounting; None outside diff.
     pub delta: Option<DeltaSummary>,
+    /// Hosts that already spent their one tier-2 escalation during seed/map preflight,
+    /// carried into the job so the executor never escalates the same host twice.
+    pub seed_escalated_hosts: Vec<String>,
+    /// Tier-2 renders spent during seed/map preflight (0 when none ran).
+    pub seed_tier2_renders: usize,
 }
 
 /// v3: (done, queued) : fired per completed page, throttled by the caller.
@@ -498,11 +523,21 @@ impl Default for CrawlOptions {
 pub struct Crawler {
     fetch: PageFetcher,
     governor: Arc<Governor>,
+    escalator: Option<PageEscalator>,
 }
 
 impl Crawler {
     pub fn new(fetch: PageFetcher, governor: Arc<Governor>) -> Self {
-        Self { fetch, governor }
+        Self {
+            fetch,
+            governor,
+            escalator: None,
+        }
+    }
+
+    pub fn with_escalator(mut self, escalator: PageEscalator) -> Self {
+        self.escalator = Some(escalator);
+        self
     }
 
     /// Differential crawl: build the current model, compare its inventory
@@ -597,6 +632,8 @@ impl Crawler {
                 run: None,
                 inventory_urls: prev.inventory.clone(),
                 delta: Some(delta),
+                seed_escalated_hosts: Vec::new(),
+                seed_tier2_renders: 0,
             });
         }
         let plan_opts = CrawlOptions {
@@ -683,17 +720,30 @@ impl Crawler {
             pages_fetched: 0,
         };
         if plan.pages.is_empty() {
+            let walled_seed = planned.seed_failure.as_ref().and_then(|sf| {
+                executor::wall_from_seed_failure(&planned.seed, sf, planned.seed_tier2_renders > 0)
+            });
             planned.plan = Some(plan);
             planned.delta = Some(delta);
             planned.inventory_urls = current_inventory;
-            planned.stop = StopReason::FrontierEmpty;
+            planned.stop = if walled_seed.is_some() {
+                StopReason::Walled
+            } else {
+                StopReason::FrontierEmpty
+            };
             return Ok(planned);
         }
         let store = executor::JobStore::default();
-        let job = store.create(&planned.seed, plan, planned.model.clone())?;
-        let mut result = executor::execute(
+        let mut job = store.create(&planned.seed, plan, planned.model.clone())?;
+        job.escalated_hosts = planned.seed_escalated_hosts;
+        job.tier2_renders = planned.seed_tier2_renders;
+        if job.tier2_renders > 0 || !job.escalated_hosts.is_empty() {
+            let _ = store.save(&job);
+        }
+        let mut result = executor::execute_with_escalator(
             self.fetch.clone(),
             self.governor.clone(),
+            self.escalator.clone(),
             &opts,
             &store,
             job,
@@ -725,9 +775,10 @@ impl Crawler {
                     job.seed
                 ));
             }
-            return executor::execute(
+            return executor::execute_with_escalator(
                 self.fetch.clone(),
                 self.governor.clone(),
+                self.escalator.clone(),
                 &opts,
                 &store,
                 job,
@@ -742,11 +793,26 @@ impl Crawler {
         let plan = planned
             .plan
             .ok_or_else(|| "run: plan mode returned no plan".to_string())?;
+        let plan_empty = plan.pages.is_empty();
         let model = planned.model;
-        let job = store.create(&planned.seed, plan, model)?;
-        executor::execute(
+        let mut job = store.create(&planned.seed, plan, model)?;
+        job.escalated_hosts = planned.seed_escalated_hosts;
+        job.tier2_renders = planned.seed_tier2_renders;
+        if plan_empty
+            && let Some(ref sf) = planned.seed_failure
+            && let Some(wall) =
+                executor::wall_from_seed_failure(&planned.seed, sf, job.tier2_renders > 0)
+        {
+            job.wall = Some(wall);
+            job.stop = Some(executor::RunStop::Walled);
+        }
+        if job.tier2_renders > 0 || !job.escalated_hosts.is_empty() || job.wall.is_some() {
+            let _ = store.save(&job);
+        }
+        executor::execute_with_escalator(
             self.fetch.clone(),
             self.governor.clone(),
+            self.escalator.clone(),
             &opts,
             &store,
             job,
@@ -838,6 +904,8 @@ impl Crawler {
 
         let map_mode = opts.mode == CrawlMode::Map;
         let mut preflight: Option<SeedPreflight> = None;
+        let mut seed_escalated_hosts: Vec<String> = Vec::new();
+        let mut seed_tier2_renders: usize = 0;
         {
             let origin = sitemap::origin_of(&seed_url);
             let seed_lane = self
@@ -903,9 +971,39 @@ impl Crawler {
                 // crawl step: its redirect may adopt a new host by
                 // design (short URLs, www moves), so it stays
                 // ungated; worker hops carry the policy.
-                let page = fetch(seed.clone(), lane, None, None).await;
+                let mut page = fetch(seed.clone(), lane.clone(), None, None).await;
+                // One capped tier-2 escalation if the seed itself hits a bot wall
+                // on a direct lane: renders the seed DOM for link discovery and
+                // harvests cookies/contracts for the upcoming plan execution.
+                let seed_walled = page.status != 0
+                    && page.status != 429
+                    && page.denied.is_none()
+                    && matches!(page.verdict, Verdict::Challenge(_) | Verdict::Blocked);
+                let mut seed_err_note: Option<String> = None;
+                if seed_walled
+                    && lane == "direct"
+                    && let Some(escalator) = &self.escalator
+                {
+                    let remaining = deadline_at.saturating_duration_since(Instant::now());
+                    match escalator(seed.clone(), lane.clone(), page.clone(), remaining).await {
+                        CrawlEscalation::Content(rendered) => {
+                            seed_escalated_hosts.push(seed_host.to_ascii_lowercase());
+                            seed_tier2_renders += 1;
+                            page = *rendered;
+                        }
+                        CrawlEscalation::Walled { vendor } => {
+                            seed_escalated_hosts.push(seed_host.to_ascii_lowercase());
+                            seed_tier2_renders += 1;
+                            seed_err_note = Some(match vendor {
+                                Some(v) => format!("tier 2 render also blocked ({v})"),
+                                None => "tier 2 render also blocked".to_string(),
+                            });
+                        }
+                        CrawlEscalation::Skipped => {}
+                    }
+                }
                 preflight = Some(SeedPreflight {
-                    page: Some(SeedFailure::from_page(&page, None)),
+                    page: Some(SeedFailure::from_page(&page, seed_err_note)),
                     page_ok: matches!(page.verdict, Verdict::ContentOk)
                         && (200..300).contains(&page.status),
                     robots: None,
@@ -964,7 +1062,7 @@ impl Crawler {
                 .as_ref()
                 .and_then(|p| p.failure(&seed))
                 .map(|f| f.settle(&requested_seed, true));
-            let outcome = model::map(
+            let mut outcome = model::map(
                 &fetch,
                 model::MapRequest {
                     seed: &seed_url,
@@ -977,6 +1075,68 @@ impl Crawler {
                 },
             )
             .await;
+            // Map mode skips seed preflight: if no sitemap existed and the
+            // inventory's own seed fetch hit a wall, grant the same single
+            // capped tier-2 escalation to recover the seed's links once.
+            if map_mode
+                && outcome.map.is_empty()
+                && seed_escalated_hosts.is_empty()
+                && let Some(ref failure) = outcome.seed_failure
+                && failure.robots.is_none()
+                && failure.denial.is_none()
+                && failure.status != 0
+                && failure.status != 429
+                && failure
+                    .verdict
+                    .as_deref()
+                    .is_some_and(|v| v.starts_with("Challenge") || v == "Blocked")
+                && let Some(escalator) = &self.escalator
+            {
+                let remaining = deadline_at.saturating_duration_since(Instant::now());
+                let stub = FetchedPage {
+                    lane: "direct".into(),
+                    route: None,
+                    url: seed.clone(),
+                    status: failure.status,
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                    verdict: Verdict::Blocked,
+                    latency: Duration::ZERO,
+                    cached: false,
+                    error_hint: failure.error.clone(),
+                    denied: None,
+                };
+                match escalator(seed.clone(), "direct".into(), stub, remaining).await {
+                    CrawlEscalation::Content(rendered) => {
+                        seed_escalated_hosts.push(seed_host.to_ascii_lowercase());
+                        seed_tier2_renders += 1;
+                        outcome = model::map(
+                            &fetch,
+                            model::MapRequest {
+                                seed: &seed_url,
+                                requested_seed: &requested_seed,
+                                seed_page: Some(&rendered),
+                                robots: Some(&robots),
+                                opts: &opts,
+                                deadline: deadline_at,
+                                seed_failure: None,
+                            },
+                        )
+                        .await;
+                    }
+                    CrawlEscalation::Walled { vendor } => {
+                        seed_escalated_hosts.push(seed_host.to_ascii_lowercase());
+                        seed_tier2_renders += 1;
+                        if let Some(f) = outcome.seed_failure.as_mut() {
+                            f.error = Some(match vendor {
+                                Some(v) => format!("tier 2 render also blocked ({v})"),
+                                None => "tier 2 render also blocked".to_string(),
+                            });
+                        }
+                    }
+                    CrawlEscalation::Skipped => {}
+                }
+            }
             let skipped = if outcome.map.is_empty()
                 && outcome.seed_failure.is_none()
                 && outcome.stop != StopReason::Deadline
@@ -1030,6 +1190,8 @@ impl Crawler {
                 run: None,
                 inventory_urls,
                 delta: None,
+                seed_escalated_hosts,
+                seed_tier2_renders,
             });
         }
 

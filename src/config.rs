@@ -236,7 +236,67 @@ section!(BrowserSection {
     probe_scan_secs: u64 = 120,
     probe_stale_secs: u64 = 21_600,
     login_force: bool = false,
+    /// Tier 2. `auto`: when the local engine reads only a wall or a shell, one
+    /// owned Bladebro browser renders the page, and the render is judged by the
+    /// same extractor, wall detector and content contract as any other answer.
+    /// `off`: the local engine is the whole system (and no browser is ever
+    /// launched for a fetch). `donsetch browser off` writes this.
+    tier: BrowserTier = BrowserTier::Auto,
+    /// Bladebro browsers kept for tier 2 (1..=4). One browser serves one page
+    /// at a time, so a parallel batch queues behind the pool instead of
+    /// stomping one tab.
+    lanes: usize = 2,
+    /// Idle seconds before a lane's browser shuts down; the next escalation
+    /// pays a cold restart (~3 s) instead of holding ~0.7 GB of Chromium.
+    /// The warm lane answers in milliseconds, so this is the memory/latency dial.
+    idle_secs: u64 = 300,
+    /// Never start a browser with less than this left on the caller's deadline:
+    /// a render that cannot finish is a wall reported late, not a rescue.
+    deadline_floor_ms: u64 = 3000,
+    /// How long a rendered page is served before the next read asks again, in
+    /// seconds. The host's own observed change rate refines it in learned state;
+    /// this is the starting value (0 = always revalidate).
+    render_ttl_secs: u64 = 900,
+    /// Harvest a render's evidence for the local engine (`auto`: clearance
+    /// cookies and mined request contracts, each kept only after a tier-1 read
+    /// proves it), or `off`.
+    harvest: HarvestMode = HarvestMode::Auto,
+    /// Seed a new lane's browser profile from the machine's seasoned Bladebro
+    /// profile (`auto`) so the first render is not a virgin browser that every
+    /// vendor challenges; `fresh` starts an empty profile that seasons itself.
+    seed: SeedMode = SeedMode::Auto,
+    /// The `bladebro` binary. Empty finds it on `PATH` (and the usual install
+    /// locations); a path here wins.
+    bladebro_path: String = String::new(),
 });
+
+/// Tier-2 policy: whether an owned browser may render a page the local engine
+/// could not read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserTier {
+    #[default]
+    Auto,
+    Off,
+}
+
+/// Whether a render's evidence is harvested for later local reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HarvestMode {
+    #[default]
+    Auto,
+    Off,
+}
+
+/// Where a lane's browser profile starts from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SeedMode {
+    #[default]
+    Auto,
+    Fresh,
+}
 
 section!(DebugSection {
     ghost: bool = false,
@@ -2256,6 +2316,62 @@ pub(crate) fn fieldbook() -> &'static Fieldbook {
             FieldKind::Bool,
             "false",
             "run login flows headless even without a display",
+        ),
+        (
+            "browser",
+            "tier",
+            FieldKind::Str,
+            "auto",
+            "tier 2: auto renders a walled or shell page once in an owned browser; off never starts one",
+        ),
+        (
+            "browser",
+            "lanes",
+            FieldKind::Int,
+            "2",
+            "tier-2 browsers kept (1..=4); each serves one page at a time",
+        ),
+        (
+            "browser",
+            "idle_secs",
+            FieldKind::Int,
+            "300",
+            "seconds before a lane's browser shuts down (0 = process lifetime)",
+        ),
+        (
+            "browser",
+            "deadline_floor_ms",
+            FieldKind::Int,
+            "3000",
+            "never start a browser with less than this left on the caller's deadline",
+        ),
+        (
+            "browser",
+            "render_ttl_secs",
+            FieldKind::Int,
+            "900",
+            "seconds a rendered page is served before the next read asks again (0 = always)",
+        ),
+        (
+            "browser",
+            "harvest",
+            FieldKind::Str,
+            "auto",
+            "harvest a render's evidence for local reads (auto | off)",
+        ),
+        (
+            "browser",
+            "seed",
+            FieldKind::Str,
+            "auto",
+            "seed a lane's profile from the seasoned Bladebro profile (auto | fresh)",
+        ),
+        (
+            "browser",
+            "bladebro_path",
+            FieldKind::Str,
+            "(PATH)",
+            "the bladebro binary; empty finds it on PATH",
         ),
         // debug
         (

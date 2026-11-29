@@ -131,10 +131,10 @@ async fn probe_one(fetcher: &Arc<Fetcher>, state: &Arc<Mutex<GhostState>>, host:
                 let vendor = format!("{v:?}").to_lowercase();
                 st.record_cold_walled(host, Some(&vendor));
             }
-            Verdict::ContentOk => {
+            Verdict::ContentOk if out.class == donsetch_fetch::Class::Content => {
                 // PROBE-DOWN RECOVERY: the wall is gone for a cold
-                // client. Route downgrades back to tier 1; future
-                // fetches get fast again without anyone noticing.
+                // client (verified real content, never an unhydrated 200 SPA shell).
+                // Route downgrades back to tier 1; future fetches get fast again.
                 st.record_cold_ok(host);
             }
             // 404/paywall/auth on the front page says nothing about

@@ -62,6 +62,8 @@ pub struct Digest {
     pub topics_unanswered: Vec<String>,
     pub stop: String,
     pub wall: Option<String>,
+    #[serde(default)]
+    pub tier2_renders: usize,
     pub text: String,
 }
 
@@ -447,6 +449,7 @@ pub fn build(result: &CrawlResult) -> Digest {
                 w.vendor.as_deref().unwrap_or("unknown vendor")
             )
         }),
+        tier2_renders: result.run.as_ref().map_or(0, |r| r.tier2_renders),
         text: String::new(),
     };
     d.text = render(&d);
@@ -726,6 +729,12 @@ pub fn render(d: &Digest) -> String {
             d.boilerplate_removed, d.collapsed
         ));
     }
+    if d.tier2_renders > 0 {
+        out.push_str(&format!(
+            "tier2: {} browser render(s) (capped per host)\n",
+            d.tier2_renders
+        ));
+    }
     if let Some(wall) = &d.wall {
         out.push_str(&format!("wall: declared · {wall}\n"));
     }
@@ -846,6 +855,8 @@ mod tests {
             run: None,
             inventory_urls: Vec::new(),
             delta: None,
+            seed_escalated_hosts: Vec::new(),
+            seed_tier2_renders: 0,
         };
         let d = build(&result);
         assert_eq!(d.pages.len(), 2, "the duplicate page is collapsed");
@@ -887,6 +898,7 @@ mod tests {
             topics_unanswered: vec!["quantum".into()],
             stop: "covered".into(),
             wall: None,
+            tier2_renders: 0,
             text: String::new(),
         };
         let text = render(&d);
@@ -936,6 +948,8 @@ mod tests {
             run: None,
             inventory_urls: Vec::new(),
             delta: None,
+            seed_escalated_hosts: Vec::new(),
+            seed_tier2_renders: 0,
         };
         let d = build(&result);
         assert_eq!(d.pages.len(), 2);
