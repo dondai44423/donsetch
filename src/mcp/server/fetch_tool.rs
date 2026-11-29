@@ -3622,6 +3622,20 @@ pub(super) async fn image_ocr(
     }
 }
 
+/// How this read was obtained, in the words written into the change notice:
+/// a fresh browser render, a cached browser render, or a local read with no
+/// browser.
+fn read_route(res: &Value) -> &'static str {
+    match res
+        .pointer("/structuredContent/transport")
+        .and_then(Value::as_str)
+    {
+        Some("browser:cache") => "browser cache",
+        Some(t) if t.starts_with("browser:") => "browser",
+        _ => "no browser",
+    }
+}
+
 /// v3 page history: record the fingerprint, compare with the
 /// previous fetch, and stamp the change verdict into the result.
 /// With `since_last`, collapse the output to the delta (or the
@@ -3781,17 +3795,25 @@ pub(super) fn apply_page_history(
         // to structuredContent.changed_sections); the unasked prepend
         // repeated every extracted fragment into the header and was
         // 34% of a product-page answer (#289).
+        // Read before `cell` borrows `res` mutably below.
+        let route = read_route(res);
         if delta.is_some()
             && let Some(cell) = res.pointer_mut("/content/0/text")
             && let Some(md) = cell.as_str().map(String::from)
         {
+            // The fingerprint of this read's markdown is compared with this
+            // server's previous read of the URL, whichever route produced
+            // either: a browser render after a local read differs while the
+            // site serves the same content. This read's route is in the line
+            // so the reader can attribute the difference to it; the line is
+            // short because it is prepended to every changed read.
             let ago_part = if ago > 0 {
-                format!(", {ago}s ago")
+                format!(" {ago}s ago")
             } else {
                 String::new()
             };
             *cell = json!(format!(
-                "*[changed since last fetch ({changed}{ago_part}) : since_last=true returns just the delta]*\n\n{md}"
+                "*[differs vs donsetch read{ago_part}; this read: {route}; to get only changed sections: since_last=true]*\n\n{md}"
             ));
         }
     }
@@ -4400,6 +4422,80 @@ mod page_history_signal_tests {
             texts[1]
         );
         assert!(!texts[1].contains("body of the page"), "got: {}", texts[1]);
+    }
+
+    /// Two plain (non-since_last) reads of one URL; returns the second read's
+    /// text. `second_transport` is the second read's route, or None for a
+    /// local read, which carries no `transport` field.
+    async fn second_read_text(first: &str, second: &str, second_transport: Option<&str>) -> String {
+        let daemon = Arc::new(Daemon::new().await.unwrap());
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let url = format!("https://x.test/route-note-{unique}");
+        let mut last = String::new();
+        for (body, transport) in [(first, None), (second, second_transport)] {
+            let fp = crate::pages::history::PageHistory::fingerprint(body);
+            let mut sc = json!({"ok": true});
+            if let Some(t) = transport {
+                sc["transport"] = json!(t);
+            }
+            let mut res = json!({
+                "content": [{"type": "text", "text": format!("# T\nhttps://x.test/\n\n{body}")}],
+                "structuredContent": sc,
+            });
+            apply_page_history(
+                &daemon,
+                &mut res,
+                &url,
+                PageFacts {
+                    fingerprint: Some(&fp),
+                    markdown: body,
+                    title: Some("T"),
+                    complete: true,
+                },
+                false,
+            );
+            last = res["content"][0]["text"].as_str().unwrap().to_string();
+        }
+        last
+    }
+
+    // A changed read with no `transport` field (a local read): the notice
+    // carries `this read: no browser` instead of the words "changed since last fetch".
+    #[tokio::test]
+    async fn change_notice_names_a_local_read() {
+        let text = second_read_text("## A\n\none", "## A\n\ntwo", None).await;
+        assert!(
+            text.starts_with("*[differs vs donsetch read"),
+            "got: {text}"
+        );
+        assert!(text.contains("this read: no browser;"), "got: {text}");
+        assert!(
+            text.contains("to get only changed sections: since_last=true]*"),
+            "got: {text}"
+        );
+        assert!(!text.contains("changed since last fetch"), "got: {text}");
+    }
+
+    #[tokio::test]
+    async fn change_notice_names_browser_and_cache_routes() {
+        let fresh = second_read_text("## A\n\none", "## A\n\ntwo", Some("browser:lane0")).await;
+        assert!(fresh.contains("this read: browser;"), "got: {fresh}");
+        let cached = second_read_text("## A\n\none", "## A\n\ntwo", Some("browser:cache")).await;
+        assert!(
+            cached.contains("this read: browser cache;"),
+            "got: {cached}"
+        );
+    }
+
+    // Negative: an unchanged second read carries no notice at all.
+    #[tokio::test]
+    async fn unchanged_read_gets_no_change_notice() {
+        let text = second_read_text("## A\n\nsame", "## A\n\nsame", Some("browser:cache")).await;
+        assert!(!text.contains("differs vs donsetch read"), "got: {text}");
+        assert!(text.starts_with("# T"), "got: {text}");
     }
 }
 
