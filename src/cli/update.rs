@@ -54,7 +54,7 @@ pub fn help() {
     );
     cli::print_opt(
         "--force, -f",
-        "Re-download and refresh the binary + sibling runtimes in place",
+        "Re-download and refresh the binary, Bladebro, and sibling runtimes in place",
     );
     cli::print_opt(
         "--yes, -y",
@@ -144,6 +144,9 @@ pub async fn run(args: &[String]) {
             );
             println!();
             cli::check_pass("up to date", &format!("running latest release v{current}"));
+            if !check_only {
+                ensure_bladebro_companion().await;
+            }
             println!();
             cli::print_footer();
             cli::print_nav(&[
@@ -436,6 +439,21 @@ pub async fn run(args: &[String]) {
                 "installed in place",
                 "backup saved (`donsetch rollback` ready)",
             );
+            let bundled_bladebro = files.iter().any(|f| {
+                let name = Path::new(f)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(f);
+                name == "bladebro" || name == "bladebro.exe"
+            });
+            if bundled_bladebro {
+                cli::check_pass(
+                    "bladebro tier 2",
+                    "bundled native binary installed beside donsetch",
+                );
+            } else {
+                ensure_bladebro_companion().await;
+            }
         }
         Err(e) => {
             let hint = if e.contains("Permission")
@@ -471,6 +489,33 @@ pub async fn run(args: &[String]) {
 }
 
 // ── Helpers ───────────────────────────────────────────────────
+
+/// Ensure the native Bladebro companion is installed after an update (or on an
+/// up-to-date `donsetch update` following a v5.6.x → v5.7.0 jump whose older
+/// updater skipped the bundled sibling). Non-fatal when offline.
+async fn ensure_bladebro_companion() {
+    if crate::config::cfg().browser.tier == crate::config::BrowserTier::Off {
+        return;
+    }
+    if crate::fetch::browser::find_installed_binary().is_some() {
+        return;
+    }
+    match crate::fetch::browser::install::install_native(false, true).await {
+        Ok(crate::fetch::browser::install::InstallOutcome::Installed { path, tag, .. }) => {
+            cli::check_pass(
+                "bladebro tier 2",
+                &format!("installed native {tag} -> {}", path.display()),
+            );
+        }
+        Ok(crate::fetch::browser::install::InstallOutcome::AlreadyInstalled { .. }) => {}
+        Err(e) => {
+            cli::check_warn(
+                "bladebro tier 2",
+                &format!("could not auto-install ({e}); run `donsetch browser install` to retry"),
+            );
+        }
+    }
+}
 
 /// Map (OS, ARCH) to the release asset name suffix.
 fn platform_asset_name() -> Option<&'static str> {
@@ -623,7 +668,7 @@ fn offer(current: &str, latest: &str) -> Offer {
 /// Uses the `<id>` tag (not `<title>`) because release titles can
 /// contain extra text (e.g. "v1.0.0 : Stable Release") that breaks
 /// semver parsing. The `<id>` tag always ends with `/v<version>`.
-fn latest_in_feed(body: &str, follow_prereleases: bool) -> Result<String, String> {
+pub(crate) fn latest_in_feed(body: &str, follow_prereleases: bool) -> Result<String, String> {
     let mut newest: Option<String> = None;
     // Everything before the first <entry> is the feed's own header,
     // which has an <id> of its own.
@@ -663,7 +708,7 @@ fn is_prerelease(version: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn sha256_hex(data: &[u8]) -> String {
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let hash = Sha256::digest(data);
     hash.iter().map(|b| format!("{b:02x}")).collect()
@@ -882,6 +927,17 @@ fn replace_binary(exe: &Path, temp_dir: &Path) -> Result<(), String> {
                 let _ = std::fs::remove_file(&lib_tmp);
                 return Err(format!("{name}: copy: {e}"));
             }
+            if *name == "bladebro"
+                && let Err(e) =
+                    std::fs::set_permissions(&lib_tmp, std::fs::Permissions::from_mode(0o755))
+            {
+                let _ = std::fs::remove_file(&tmp);
+                for staged in &staged_libs {
+                    let _ = std::fs::remove_file(sibling_tmp(exe_dir, staged));
+                }
+                let _ = std::fs::remove_file(&lib_tmp);
+                return Err(format!("{name}: chmod: {e}"));
+            }
             staged_libs.push(name);
         }
 
@@ -1021,18 +1077,18 @@ fn replace_binary(exe: &Path, temp_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Runtime libraries a release tarball may ship beside the binary
-/// and the updater must carry across upgrades: Linux
-/// `libonnxruntime.so`, macOS `libonnxruntime.dylib` since #316
-/// (both dlopen'd from the exe dir by onnx.rs), Windows
-/// PDFium, ONNX and the app-local Visual C++ runtimes. A tarball without one simply
-/// stages nothing. Rollback restores the same list so a rolled-back
-/// binary never keeps a newer sibling runtime.
+/// Runtime libraries and companion binaries a release tarball may ship beside
+/// the binary and the updater must carry across upgrades: native `bladebro`
+/// (tier-2 browser companion on every platform), Linux `libonnxruntime.so`,
+/// macOS `libonnxruntime.dylib` since #316 (both dlopen'd from the exe dir by
+/// onnx.rs), and Windows PDFium, ONNX, and the app-local Visual C++ runtimes.
+/// A tarball without one simply stages nothing. Rollback restores the same
+/// list so a rolled-back binary never keeps a mismatched sibling.
 #[cfg(all(unix, not(target_os = "macos")))]
-pub(crate) const SIBLING_LIBS: &[&str] = &["libonnxruntime.so"];
+pub(crate) const SIBLING_LIBS: &[&str] = &["libonnxruntime.so", "bladebro"];
 
 #[cfg(all(unix, target_os = "macos"))]
-pub(crate) const SIBLING_LIBS: &[&str] = &["libonnxruntime.dylib"];
+pub(crate) const SIBLING_LIBS: &[&str] = &["libonnxruntime.dylib", "bladebro"];
 
 #[cfg(windows)]
 pub(crate) const SIBLING_LIBS: &[&str] = &[
@@ -1042,6 +1098,7 @@ pub(crate) const SIBLING_LIBS: &[&str] = &[
     "msvcp140_1.dll",
     "vcruntime140.dll",
     "vcruntime140_1.dll",
+    "bladebro.exe",
 ];
 
 fn sibling_tmp(exe_dir: &Path, name: &str) -> std::path::PathBuf {
@@ -1135,6 +1192,11 @@ pub(crate) fn swap_sibling_lib(exe_dir: &Path, name: &str) -> Result<(), String>
     if let Err(e) = std::fs::rename(&bak, &cur) {
         let _ = std::fs::remove_file(&stash);
         return Err(format!("{name}: restore backup: {e}"));
+    }
+    #[cfg(unix)]
+    if name == "bladebro" {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&cur, std::fs::Permissions::from_mode(0o755));
     }
     if have_cur && let Err(e) = std::fs::rename(&stash, &bak) {
         let _ = std::fs::remove_file(&stash);
@@ -1249,6 +1311,14 @@ pub(crate) mod tests {
                 assert!(
                     mode & 0o111 != 0,
                     "binary lost its executable bit: {mode:o}"
+                );
+                let bb_mode = std::fs::metadata(exe_dir.join("bladebro"))
+                    .unwrap()
+                    .permissions()
+                    .mode();
+                assert!(
+                    bb_mode & 0o111 != 0,
+                    "bladebro lost its executable bit: {bb_mode:o}"
                 );
             }
         }

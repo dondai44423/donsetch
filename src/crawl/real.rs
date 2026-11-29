@@ -242,7 +242,7 @@ pub fn build(
                     if cfg.tier == crate::config::BrowserTier::Off || lane != "direct" {
                         return CrawlEscalation::Skipped;
                     }
-                    let Some(tier) = browser::tier() else {
+                    let Some(tier) = browser::ensure_tier().await else {
                         return CrawlEscalation::Skipped;
                     };
                     let host = url::Url::parse(&url)

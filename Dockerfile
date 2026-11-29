@@ -123,6 +123,25 @@ RUN mkdir -p /stage-onnx \
            cp vendor/onnx/libonnxruntime.so /stage-onnx/; \
        fi
 
+# Stage the native Bladebro companion binary (v4.8.4) for tier-2 rendering,
+# matching the release tarballs (SHA-256 verified against upstream pins).
+ARG TARGETARCH
+RUN set -eu; \
+    arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
+    asset="bladebro-linux-x64"; \
+    hash="87439d4632f18d21af8fe021d2dc069572e1688cef4da874a1ee8ef97f6c4362"; \
+    if [ "$arch" = "arm64" ] || [ "$arch" = "aarch64" ]; then \
+        asset="bladebro-linux-arm64"; \
+        hash="0a5e3a4753a62ddfa161f3f00568b75249b058a4a9d4e0008cfc43c0bfe75ba5"; \
+    fi; \
+    url="https://github.com/dondai44423/bladebro/releases/download/v4.8.4/${asset}"; \
+    curl -fSL --proto '=https' --proto-redir '=https' \
+         --retry 8 --retry-all-errors --retry-delay 3 \
+         --connect-timeout 20 --speed-time 30 --speed-limit 1024 \
+         -o /usr/local/bin/bladebro "$url"; \
+    echo "${hash}  /usr/local/bin/bladebro" | sha256sum -c -; \
+    chmod 0755 /usr/local/bin/bladebro
+
 # ── Runtime stage ─────────────────────────────────────────────────────────────
 # Minimal Debian image for runtime — trixie, matching the builder stage's
 # glibc generation (see the glibc note on the builder stage above)
@@ -142,8 +161,9 @@ RUN if [ "$INSTALL_CHROME" = "true" ]; then \
         rm -rf /var/lib/apt/lists/*; \
     fi
 
-# Copy binary from builder
+# Copy binary and bundled native Bladebro companion from builder
 COPY --from=builder /build/target/release/donsetch /usr/local/bin/donsetch
+COPY --from=builder /usr/local/bin/bladebro /usr/local/bin/bladebro
 
 # ONNX Runtime shared library (ocr + rerank features, dynamic since
 # 3.2.5). The binary looks for it next to the executable first, then
@@ -152,8 +172,8 @@ COPY --from=builder /build/target/release/donsetch /usr/local/bin/donsetch
 # is copied and the features degrade at runtime.
 COPY --from=builder /stage-onnx/ /usr/local/bin/
 
-# Verify binary works
-RUN donsetch --version
+# Verify binaries work
+RUN donsetch --version && BLADE_NO_UPDATE_CHECK=1 bladebro --version
 
 # ── Non-root runtime user ────────────────────────────────────────────────────
 # The cache dir must exist and be donsetch-owned before the VOLUME

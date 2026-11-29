@@ -23,6 +23,7 @@
 
 pub mod cdp;
 pub mod harvest;
+pub mod install;
 pub mod judge;
 pub mod lane;
 pub mod policy;
@@ -329,11 +330,54 @@ impl Tier2 {
     }
 }
 
+fn tier_slot() -> &'static Mutex<Option<Option<Arc<Tier2>>>> {
+    static TIER: OnceLock<Mutex<Option<Option<Arc<Tier2>>>>> = OnceLock::new();
+    TIER.get_or_init(|| Mutex::new(None))
+}
+
 /// The process-wide tier: discovered once, shared by every read in this process
-/// (the MCP daemon's concurrent calls lease the same pool).
-pub fn tier() -> Option<&'static Arc<Tier2>> {
-    static TIER: OnceLock<Option<Arc<Tier2>>> = OnceLock::new();
-    TIER.get_or_init(Tier2::discover).as_ref()
+/// (the MCP daemon's concurrent calls lease the same pool). Refreshed live via
+/// [`refresh_tier`] when native Bladebro is auto-installed mid-process.
+pub fn tier() -> Option<Arc<Tier2>> {
+    let mut slot = tier_slot()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(cached) = slot.as_ref() {
+        return cached.clone();
+    }
+    let discovered = Tier2::discover();
+    *slot = Some(discovered.clone());
+    discovered
+}
+
+/// Re-probe the installed Bladebro binary and refresh the process-wide tier
+/// singleton (used after `install::install_native` lands a fresh binary).
+pub fn refresh_tier() -> Option<Arc<Tier2>> {
+    let discovered = Tier2::discover();
+    let mut slot = tier_slot()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *slot = Some(discovered.clone());
+    discovered
+}
+
+/// Return the active tier-2 pool, automatically installing native Bladebro on
+/// first need when tier 2 is enabled and no binary is present yet.
+pub async fn ensure_tier() -> Option<Arc<Tier2>> {
+    if let Some(existing) = tier() {
+        return Some(existing);
+    }
+    if crate::config::cfg().browser.tier == BrowserTier::Off {
+        return None;
+    }
+    install::ensure_auto_installed().await?;
+    refresh_tier()
+}
+
+/// Locate an installed Bladebro binary using the configured path and default
+/// search locations (read-only; never downloads anything).
+pub fn find_installed_binary() -> Option<PathBuf> {
+    find_binary(&crate::config::cfg().browser.bladebro_path)
 }
 
 /// Whether tier 2 can run at all here, with the reason it cannot.
@@ -351,7 +395,7 @@ pub fn availability() -> Result<u64, &'static str> {
 }
 
 /// `<cache>/browser`: the lanes' data root, private to this install.
-fn root() -> PathBuf {
+pub(super) fn root() -> PathBuf {
     crate::paths::cache_dir().join("browser")
 }
 
@@ -362,8 +406,12 @@ fn now() -> u64 {
         .unwrap_or(0)
 }
 
-/// Find the `bladebro` binary: the configured path, then `PATH`, then the usual
-/// per-user install locations a package manager uses across Linux, macOS, and Windows.
+/// Find the `bladebro` binary:
+/// 1. Explicit `[browser] bladebro_path` (always wins);
+/// 2. `DONSETCH_BLADEBRO_INSTALL_DIR` when explicitly set;
+/// 3. Bundled sibling beside `donsetch` (`<exe_dir>/bladebro(.exe)`);
+/// 4. DonSeTch-managed fallback bin (`<cache_dir>/bin/bladebro(.exe)`);
+/// 5. `PATH` and standard user/system install directories.
 fn find_binary(configured: &str) -> Option<PathBuf> {
     let configured = configured.trim();
     if !configured.is_empty() {
@@ -376,6 +424,22 @@ fn find_binary(configured: &str) -> Option<PathBuf> {
         &["bladebro"]
     };
     let mut dirs_to_search: Vec<PathBuf> = Vec::new();
+    if let Some(override_dir) = install::install_dir_override() {
+        dirs_to_search.push(override_dir);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Ok(canonical) = std::fs::canonicalize(&exe)
+            && let Some(dir) = canonical.parent()
+        {
+            dirs_to_search.push(dir.to_path_buf());
+        }
+        if let Some(dir) = exe.parent()
+            && !dirs_to_search.iter().any(|existing| existing == dir)
+        {
+            dirs_to_search.push(dir.to_path_buf());
+        }
+    }
+    dirs_to_search.push(install::managed_bin_dir());
     if let Some(path) = std::env::var_os("PATH") {
         dirs_to_search.extend(std::env::split_paths(&path));
     }
@@ -406,7 +470,7 @@ fn find_binary(configured: &str) -> Option<PathBuf> {
     None
 }
 
-fn is_executable(path: &Path) -> bool {
+pub(super) fn is_executable(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };

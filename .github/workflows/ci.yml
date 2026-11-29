@@ -343,6 +343,33 @@ jobs:
         if: matrix.name == 'win32-x64'
         shell: pwsh
         run: ./scripts/windows-runtime.ps1 -Destination target/dist-thin
+      - name: Stage native Bladebro (v4.8.4)
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="v4.8.4"
+          case "${{ matrix.name }}" in
+            linux-x64)    asset="bladebro-linux-x64";       out="bladebro";     sha="87439d4632f18d21af8fe021d2dc069572e1688cef4da874a1ee8ef97f6c4362" ;;
+            linux-arm64)  asset="bladebro-linux-arm64";     out="bladebro";     sha="0a5e3a4753a62ddfa161f3f00568b75249b058a4a9d4e0008cfc43c0bfe75ba5" ;;
+            darwin-arm64) asset="bladebro-darwin-arm64";    out="bladebro";     sha="db25fdefc2371660e91aca25b1b21aee128ab48722740715b195beccca19fd08" ;;
+            darwin-x64)   asset="bladebro-darwin-x64";      out="bladebro";     sha="89c49eb64bdb9aee88f759aff29bdab27310bcdee20d99aceb2140850eb5ee98" ;;
+            win32-x64)    asset="bladebro-windows-x64.exe"; out="bladebro.exe"; sha="82ff9ce900a87a28e0813da282fef7dd5d93f17c92279d4262adb9d8ecc0eb5e" ;;
+            *) echo "::error::unsupported matrix platform ${{ matrix.name }}"; exit 1 ;;
+          esac
+          url="https://github.com/dondai44423/bladebro/releases/download/${tag}/${asset}"
+          curl -fSL --proto '=https' --proto-redir '=https' \
+            --retry 5 --retry-all-errors --retry-delay 3 \
+            --connect-timeout 20 --speed-time 30 --speed-limit 1024 \
+            -o "target/dist-thin/${out}" "$url"
+          if command -v sha256sum >/dev/null 2>&1; then
+            echo "${sha}  target/dist-thin/${out}" | sha256sum -c -
+          else
+            echo "${sha}  target/dist-thin/${out}" | shasum -a 256 -c -
+          fi
+          case "${{ matrix.name }}" in
+            win32-x64) ;;
+            *) chmod 0755 "target/dist-thin/${out}" ;;
+          esac
       - name: Payload gates
         env:
           CI: 'true'
@@ -355,10 +382,10 @@ jobs:
         run: |
           cd target/dist-thin
           case "${{ matrix.name }}" in
-            win32-x64)    files="donsetch.exe pdfium.dll onnxruntime.dll msvcp140.dll msvcp140_1.dll vcruntime140.dll vcruntime140_1.dll" ;;
-            linux-x64)    files="donsetch libonnxruntime.so" ;;
-            darwin-*)     files="donsetch libonnxruntime.dylib" ;;
-            *)            files="donsetch" ;;
+            win32-x64)    files="donsetch.exe bladebro.exe pdfium.dll onnxruntime.dll msvcp140.dll msvcp140_1.dll vcruntime140.dll vcruntime140_1.dll" ;;
+            linux-x64)    files="donsetch bladebro libonnxruntime.so" ;;
+            darwin-*)     files="donsetch bladebro libonnxruntime.dylib" ;;
+            *)            files="donsetch bladebro" ;;
           esac
           tar czf ../../donsetch-${{ matrix.name }}.tar.gz $files
           cd ../..

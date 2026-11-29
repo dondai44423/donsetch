@@ -9,7 +9,7 @@ npm install -g donsetch
 donsetch doctor
 ```
 
-The npm package has no install lifecycle scripts, so npm, pnpm and bun need no script approval. The first command (`donsetch doctor` above) downloads the matching release asset and verifies its SHA256. The tools run in the Rust binary. Pi prepares the same binary at session start.
+The npm package has no install lifecycle scripts, so npm, pnpm and bun need no script approval. The first command (`donsetch doctor` above) downloads the matching release asset (which bundles `donsetch`, its native [Bladebro](https://github.com/dondai44423/bladebro) tier-2 companion, and platform runtime libraries) and verifies its SHA256. The tools run in the Rust binary. Pi prepares the same bundle at session start.
 
 The binary normally lives inside the package. If a system-wide package is read-only, it uses a versioned directory under your user cache instead (`donsetch/npm/<version>/<platform>`). `DONSETCH_CACHE_DIR` relocates that cache; `DONSETCH_BINARY` selects an existing executable for both CLI and Pi. No sudo is needed for the first-run download.
 
@@ -98,7 +98,7 @@ Browser-origin requests are restricted. `DONSETCH_HTTP_CORS` enables CORS mode a
 
 Fetch, search, and crawl work with no browser installed. Screenshots need an installed Chromium-family browser: Chromium, Chrome, or Edge on Windows.
 
-Fetch's tier 2 is separate and optional: when a page only answers a real browser, `web_fetch` renders it once in an owned [Bladebro](https://github.com/dondai44423/bladebro) browser (found on `PATH`, or `[browser] bladebro_path`). Without Bladebro, tier 2 is simply absent and the local engine is the whole system; `donsetch browser off` enforces that even when Bladebro is installed.
+Fetch's tier 2 is bundled automatically: every release archive, npm install, and Docker image ships the native [Bladebro](https://github.com/dondai44423/bladebro) companion beside `donsetch` (and `donsetch update` keeps it synced across upgrades; if missing after a source build or older self-update, it auto-downloads with SHA-256 verification on first tier-2 need, or on demand via `donsetch browser install`). Point `[browser] bladebro_path` to override it, set `DONSETCH_NO_AUTO_BLADEBRO=1` to skip auto-downloads, or run `donsetch browser off` to keep the local engine as the whole system.
 
 DonSeTch checks normal install locations, Playwright browser caches, and `PATH`. It does not download a browser. To choose one:
 

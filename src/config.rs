@@ -2461,6 +2461,10 @@ const RESERVED_VARS: &[&str] = &[
     "DONSETCH_RELEASES_BASE",
     "DONSETCH_SKIP_DOWNLOAD",
     "DONSETCH_BINARY",
+    "DONSETCH_NO_AUTO_BLADEBRO",
+    "DONSETCH_BLADEBRO_RELEASES_BASE",
+    "DONSETCH_BLADEBRO_TAG",
+    "DONSETCH_BLADEBRO_INSTALL_DIR",
     "DONSETCH_FORCE_GLIBC",
     "BLESS_MCP_FIXTURES",
     // Build metadata baked by build.rs. cargo passes these in the env it

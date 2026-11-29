@@ -1219,6 +1219,10 @@ async function install(opts = {}) {
     const stagedBinary = path.join(extractDir, plat.binary);
     if (platform !== 'win32') {
       fs.chmodSync(stagedBinary, 0o755);
+      const stagedBladebro = path.join(extractDir, 'bladebro');
+      if (fs.existsSync(stagedBladebro)) {
+        fs.chmodSync(stagedBladebro, 0o755);
+      }
     }
 
     // Land sibling libraries FIRST and the main executable LAST so a

@@ -11,7 +11,7 @@ use crate::DISPLAY_NAME;
 use crate::cli;
 use crate::fetch::browser;
 
-const SUBS: &[&str] = &["on", "off", "harvest", "status", "warm", "reset"];
+const SUBS: &[&str] = &["on", "off", "harvest", "install", "status", "warm", "reset"];
 
 pub async fn run(args: &[String]) {
     let rest = args.get(2..).unwrap_or(&[]);
@@ -65,6 +65,16 @@ pub async fn run(args: &[String]) {
                 std::process::exit(1);
             }
         },
+        "install" => {
+            cli::args::Spec::new(
+                "browser install",
+                "donsetch browser install [--force]",
+                &["--force", "-f"],
+            )
+            .reject(flag_args);
+            let force = flag_args.iter().any(|a| a == "--force" || a == "-f");
+            install(force).await;
+        }
         "status" | "show" => {
             cli::args::Spec::new(
                 "browser status",
@@ -102,11 +112,12 @@ pub async fn run(args: &[String]) {
 pub fn help() {
     println!(
         "donsetch browser — tier 2: the owned browser that renders a walled page\n\n\
-USAGE\n  donsetch browser [status|on|off|harvest [on|off]|warm|reset [host]]\n\n\
+USAGE\n  donsetch browser [status|on|off|harvest [on|off]|install [--force]|warm|reset [host]]\n\n\
   status              the switch, harvest mode, installed Bladebro, lanes, and\n                      what renders have learned per host (default)\n\
   on                  allow tier 2 (the default): a wall or a shell is rendered once\n\
   off                 never start a browser for a fetch; the local engine is the whole system\n\
   harvest [on|off]    enable or disable harvesting clearance cookies & API contracts\n                      from renders (off = ~0.7-2.4s faster renders matching raw\n                      Bladebro speed; on = later pages drop to sub-second plain HTTP)\n\
+  install [--force]   download & SHA-256-verify the native Bladebro companion binary\n                      (bundled automatically in releases and auto-installed when missing)\n\
   warm                start one lane now, so the next escalation is milliseconds, not seconds\n\
   reset [host]        stop lanes and clear browser data, learned ledger, and harvested\n                      cookies/contracts (or pass a host to reset only that host)\n\n\
 The browser navigates and reads: donsetch never clicks, types, injects a solver\n\
@@ -218,6 +229,12 @@ fn toggle(on: bool) {
                     "tier 2",
                     "on — a wall or a shell is rendered once, then judged like any page",
                 );
+                if browser::find_installed_binary().is_none() {
+                    cli::print_kv(
+                        "bladebro",
+                        "auto-installs on first walled fetch (or run `donsetch browser install` now)",
+                    );
+                }
             } else {
                 cli::check_pass("tier 2", "off — the local engine is the whole system");
             }
@@ -231,8 +248,43 @@ fn toggle(on: bool) {
     }
 }
 
+async fn install(force: bool) {
+    cli::init();
+    cli::print_title(&format!("{DISPLAY_NAME} Bladebro install"));
+    println!();
+    match browser::install::install_native(force, true).await {
+        Ok(browser::install::InstallOutcome::Installed {
+            path, tag, bytes, ..
+        }) => {
+            cli::check_pass(
+                "installed",
+                &format!(
+                    "native Bladebro {tag} ({}) -> {}",
+                    cli::format_bytes(bytes),
+                    path.display()
+                ),
+            );
+            cli::print_kv("tier 2", "ready (bundled stealth browser active)");
+        }
+        Ok(browser::install::InstallOutcome::AlreadyInstalled { path }) => {
+            cli::check_pass(
+                "already installed",
+                &format!("{} (pass --force to refresh)", path.display()),
+            );
+        }
+        Err(err) => {
+            cli::check_fail(
+                "bladebro install",
+                &err,
+                "Check network/proxy settings (`donsetch doctor`) or retry `donsetch browser install`.",
+            );
+            std::process::exit(1);
+        }
+    }
+}
+
 async fn warm() {
-    let Some(tier) = browser::tier() else {
+    let Some(tier) = browser::ensure_tier().await else {
         unavailable();
         return;
     };
@@ -308,12 +360,12 @@ fn unavailable() {
     if crate::config::cfg().browser.tier == crate::config::BrowserTier::Off {
         cli::check_pass("tier 2", "off (`donsetch browser on` to allow it)");
     } else {
-        let fail = cli::icon_fail();
+        let warn = cli::icon_warn();
         cli::print_kv(
             "bladebro",
-            &format!("{fail} not found — install it (npm i -g bladebro, or a release binary)"),
+            &format!("{warn} not installed yet — installs automatically on first walled fetch"),
         );
-        cli::print_kv("tier 2", "unavailable until a browser driver is installed");
+        cli::print_kv("install now", "donsetch browser install");
     }
 }
 
@@ -329,7 +381,7 @@ async fn status(json: bool) {
     hosts.sort_by_key(|(_, profile)| std::cmp::Reverse(profile.browser.attempts));
 
     if json {
-        let lanes: Vec<serde_json::Value> = match tier {
+        let lanes: Vec<serde_json::Value> = match tier.as_ref() {
             Some(tier) => (0..tier.lanes())
                 .map(|id| {
                     serde_json::json!({
@@ -372,9 +424,9 @@ async fn status(json: bool) {
                 "tier": if cfg.tier == crate::config::BrowserTier::Off { "off" } else { "auto" },
                 "harvest": if cfg.harvest == crate::config::HarvestMode::Off { "off" } else { "auto" },
                 "available": tier.is_some(),
-                "bladebro": tier.map(|t| t.binary().display().to_string()),
-                "version": tier.and_then(|t| t.version()),
-                "lanes": tier.map(|t| t.lanes()).unwrap_or(0),
+                "bladebro": tier.as_ref().map(|t| t.binary().display().to_string()),
+                "version": tier.as_ref().and_then(|t| t.version()),
+                "lanes": tier.as_ref().map(|t| t.lanes()).unwrap_or(0),
                 "idle_secs": cfg.idle_secs,
                 "seed": format!("{:?}", cfg.seed).to_lowercase(),
                 "root": crate::paths::cache_dir().join("browser").display().to_string(),

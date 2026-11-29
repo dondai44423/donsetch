@@ -72,6 +72,15 @@ if [ "$platform" = "win32-x64" ]; then
         [ -s "$dll" ] || fail "$dll missing beside the binary"
     done
 fi
+if [ -n "${CI:-}" ]; then
+    BB=bladebro
+    [ "$platform" = "win32-x64" ] && BB=bladebro.exe
+    [ -f "$BB" ] || fail "$BB missing beside the binary"
+    [ "$(wc -c < "$BB")" -ge 5000000 ] || fail "$BB too small"
+    if [ "$platform" != "win32-x64" ]; then
+        [ -x "$BB" ] || fail "$BB is not executable"
+    fi
+fi
 
 # The binary reports the Cargo.toml version (and so the tag: a release commit
 # carries both). A missed bump fails here instead of shipping assets that lie.
@@ -80,12 +89,18 @@ OUT=$(./"$BIN" --version 2>&1 || true)
 [ -n "$OUT" ] || fail "binary produced no output"
 echo "$OUT" | grep -q "$VERSION" || fail "binary does not report version $VERSION: $OUT"
 
-# Doctor PROBES the ONNX runtime payload.
+# Doctor PROBES the ONNX runtime payload (and bundled Bladebro in CI).
 DOCTOR=$(./"$BIN" doctor 2>&1 || true)
 echo "$DOCTOR" | grep -q "ONNX Runtime.*${EXPECT}" || {
     echo "$DOCTOR" | grep -i onnx || true
     fail "doctor did not report the expected ONNX state (${EXPECT})"
 }
+if [ -n "${CI:-}" ]; then
+    echo "$DOCTOR" | grep -q "Browser tier (tier 2).*bladebro" || {
+        echo "$DOCTOR" | grep -i -E "browser|bladebro" || true
+        fail "doctor did not detect bundled native bladebro beside the binary"
+    }
+fi
 
 case "$platform" in
 linux-*)

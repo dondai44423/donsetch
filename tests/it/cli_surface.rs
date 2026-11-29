@@ -112,6 +112,7 @@ fn an_unknown_flag_is_refused_not_ignored() {
         vec!["status", "--bogus"],
         vec!["browser", "--bogus"],
         vec!["browser", "status", "--bogus"],
+        vec!["browser", "install", "--bogus"],
         vec!["browser", "on", "--json"],
         vec!["proxy", "list", "--json"],
         vec!["keys", "list", "--json"],

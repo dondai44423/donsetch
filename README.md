@@ -259,7 +259,7 @@ Unlocker runs after a local wall, only with a configured key. Attempts can cost 
 | Situation | What happens |
 |---|---|
 | A page requires login | `wall.auth`. No sign-in, imported browser cookies, or stored login credentials. |
-| A page answers only a real browser | Tier 2 renders it once in an owned Bladebro browser (when one is installed), judges the DOM like any other read, and keeps the page with its age so the next read is cheap. `donsetch browser off` disables it. |
+| A page answers only a real browser | Tier 2 renders it once in the bundled native Bladebro browser (installed automatically with DonSeTch), judges the DOM like any other read, and keeps the page with its age so the next read is cheap. `donsetch browser off` disables it. |
 | A human challenge remains | A named wall. donsetch runs no local hCaptcha, reCAPTCHA, Turnstile, or press-and-hold solver; the browser lane is a real browser and may clear a one-click check on its own, and a page that still shows a wall is reported as one. An optional Unlocker may help. |
 | Content needs layout or canvas | The fetch stays a declared shell if the program cannot produce readable content. Use a screenshot for pixels. |
 | A read hits its size or time limit | Partial content or a named failure, with continuation information when available. |
@@ -285,6 +285,7 @@ donsetch settings preset slow-network        # One-command slow-link preset (seq
 donsetch settings set search.sequential true # Scriptable update for agents & automation.
 donsetch settings list --modified            # Inspect non-default settings (--json supported).
 donsetch browser status                      # Tier 2: the switch, the lanes, and what renders learned.
+donsetch browser install                     # Install or refresh the native Bladebro companion (--force).
 donsetch browser off                         # Never start a browser for a fetch (on by default).
 donsetch browser harvest off                 # Speed-only mode: skip background state harvest (auto by default).
 donsetch browser warm                        # Start a lane now, so the next escalation is fast.

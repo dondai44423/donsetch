@@ -37,6 +37,8 @@ test('Windows payload gate requires app-local CRT and accepts the complete paylo
     assert.ok(staging.includes(name), `${name} must be staged`);
     fs.writeFileSync(join(root, name), 'fixture');
   }
+  assert.ok(updater.includes('"bladebro.exe"'), 'bladebro.exe must be updated and rolled back');
+  assert.ok(workflow.includes('bladebro.exe'), 'bladebro.exe must be packaged');
   result = gate();
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.match(result.stdout, /gates ok: win32-x64/);

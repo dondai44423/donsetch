@@ -2224,7 +2224,7 @@ async fn tier2_escalate(
         trace.step("tier2", "skip", "off", 0);
         return None;
     }
-    let Some(tier) = browser::tier() else {
+    let Some(tier) = browser::ensure_tier().await else {
         trace.step("tier2", "skip", "no bladebro installed", 0);
         return None;
     };
@@ -2455,7 +2455,7 @@ async fn tier2_first(
     if cfg.tier == crate::config::BrowserTier::Off {
         return None;
     }
-    let tier = crate::fetch::browser::tier()?;
+    let tier = crate::fetch::browser::ensure_tier().await?;
     let now_s = crate::state::now();
     let (profile, local_failing, last_wall_fail) = {
         let state = daemon.state.lock().await;

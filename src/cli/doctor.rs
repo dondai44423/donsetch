@@ -1335,10 +1335,10 @@ fn check_browser_tier() -> CheckResult {
         Some(tier) => {
             let version = tier.version().unwrap_or_else(|| "version unknown".into());
             let lanes: Vec<String> = (0..tier.lanes())
-                .map(|id| match tier.launch_ms(id) {
-                    0 => format!("lane{id} warm"),
-                    ms if ms < 16_000 => format!("lane{id} idle"),
-                    _ => format!("lane{id} cold"),
+                .map(|id| match tier.lane_warmth(id) {
+                    crate::fetch::browser::LaneWarmth::Warm => format!("lane{id} warm"),
+                    crate::fetch::browser::LaneWarmth::Idle => format!("lane{id} idle"),
+                    crate::fetch::browser::LaneWarmth::Cold => format!("lane{id} cold"),
                 })
                 .collect();
             CheckResult::Pass(format!(
@@ -1349,7 +1349,7 @@ fn check_browser_tier() -> CheckResult {
             ))
         }
         None => CheckResult::Warn(
-            "off (no bladebro installed) — the local engine is the whole system".into(),
+            "bladebro not installed yet — auto-installs on first walled fetch, or run `donsetch browser install`".into(),
         ),
     }
 }

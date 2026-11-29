@@ -12,6 +12,7 @@ const h = require('./helpers.js');
 
 const TAG = 'v0.0.0-test';
 const BIN_BODY = '#!/bin/sh\necho TARBALL-BINARY "$@"\n';
+const BLADEBRO_BODY = '#!/bin/sh\necho bladebro 4.8.4\n';
 const LIB_BODY = 'fake-onnx-runtime-bytes';
 
 function scaffold(tag) {
@@ -28,7 +29,11 @@ async function mirror(root, pkg, extra) {
   const asset = h.assetName();
   if (!asset) return null;
   const tls = h.makeTlsFixture(root);
-  const tarball = h.makeTarball(root, { donsetch: BIN_BODY, 'libonnxruntime.so': LIB_BODY });
+  const tarball = h.makeTarball(root, {
+    donsetch: BIN_BODY,
+    bladebro: BLADEBRO_BODY,
+    'libonnxruntime.so': LIB_BODY,
+  });
   const server = await h.startReleaseServer(tls, {
     tag: TAG,
     asset,
@@ -111,6 +116,10 @@ test('writable target: downloads, verifies, lands, stamps; rerun is offline', as
   assert.ok(existsSync(bin), 'binary landed');
   assert.equal(readFileSync(bin, 'utf8'), BIN_BODY, 'binary bytes complete');
   assert.ok(statSync(bin).mode & 0o111, 'binary executable');
+  const bladebro = join(pkg, 'binaries', 'bladebro');
+  assert.ok(existsSync(bladebro), 'bundled bladebro landed');
+  assert.equal(readFileSync(bladebro, 'utf8'), BLADEBRO_BODY, 'bladebro bytes complete');
+  assert.ok(statSync(bladebro).mode & 0o111, 'bladebro executable');
   assert.ok(existsSync(join(pkg, 'binaries', 'libonnxruntime.so')), 'sibling lib landed');
   const version = JSON.parse(readFileSync(join(pkg, 'package.json'), 'utf8')).version;
   assert.equal(
