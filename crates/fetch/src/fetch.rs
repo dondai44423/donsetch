@@ -1689,7 +1689,7 @@ impl Worker {
             wire.call(
                 identity,
                 crate::http::Call {
-                    method: "GET",
+                    method: once.method.as_deref().unwrap_or("GET"),
                     url: &once.url,
                     cookie: cookie.as_deref(),
                     timeout: once.timeout,

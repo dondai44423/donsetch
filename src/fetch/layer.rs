@@ -481,6 +481,17 @@ impl LayerFetcher {
         shot: OneShot<'_>,
         timeout: Duration,
     ) -> Result<FetchOutcome, FetchError> {
+        self.once_method_within("GET", shot, timeout).await
+    }
+
+    /// Like [`LayerFetcher::once_within`], with an explicit HTTP method
+    /// (e.g. `"POST"` for same-origin page continuations).
+    pub async fn once_method_within(
+        &self,
+        method: &str,
+        shot: OneShot<'_>,
+        timeout: Duration,
+    ) -> Result<FetchOutcome, FetchError> {
         if let Some(agent) = shot.user_agent
             && (agent.is_empty()
                 || !agent.is_ascii()
@@ -548,6 +559,7 @@ impl LayerFetcher {
         let refusal: Arc<Mutex<Option<FetchError>>> = Arc::default();
         let cancel = donsetch_fetch::Cancel::new();
         let once = donsetch_fetch::Once {
+            method: (!method.eq_ignore_ascii_case("GET")).then(|| method.to_string()),
             identity: Some(
                 if shot.user_agent.is_some() {
                     LEGACY_IDENTITY

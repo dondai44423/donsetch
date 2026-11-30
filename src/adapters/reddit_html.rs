@@ -12,14 +12,18 @@
 //! returns `None` on anything unrecognized : generic DonSift stays
 //! the fallback.
 
+use std::collections::HashSet;
+
 use scraper::{ElementRef, Html, Selector};
 
-use super::reddit_json::{
-    MAX_COMMENTS, MAX_DEPTH, comment_head, epoch_from_iso, listing_line, thread_head,
-};
+use super::reddit_json::{MAX_DEPTH, comment_head, epoch_from_iso, listing_line, thread_head};
 use crate::extract::{ContentKind, ExtractOptions, Extracted, PartialContent, inline};
 
 const MAX_ITEMS: usize = 40;
+/// Upper bound on comments rendered for one shreddit thread (raised from 150
+/// so expanded multi-page threads (#489) render all fetched comments before
+/// caller pagination applies).
+const MAX_HTML_COMMENTS: usize = 1000;
 
 pub fn extract(html: &str, url: &str, opts: &ExtractOptions) -> Option<Extracted> {
     let u = url::Url::parse(url).ok()?;
@@ -36,7 +40,7 @@ pub fn extract(html: &str, url: &str, opts: &ExtractOptions) -> Option<Extracted
     let doc = Html::parse_document(html);
 
     let rendered = if segs.contains(&"comments") {
-        render_thread(&doc, &segs)
+        render_thread(&doc, &segs, html)
             .map(|(md, title, n, partial)| (md, title, ContentKind::Forum, n, partial))
     } else if segs.len() >= 3 && segs[0] == "r" && segs[2] == "wiki" {
         render_wiki(&doc).map(|(md, title)| (md, title, ContentKind::Article, 1, None))
@@ -108,6 +112,7 @@ pub fn extract(html: &str, url: &str, opts: &ExtractOptions) -> Option<Extracted
 fn render_thread(
     doc: &Html,
     segs: &[&str],
+    html: &str,
 ) -> Option<(String, String, usize, Option<PartialContent>)> {
     let post_sel = Selector::parse("shreddit-post").ok()?;
     // Prefer the post the URL names (a thread page can carry
@@ -191,28 +196,69 @@ fn render_thread(
     }
 
     let mut rendered = 0usize;
+    let mut seen_ids: HashSet<String> = HashSet::new();
     let comment_sel = Selector::parse("shreddit-comment").ok()?;
     for c in doc.select(&comment_sel).collect::<Vec<_>>() {
         if nearest_comment(&c).is_none() {
-            render_comment(c, 0, &mut md, &mut rendered);
+            render_comment(c, 0, &mut md, &mut rendered, &mut seen_ids);
         }
     }
-    if comments_n > 0 && rendered < comments_n as usize {
-        md.push_str(&format!(
-            "*(showing {rendered} of {comments_n} comments)*\n"
-        ));
-    }
+    let expansion = super::reddit_thread::parse_report(html);
     let total = usize::try_from(comments_n).ok();
-    let partial = total.filter(|n| rendered < *n).map(|n| PartialContent {
-        reason: std::borrow::Cow::Borrowed("additional comments require client-side loading"),
-        items_found: rendered,
-        items_total: Some(n),
-    });
+    let has_unfollowed = expansion
+        .as_ref()
+        .is_some_and(|r| r.remaining_partials > 0 || r.remaining_deep > 0);
+    let is_incomplete = total.is_some_and(|n| n > 0 && rendered < n) || has_unfollowed;
+
+    let partial = if is_incomplete {
+        let reason_text = if let Some(ref rep) = expansion {
+            let counts = match total {
+                Some(n) if n > 0 => format!("{rendered} of {n} stated"),
+                _ => format!("{rendered} comments served"),
+            };
+            match (rep.format_unfollowed(), rep.stop_reason.as_deref()) {
+                (Some(unfollowed), Some(why)) => {
+                    format!("{counts}; {unfollowed} ({why})")
+                }
+                (Some(unfollowed), None) => format!("{counts}; {unfollowed}"),
+                (None, Some(why)) => format!("{counts} ({why})"),
+                (None, None) => format!("{counts} comments served"),
+            }
+        } else {
+            "additional comments require client-side loading".to_string()
+        };
+        if expansion.is_some() {
+            md.push_str(&format!("*(partial: {reason_text})*\n"));
+        } else if comments_n > 0 && rendered < comments_n as usize {
+            md.push_str(&format!(
+                "*(showing {rendered} of {comments_n} comments)*\n"
+            ));
+        }
+        Some(PartialContent {
+            reason: std::borrow::Cow::Owned(reason_text),
+            items_found: rendered,
+            items_total: total.filter(|&n| n > 0),
+        })
+    } else {
+        None
+    };
     Some((md, title, rendered, partial))
 }
 
-fn render_comment(el: ElementRef, depth: usize, md: &mut String, rendered: &mut usize) {
-    if *rendered >= MAX_COMMENTS {
+fn render_comment(
+    el: ElementRef,
+    depth: usize,
+    md: &mut String,
+    rendered: &mut usize,
+    seen_ids: &mut HashSet<String>,
+) {
+    if *rendered >= MAX_HTML_COMMENTS {
+        return;
+    }
+    if let Some(id) = el.value().attr("thingid")
+        && !id.is_empty()
+        && !seen_ids.insert(id.to_string())
+    {
         return;
     }
     let author = el.value().attr("author").unwrap_or("[deleted]");
@@ -248,7 +294,7 @@ fn render_comment(el: ElementRef, depth: usize, md: &mut String, rendered: &mut 
         ));
     }
     for child in child_comments(el) {
-        render_comment(child, depth + 1, md, rendered);
+        render_comment(child, depth + 1, md, rendered, seen_ids);
     }
 }
 

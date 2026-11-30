@@ -22,6 +22,7 @@ pub mod packages;
 pub mod plugins;
 pub mod reddit_html;
 pub mod reddit_json;
+pub mod reddit_thread;
 pub mod stackexchange;
 pub mod wiki_infobox;
 pub mod youtube;

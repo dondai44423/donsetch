@@ -122,6 +122,8 @@ impl Request {
 #[derive(Clone, Debug)]
 pub struct Once {
     pub url: String,
+    /// HTTP method (`None` defaults to `"GET"`).
+    pub method: Option<String>,
     /// The identity to present (`identity::names()`); `None` is `chrome-local`,
     /// the reference browser's own.
     pub identity: Option<String>,
@@ -151,6 +153,7 @@ impl Once {
     pub fn new(url: impl Into<String>) -> Self {
         Self {
             url: url.into(),
+            method: None,
             identity: None,
             proxy: None,
             kind: Kind::Navigate,

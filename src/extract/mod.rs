@@ -701,9 +701,12 @@ pub fn extract(
     // When focus is active, short content is intentional (the agent
     // asked for a filtered slice), not a sign of extraction failure.
     let needs_fallback = extracted.thin
-        || (extracted.total_chars < fallback::FALLBACK_MIN_TEXT && opts.focus.is_none());
+        || (opts.focus.is_none()
+            && (extracted.total_chars < fallback::FALLBACK_MIN_TEXT
+                || extracted.blocks_total == 0));
     if needs_fallback
         && let Some(mut fb) = fallback::text_fallback(&html_text, &meta, url, opts, max_chars)
+        && (extracted.thin || fb.total_chars > extracted.total_chars)
     {
         // Comic/gallery pages go thin and fall back here; the
         // scoped Media blocks (the actual content images) must

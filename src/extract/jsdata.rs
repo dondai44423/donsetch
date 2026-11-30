@@ -866,6 +866,12 @@ fn walk(value: &Value, path: &str, out: &mut Vec<Item>, order: &mut usize, depth
     }
     match value {
         Value::Object(map) => {
+            // Flat ISO country / currency / region lookup tables
+            // (`{"AD": "Andorra", "BQ": "Bonaire, Sint Eustatius and Saba", ...}`)
+            // are static app dictionaries, never page content (#490).
+            if is_code_lookup_map(map) {
+                return;
+            }
             for (k, v) in map {
                 if matches!(
                     k.as_str(),
@@ -876,7 +882,10 @@ fn walk(value: &Value, path: &str, out: &mut Vec<Item>, order: &mut usize, depth
                         | "user_agent"
                         | "supported_locales"
                         | "compMap"
+                        | "codeToName"
+                        | "PhoneCodes"
                 ) || config_key(k)
+                    || (k == "define" && is_serverjs_define_list(v))
                 {
                     continue;
                 }
@@ -985,7 +994,7 @@ fn score_string(s: &str, path: &str) -> (f32, bool) {
     if t.starts_with("Mozilla/") {
         return (0.0, false);
     }
-    if class_list(t) {
+    if class_list(t) || looks_like_mime_list(t) {
         return (0.0, false);
     }
     // Machine names: a space-free ASCII token that is a module or bundle name
@@ -1097,6 +1106,89 @@ fn class_list(t: &str) -> bool {
                 .any(|w| w[0] == b'-' && w[1].is_ascii_digit())
     });
     (n >= 3 && styled * 3 >= n * 2) || (styled * 2 >= n && marked)
+}
+
+/// Whether a JSON object is a static ISO code-to-name lookup map
+/// (`{"AD": "Andorra", "BQ": "Bonaire, Sint Eustatius and Saba", ...}`):
+/// at least 15 entries where >= 70% of keys are 2-3 char uppercase ASCII codes.
+fn is_code_lookup_map(map: &serde_json::Map<String, Value>) -> bool {
+    if map.len() < 15 {
+        return false;
+    }
+    let code_keys = map
+        .keys()
+        .filter(|k| (2..=3).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_uppercase()))
+        .count();
+    code_keys * 10 >= map.len() * 7
+}
+
+/// Whether a `"define"` array carries Meta ServerJS static module definitions
+/// (`[["ModuleName", [...deps], {...config}, numericId], ...]`), which hold
+/// country tables, phone codes, file-accept lists, and bootloader configs —
+/// never page content (real Relay payloads live under `__bbox.result.data`).
+fn is_serverjs_define_list(v: &Value) -> bool {
+    let Some(arr) = v.as_array() else {
+        return false;
+    };
+    if arr.is_empty() {
+        return false;
+    }
+    let sample = arr.len().min(5);
+    let tuple_hits = arr
+        .iter()
+        .take(sample)
+        .filter(|item| {
+            item.as_array().is_some_and(|tuple| {
+                tuple.len() >= 3
+                    && tuple.first().is_some_and(Value::is_string)
+                    && tuple.get(1).is_some_and(Value::is_array)
+            })
+        })
+        .count();
+    tuple_hits * 2 >= sample
+}
+
+/// A comma-separated MIME-type / file-extension accept list
+/// (`"video/*, video/x-m4v, video/mp4, .ts, .mkv, image/*"`): at least 4
+/// comma-separated tokens where >= 60% are MIME patterns (`type/subtype`) or
+/// bare file extensions (`.ext`). Never prose.
+fn looks_like_mime_list(t: &str) -> bool {
+    if !t.contains(',') {
+        return false;
+    }
+    let parts: Vec<&str> = t
+        .split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.len() < 4 {
+        return false;
+    }
+    let mime_or_ext = parts
+        .iter()
+        .filter(|p| {
+            if p.contains(char::is_whitespace) {
+                return false;
+            }
+            if let Some(ext) = p.strip_prefix('.') {
+                return (1..=8).contains(&ext.len())
+                    && ext.bytes().all(|b| b.is_ascii_alphanumeric());
+            }
+            if let Some((maj, sub)) = p.split_once('/') {
+                return !maj.is_empty()
+                    && !sub.is_empty()
+                    && matches!(
+                        maj.to_ascii_lowercase().as_str(),
+                        "application" | "audio" | "font" | "image" | "text" | "video"
+                    )
+                    && sub.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'*' | b'-' | b'.' | b'+' | b'_')
+                    });
+            }
+            false
+        })
+        .count();
+    mime_or_ext * 5 >= parts.len() * 3
 }
 
 /// A space-free token that names something to a program, not to a reader.
@@ -1894,5 +1986,55 @@ mod wave_w_state_walk {
         };
         let opts = ExtractOptions::default();
         assert!(extract_state("ytInitialData", &json, "https://www.youtube.com/", &opts).is_none());
+    }
+
+    #[test]
+    fn issue_490_skips_serverjs_define_country_tables_and_mime_accept_lists() {
+        let fb_like = r#"<!DOCTYPE html><html><head><title>Smithsonian</title></head><body>
+        <script type="application/json" data-sjs>
+        {"require":[["ScheduledServerJS","handle",null,[{"__bbox":{"define":[
+          ["CountryNames",[],{"codeToName":{
+            "AD":"Principality of Andorra","AE":"United Arab Emirates","AF":"Afghanistan",
+            "AG":"Antigua and Barbuda","AI":"Anguilla","AL":"Albania","AM":"Armenia",
+            "AO":"Angola","AQ":"Antarctica","AR":"Argentina","AS":"American Samoa",
+            "AT":"Austria","AU":"Australia","AW":"Aruba","AX":"Aland Islands (Finland)",
+            "BQ":"Bonaire, Sint Eustatius and Saba","CD":"Democratic Republic of the Congo",
+            "FM":"Federated States of Micronesia","GS":"South Georgia and the South Sandwich Islands",
+            "HM":"Heard Island and McDonald Islands","IO":"British Indian Ocean Territory",
+            "PM":"Saint Pierre and Miquelon","TF":"French Southern and Antarctic Lands",
+            "UM":"United States Minor Outlying Islands","VC":"Saint Vincent and the Grenadines",
+            "VI":"United States Virgin Islands"
+          }},1],
+          ["CometFileUploadAccept",[],{
+            "both":"video/*,  video/x-m4v, video/webm, video/x-ms-wmv, video/x-msvideo, video/3gpp, video/flv, video/x-flv, video/mp4, video/quicktime, video/mpeg, video/ogv, .ts, .mkv, image/*, image/heic, image/heif",
+            "files":"application/*, application/pdf, application/x-pdf, application/x-bzpdf, application/x-gzpdf, application/msword, application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+          },2]
+        ]}}]]]}
+        </script></body></html>"#;
+        let out = extract(
+            fb_like,
+            "https://www.facebook.com/Smithsonian",
+            &ExtractOptions::default(),
+        );
+        assert!(
+            out.is_none(),
+            "static ServerJS define tables & MIME accept lists must not be served as page content, got: {:?}",
+            out.map(|e| e.markdown)
+        );
+    }
+
+    #[test]
+    fn issue_490_preserves_real_prose_mentioning_countries_and_formats() {
+        // Negative control: normal article prose that mentions country names or MIME types stays readable.
+        let article = r#"{"article":{"title":"Global Museum Archive","body":"The Smithsonian curates collections across the Democratic Republic of the Congo, Federated States of Micronesia, and United States Virgin Islands. Researchers submit archival scans in video/mp4 and application/pdf formats alongside detailed provenance essays documenting each artifact's history, conservation status, exhibition schedule, and open-access catalog records for public scholarship and museum educators worldwide."}}"#;
+        let ex = extract_state(
+            "article",
+            article,
+            "https://example.org/archive",
+            &ExtractOptions::default(),
+        )
+        .expect("real prose mentioning countries and MIME types must still extract");
+        assert!(ex.markdown.contains("Democratic Republic of the Congo"));
+        assert!(ex.markdown.contains("application/pdf"));
     }
 }

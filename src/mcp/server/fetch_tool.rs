@@ -162,10 +162,100 @@ mod fetch_batch_tests {
             .join()
             .unwrap();
     }
+
+    #[test]
+    fn stringified_arrays_get_shape_error_without_coercion_or_echo() {
+        for raw in [
+            "[\"https://example.com\", \"https://example.org\"]",
+            "  [\"https://a.test\",\"https://b.test\"]",
+            "[S88c0S5zH, SGsKUg6Lx]",
+            "[x\nforged result",
+            "[]",
+        ] {
+            let error = super::fetch_url_shape_error(raw).expect("stringified array must fail");
+            assert_eq!(error["structuredContent"]["ok"], false);
+            assert_eq!(error["structuredContent"]["errorKind"], "permanent");
+            assert_eq!(error["structuredContent"]["code"], "fetch.invalid");
+            assert!(
+                error["structuredContent"]["next_action"]
+                    .as_str()
+                    .unwrap()
+                    .contains("real JSON array"),
+                "missing real JSON array guidance for {raw}: {error}"
+            );
+            assert!(
+                error["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("stringified array"),
+                "missing stringified array diagnostic for {raw}: {error}"
+            );
+            assert!(
+                !error.to_string().contains("forged result"),
+                "must not echo raw stringified payload: {error}"
+            );
+        }
+        // Negative controls: valid URLs with brackets and handles pass the shape guard.
+        for raw in [
+            "https://example.com/?q=[test]",
+            "http://[::1]:8080/",
+            "S88c0S5zH",
+            "@S88c0S5zH",
+        ] {
+            assert!(
+                super::fetch_url_shape_error(raw).is_none(),
+                "false positive on valid input: {raw}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_fetch_url_surfaces_stringified_array_diagnostic() {
+        let daemon = std::sync::Arc::new(super::Daemon::new().await.unwrap());
+        let err = super::resolve_fetch_url(
+            &daemon,
+            "[\"https://example.com\", \"https://example.org\"]",
+        )
+        .await
+        .expect_err("stringified array must be rejected");
+        assert_eq!(err["structuredContent"]["code"], "fetch.invalid");
+        assert_eq!(err["structuredContent"]["errorKind"], "permanent");
+        assert!(
+            err["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("url looks like a stringified array"),
+            "got: {err}"
+        );
+        // Negative control: bracketed query URL still resolves.
+        let ok = super::resolve_fetch_url(&daemon, "https://example.com/?q=[test]")
+            .await
+            .expect("bracketed URL must resolve");
+        assert_eq!(ok, "https://example.com/?q=[test]");
+    }
+}
+
+/// Reject a JSON array encoded inside one string without coercing or echoing
+/// the raw input (#390, #488): some models serialize `anyOf: [string, array]`
+/// as a single string, and pointing at the shape lets them fix the next call.
+fn fetch_url_shape_error(raw: &str) -> Option<Value> {
+    raw.trim_start().starts_with('[').then(|| {
+        tool_error_structured(
+            "fetch: url looks like a stringified array (one string, not a list)",
+            "permanent",
+            Some(json!({
+                "code": "fetch.invalid",
+                "next_action": "pass a real JSON array of up to 12 URL/handle strings, or one http(s) URL/handle per call; do not encode the array inside a string",
+            })),
+        )
+    })
 }
 
 pub(super) async fn resolve_fetch_url(daemon: &Arc<Daemon>, raw: &str) -> Result<String, Value> {
     let raw = raw.trim();
+    if let Some(error) = fetch_url_shape_error(raw) {
+        return Err(error);
+    }
     let raw = raw
         .strip_prefix('@')
         .filter(|id| crate::handles::is_handle(id))
@@ -1784,6 +1874,40 @@ async fn fetch_single_inner(
         .map(|o| format!("{:?}", o.verdict))
         .unwrap_or_else(|| "ContentOk".to_string());
     let mut extraction_wall = None;
+
+    // Reddit shreddit thread continuation (#489): follow `<faceplate-partial>`
+    // more-comments POSTs and `"continue this thread"` deep-branch links on the
+    // same session before extracting the thread card.
+    if !no_adapter
+        && crate::config::cfg().fetch.adapters
+        && let Some(o) = out.as_mut()
+        && matches!(o.verdict, Verdict::ContentOk)
+        && crate::adapters::reddit_thread::is_reddit_thread_url(&o.url)
+    {
+        let exp_t0 = std::time::Instant::now();
+        let lane_proxy = call.route.proxy_for(&o.url).ok().flatten();
+        if let Some(rep) =
+            crate::adapters::reddit_thread::expand_thread(&daemon.fetcher, o, lane_proxy.as_ref())
+                .await
+        {
+            trace.step(
+                "adapter",
+                "reddit-expand",
+                &format!(
+                    "requests={} spliced={} remaining={}+{}{}",
+                    rep.requests,
+                    rep.spliced,
+                    rep.remaining_partials,
+                    rep.remaining_deep,
+                    rep.stop_reason
+                        .as_deref()
+                        .map(|r| format!(" stop={r}"))
+                        .unwrap_or_default()
+                ),
+                exp_t0.elapsed().as_millis(),
+            );
+        }
+    }
 
     if let Some(o) = &out
         && matches!(o.verdict, Verdict::ContentOk)

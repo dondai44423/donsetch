@@ -1,0 +1,1179 @@
+//! Reddit shreddit thread comment continuation (#489).
+//!
+//! Server-rendered `www.reddit.com/r/<sub>/comments/<id>/` thread pages ship
+//! only the first ~25 top-level comments and leave the rest behind the page's
+//! own continuations:
+//! - `<faceplate-partial method="post" src="/svc/shreddit/more-comments/...">`
+//!   for the next top-level comment pages (`top-level=1`) and collapsed
+//!   reply branches (`startingDepth=K`);
+//! - `"continue this thread"` / `"more replies"` links
+//!   (`/r/<sub>/comments/<id>/comment/<cid>/`) for deep branches.
+//!
+//! This module follows those continuations one at a time on the same session
+//! and identity that loaded the thread, splices each answer directly into the
+//! document where its continuation element stood, respects Reddit's rate-limit
+//! window with a reserve for subsequent reads, treats 429 as a cooldown (never
+//! a retry), skips expansion when no session cookie is present, and refuses to
+//! splice login-step or challenge responses.
+
+use std::collections::HashSet;
+use std::ops::Range;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use crate::fetch::client::{FetchOutcome, Fetcher};
+use crate::profile::RequestClass;
+
+/// Soft expansion budget: stop starting new continuations once reached.
+const SOFT_BUDGET: Duration = Duration::from_secs(12);
+/// Hard wall-clock ceiling for the whole expansion pass.
+const HARD_BUDGET: Duration = Duration::from_secs(30);
+/// Headroom reserved under the caller's deadline for extraction & formatting.
+const CALLER_HEADROOM: Duration = Duration::from_secs(2);
+/// Maximum continuation requests per thread read.
+const MAX_REQUESTS: usize = 80;
+/// Requests kept in reserve in Reddit's rate-limit window so a second read
+/// in the same window still gets its initial page.
+const RATE_LIMIT_RESERVE: f64 = 10.0;
+/// Gentle spacing between live sequential continuation requests.
+const LIVE_PACE: Duration = Duration::from_millis(60);
+/// HTML comment prefix carrying the expansion summary into `reddit_html`.
+pub(crate) const REPORT_MARKER_PREFIX: &str = "<!-- donsetch-reddit-expansion:";
+const REPORT_MARKER_SUFFIX: &str = " -->";
+
+const SESSION_COOKIES: &[&str] = &[
+    "token_v2",
+    "loid",
+    "session_tracker",
+    "reddit_session",
+    "csrf_token",
+];
+
+/// Summary of how far thread expansion got, handed to `reddit_html` so the
+/// rendered label and `PartialContent` report exact counts and stop reason.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ExpansionReport {
+    pub requests: usize,
+    pub spliced: usize,
+    pub remaining_partials: usize,
+    pub remaining_deep: usize,
+    pub stop_reason: Option<String>,
+}
+
+impl ExpansionReport {
+    pub(crate) fn format_unfollowed(&self) -> Option<String> {
+        match (self.remaining_partials, self.remaining_deep) {
+            (0, 0) => None,
+            (p, 0) => Some(format!(
+                "{p} comment {} not followed",
+                if p == 1 { "branch" } else { "branches" }
+            )),
+            (0, d) => Some(format!(
+                "{d} deep {} not followed",
+                if d == 1 { "branch" } else { "branches" }
+            )),
+            (p, d) => Some(format!(
+                "{p} comment {} and {d} deep {} not followed",
+                if p == 1 { "branch" } else { "branches" },
+                if d == 1 { "branch" } else { "branches" }
+            )),
+        }
+    }
+}
+
+/// Process-wide per-host Reddit rate-limit ledger.
+///
+/// Tracks `x-ratelimit-remaining` and `x-ratelimit-reset`. Because
+/// `/svc/shreddit/more-comments` POSTs often omit rate headers, every admitted
+/// request decrements `remaining` by 1 when headers are absent. A 429 response
+/// immediately sets a cooldown without retrying.
+#[derive(Debug, Default)]
+pub(crate) struct RedditRateLedger {
+    remaining: Option<f64>,
+    reset_at: Option<Instant>,
+    cooldown_until: Option<Instant>,
+}
+
+impl RedditRateLedger {
+    pub(crate) fn can_spend(&mut self, now: Instant) -> Result<(), &'static str> {
+        if let Some(until) = self.cooldown_until {
+            if now < until {
+                return Err("rate limited (429)");
+            }
+            self.cooldown_until = None;
+            self.remaining = None;
+        }
+        if let Some(reset) = self.reset_at
+            && now >= reset
+        {
+            self.remaining = None;
+            self.reset_at = None;
+        }
+        if self.remaining.is_some_and(|r| r <= RATE_LIMIT_RESERVE) {
+            return Err("rate limit reserve");
+        }
+        Ok(())
+    }
+
+    /// Record headers from an initial page or continuation response.
+    /// `count_admitted` is `true` for continuation requests so a missing
+    /// `x-ratelimit-remaining` header still decrements the tracked allowance.
+    pub(crate) fn record_response(
+        &mut self,
+        status: u16,
+        headers: &[(String, String)],
+        count_admitted: bool,
+        now: Instant,
+    ) {
+        let mut saw_remaining = false;
+        let mut reset_secs: Option<f64> = None;
+        let mut retry_after: Option<u64> = None;
+
+        for (k, v) in headers {
+            if k.eq_ignore_ascii_case("x-ratelimit-remaining") {
+                if let Ok(rem) = v.trim().parse::<f64>() {
+                    self.remaining = Some(rem);
+                    saw_remaining = true;
+                }
+            } else if k.eq_ignore_ascii_case("x-ratelimit-reset") {
+                if let Ok(sec) = v.trim().parse::<f64>()
+                    && sec >= 0.0
+                {
+                    reset_secs = Some(sec);
+                }
+            } else if k.eq_ignore_ascii_case("retry-after")
+                && let Ok(sec) = v.trim().parse::<u64>()
+            {
+                retry_after = Some(sec);
+            }
+        }
+
+        if let Some(sec) = reset_secs {
+            let clamped = sec.clamp(1.0, 900.0);
+            self.reset_at = Some(now + Duration::from_secs_f64(clamped));
+        }
+
+        if status == 429 {
+            let wait = retry_after
+                .or_else(|| reset_secs.map(|s| s.ceil() as u64))
+                .unwrap_or(60)
+                .clamp(5, 120);
+            self.cooldown_until = Some(now + Duration::from_secs(wait));
+            self.remaining = Some(0.0);
+            return;
+        }
+
+        if count_admitted
+            && !saw_remaining
+            && let Some(rem) = self.remaining.as_mut()
+        {
+            *rem = (*rem - 1.0).max(0.0);
+        }
+    }
+}
+
+fn rate_ledger() -> &'static Mutex<RedditRateLedger> {
+    static LEDGER: OnceLock<Mutex<RedditRateLedger>> = OnceLock::new();
+    LEDGER.get_or_init(|| Mutex::new(RedditRateLedger::default()))
+}
+
+/// Whether `url` is a Reddit thread page (`/r/<sub>/comments/<id>/...`)
+/// eligible for shreddit comment continuation.
+pub(crate) fn is_reddit_thread_url(url: &str) -> bool {
+    parse_thread_coords(url).is_some()
+}
+
+/// Extract `(origin, subreddit, post_id)` from a Reddit thread URL.
+/// Single-comment permalinks (`/comment/<cid>/`) are excluded from top-level
+/// expansion so explicit comment-permalink reads stay focused on that branch.
+fn parse_thread_coords(url: &str) -> Option<(String, String, String)> {
+    let parsed = url::Url::parse(url).ok()?;
+    let host = parsed.host_str()?;
+    if !crate::adapters::is_reddit_host(host) {
+        return None;
+    }
+    let segs: Vec<&str> = parsed.path().split('/').filter(|s| !s.is_empty()).collect();
+    if segs.len() < 4 || segs[0] != "r" || segs[2] != "comments" {
+        return None;
+    }
+    if segs.contains(&"comment") {
+        return None;
+    }
+    let origin = format!("{}://{}", parsed.scheme(), host);
+    let origin = match parsed.port() {
+        Some(p) => format!("{origin}:{p}"),
+        None => origin,
+    };
+    Some((origin, segs[1].to_string(), segs[3].to_string()))
+}
+
+/// Parse the v5 identity from `FetchOutcome.alpn` (`"v5:<transport>:<identity>"`).
+fn identity_from_alpn(alpn: &str) -> Option<&'static str> {
+    let id = alpn.rsplit(':').next()?;
+    donsetch_fetch::identity::names()
+        .into_iter()
+        .find(|&known| known == id)
+}
+
+/// Whether the response headers or shared cookie jar hold a Reddit session
+/// cookie. Cookieless clients receive a login-step redirect on `more-comments`.
+pub(crate) fn has_session_cookie(
+    cookie_names: &[String],
+    response_headers: &[(String, String)],
+) -> bool {
+    if cookie_names
+        .iter()
+        .any(|n| SESSION_COOKIES.iter().any(|s| n.eq_ignore_ascii_case(s)))
+    {
+        return true;
+    }
+    response_headers.iter().any(|(k, v)| {
+        if !k.eq_ignore_ascii_case("set-cookie") {
+            return false;
+        }
+        let name = v.split('=').next().unwrap_or("").trim();
+        SESSION_COOKIES.iter().any(|s| name.eq_ignore_ascii_case(s))
+    })
+}
+
+/// Expand a fetched shreddit thread HTML document in place by following its
+/// `more-comments` partials and `"continue this thread"` links.
+pub(crate) async fn expand_thread(
+    fetcher: &Fetcher,
+    outcome: &mut FetchOutcome,
+    proxy: Option<&crate::egress::proxy::Proxy>,
+) -> Option<ExpansionReport> {
+    let (origin, sub, post_id) = parse_thread_coords(&outcome.url)?;
+    let host = url::Url::parse(&outcome.url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .unwrap_or_else(|| "www.reddit.com".to_string());
+    expand_thread_with_coords(fetcher, outcome, proxy, origin, sub, post_id, host).await
+}
+
+async fn expand_thread_with_coords(
+    fetcher: &Fetcher,
+    outcome: &mut FetchOutcome,
+    proxy: Option<&crate::egress::proxy::Proxy>,
+    origin: String,
+    sub: String,
+    post_id: String,
+    host: String,
+) -> Option<ExpansionReport> {
+    let html_initial = String::from_utf8_lossy(&outcome.body);
+    if !html_initial.contains("<shreddit-post") {
+        return None;
+    }
+
+    // Record the initial page's rate-limit headers even if no continuations exist.
+    {
+        let mut ledger = rate_ledger()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ledger.record_response(outcome.status, &outcome.headers, false, Instant::now());
+    }
+
+    let initial_partials = count_unseen_partials(&html_initial, &HashSet::new());
+    let initial_deep = count_unseen_continue_links(&html_initial, &sub, &post_id, &HashSet::new());
+    if initial_partials == 0 && initial_deep == 0 {
+        return None;
+    }
+
+    let jar_cookies = fetcher.cookie_names(&host);
+    if !has_session_cookie(&jar_cookies, &outcome.headers) {
+        let report = ExpansionReport {
+            requests: 0,
+            spliced: 0,
+            remaining_partials: initial_partials,
+            remaining_deep: initial_deep,
+            stop_reason: Some("no session cookie".to_string()),
+        };
+        let mut html = html_initial.into_owned();
+        embed_report(&mut html, &report);
+        outcome.body = html.into_bytes();
+        return Some(report);
+    }
+
+    let mut html = html_initial.into_owned();
+    let identity = identity_from_alpn(&outcome.alpn);
+    let referer = outcome.url.clone();
+    let started = Instant::now();
+    let (soft_deadline, hard_deadline) = compute_deadlines(started);
+    let is_loopback = host == "127.0.0.1" || host == "localhost" || host == "::1";
+
+    let mut seen_urls: HashSet<String> = HashSet::new();
+    let mut existing_ids: HashSet<String> = collect_comment_ids(&html);
+    let mut requests = 0usize;
+    let mut spliced = 0usize;
+    let mut stop_reason: Option<String> = None;
+
+    loop {
+        let next = find_next_partial(&html, &origin, &seen_urls)
+            .map(|(span, url)| (span, url, false))
+            .or_else(|| {
+                find_next_continue_link(&html, &origin, &sub, &post_id, &seen_urls)
+                    .map(|(span, url)| (span, url, true))
+            });
+        let Some((span, target_url, is_continue)) = next else {
+            break;
+        };
+
+        if requests >= MAX_REQUESTS {
+            stop_reason = Some("request budget".to_string());
+            break;
+        }
+        let now = Instant::now();
+        if now >= soft_deadline || now >= hard_deadline {
+            stop_reason = Some("time budget".to_string());
+            break;
+        }
+        {
+            let mut ledger = rate_ledger()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Err(reason) = ledger.can_spend(now) {
+                stop_reason = Some(reason.to_string());
+                break;
+            }
+        }
+
+        if !is_loopback && requests > 0 {
+            let left = hard_deadline.saturating_duration_since(Instant::now());
+            if left <= LIVE_PACE {
+                stop_reason = Some("time budget".to_string());
+                break;
+            }
+            tokio::time::sleep(LIVE_PACE).await;
+        }
+
+        seen_urls.insert(target_url.clone());
+        requests += 1;
+
+        let req_timeout = hard_deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_secs(10));
+        if req_timeout < Duration::from_millis(250) {
+            stop_reason = Some("time budget".to_string());
+            break;
+        }
+
+        let (method, class, extra_headers) = if is_continue {
+            ("GET", RequestClass::Navigation, Vec::new())
+        } else {
+            (
+                "POST",
+                RequestClass::Fetch,
+                vec![
+                    ("origin".to_string(), origin.clone()),
+                    (
+                        "accept".to_string(),
+                        "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+                            .to_string(),
+                    ),
+                ],
+            )
+        };
+
+        let reply = match fetcher
+            .fetch_once_method_as(
+                method,
+                &target_url,
+                &extra_headers,
+                proxy,
+                true,
+                Some(&referer),
+                class,
+                identity,
+                req_timeout,
+            )
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => {
+                stop_reason = Some("request error".to_string());
+                break;
+            }
+        };
+
+        {
+            let mut ledger = rate_ledger()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            ledger.record_response(reply.status, &reply.headers, true, Instant::now());
+        }
+
+        if reply.status == 429 {
+            stop_reason = Some("rate limited (429)".to_string());
+            break;
+        }
+        if matches!(reply.status, 401 | 403) {
+            stop_reason = Some("login required".to_string());
+            break;
+        }
+        if !(200..300).contains(&reply.status) {
+            // Skip a dead branch without aborting other valid continuations.
+            continue;
+        }
+
+        let body_str = String::from_utf8_lossy(&reply.body);
+        if is_login_or_challenge_fragment(&body_str) {
+            stop_reason = Some("login required".to_string());
+            break;
+        }
+
+        if let Some(fragment) =
+            extract_spliceable_comments(&body_str, &mut existing_ids, is_continue)
+        {
+            html.replace_range(span, &fragment);
+            spliced += 1;
+        }
+    }
+
+    let remaining_partials = count_unseen_partials(&html, &seen_urls);
+    let remaining_deep = count_unseen_continue_links(&html, &sub, &post_id, &seen_urls);
+    let report = ExpansionReport {
+        requests,
+        spliced,
+        remaining_partials,
+        remaining_deep,
+        stop_reason,
+    };
+    embed_report(&mut html, &report);
+    outcome.body = html.into_bytes();
+    Some(report)
+}
+
+fn compute_deadlines(started: Instant) -> (Instant, Instant) {
+    let mut soft = started + SOFT_BUDGET;
+    let mut hard = started + HARD_BUDGET;
+    if let Ok(caller_until) = crate::fetch::layer::CALLER_DEADLINE.try_with(|u| *u) {
+        let caller_cap = caller_until.checked_sub(CALLER_HEADROOM).unwrap_or(started);
+        if caller_cap < hard {
+            hard = caller_cap;
+        }
+        if caller_cap < soft {
+            soft = caller_cap;
+        }
+    }
+    (soft, hard)
+}
+
+/// Embed the expansion summary as an HTML comment so `reddit_html::extract`
+/// can include exact counts and stop reasons without changing its signature.
+pub(crate) fn embed_report(html: &mut String, report: &ExpansionReport) {
+    if let Ok(json) = serde_json::to_string(report) {
+        html.push('\n');
+        html.push_str(REPORT_MARKER_PREFIX);
+        html.push_str(&json);
+        html.push_str(REPORT_MARKER_SUFFIX);
+    }
+}
+
+/// Parse an embedded expansion summary comment from `html`, if present.
+pub(crate) fn parse_report(html: &str) -> Option<ExpansionReport> {
+    let start = html.rfind(REPORT_MARKER_PREFIX)?;
+    let rest = &html[start + REPORT_MARKER_PREFIX.len()..];
+    let end = rest.find(REPORT_MARKER_SUFFIX)?;
+    serde_json::from_str(&rest[..end]).ok()
+}
+
+/// Reject login-step partials (`/svc/shreddit/partial/.../login-step`) and
+/// Reddit JS challenge interstitials so they are never spliced in as comments.
+pub(crate) fn is_login_or_challenge_fragment(body: &str) -> bool {
+    body.contains("/login-step")
+        || body.contains("login-step")
+        || body.contains("jsc_token")
+        || body.contains("<shreddit-redirect")
+        || body.contains("shreddit-auth-modal")
+}
+
+/// Extract comment markup from a continuation response, stripping outer
+/// document wrappers (`<html><body>...</body></html>`) when present and
+/// deduplicating the anchor comment on `"continue this thread"` pages.
+pub(crate) fn extract_spliceable_comments(
+    body: &str,
+    existing_ids: &mut HashSet<String>,
+    is_continue_page: bool,
+) -> Option<String> {
+    if is_login_or_challenge_fragment(body) || !body.contains("<shreddit-comment") {
+        return None;
+    }
+    let slice = unwrap_body_or_comment_tree(body);
+    let fragment = if is_continue_page {
+        extract_continue_children(slice, existing_ids)
+    } else {
+        slice.to_string()
+    };
+    if !fragment.contains("<shreddit-comment") {
+        return None;
+    }
+    for id in collect_comment_ids(&fragment) {
+        existing_ids.insert(id);
+    }
+    Some(fragment)
+}
+
+/// Strip outer `<!DOCTYPE html><html>...<body>...</body></html>` framing if
+/// Reddit wrapped a partial or continue page in a full document.
+fn unwrap_body_or_comment_tree(html: &str) -> &str {
+    // Prefer `<shreddit-comment-tree ...>...</shreddit-comment-tree>` when present
+    // (on full `/comment/<cid>/` pages, this excludes site header/sidebar/post).
+    if let Some(tree_start) = find_tag_start_ci(html, "<shreddit-comment-tree")
+        && let Some(open_end) = html[tree_start..].find('>')
+    {
+        let inner_start = tree_start + open_end + 1;
+        if let Some(close_rel) = find_tag_start_ci(&html[inner_start..], "</shreddit-comment-tree")
+        {
+            return &html[inner_start..inner_start + close_rel];
+        }
+    }
+    if let Some(body_start) = find_tag_start_ci(html, "<body")
+        && let Some(open_end) = html[body_start..].find('>')
+    {
+        let inner_start = body_start + open_end + 1;
+        if let Some(close_rel) = find_tag_start_ci(&html[inner_start..], "</body") {
+            return &html[inner_start..inner_start + close_rel];
+        }
+        return &html[inner_start..];
+    }
+    html
+}
+
+/// On a `"continue this thread"` page (`/r/<sub>/comments/<id>/comment/<cid>/`),
+/// the top `<shreddit-comment>` is usually the parent comment already present
+/// in the main thread. If its `thingid` is already known, strip its outer
+/// wrapper and return only its nested `<shreddit-comment>` subtree (plus any
+/// nested continuations) so comments are never duplicated.
+fn extract_continue_children(slice: &str, existing_ids: &HashSet<String>) -> String {
+    let Some(first_start) = find_tag_start_ci(slice, "<shreddit-comment") else {
+        return String::new();
+    };
+    let Some(open_end_rel) = slice[first_start..].find('>') else {
+        return String::new();
+    };
+    let open_tag = &slice[first_start..first_start + open_end_rel + 1];
+    let root_id = extract_attr_ci(open_tag, "thingid");
+    let already_seen = root_id
+        .as_deref()
+        .is_some_and(|id| existing_ids.contains(id));
+
+    if !already_seen {
+        return slice.to_string();
+    }
+    // Extract everything inside the root `<shreddit-comment>...</shreddit-comment>`
+    // starting from its first nested `<shreddit-comment`.
+    let inner_start = first_start + open_end_rel + 1;
+    let end = find_matching_close(slice, first_start, "shreddit-comment").unwrap_or(slice.len());
+    let inner = &slice[inner_start..end];
+    if let Some(child_rel) = find_tag_start_ci(inner, "<shreddit-comment") {
+        inner[child_rel..].to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// Collect all `thingid="..."` values from `<shreddit-comment>` elements in `html`.
+pub(crate) fn collect_comment_ids(html: &str) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    let mut cursor = 0usize;
+    while let Some(rel) = find_tag_start_ci(&html[cursor..], "<shreddit-comment") {
+        let start = cursor + rel;
+        let Some(end_rel) = html[start..].find('>') else {
+            break;
+        };
+        let tag = &html[start..start + end_rel + 1];
+        if let Some(id) = extract_attr_ci(tag, "thingid") {
+            ids.insert(id);
+        }
+        cursor = start + end_rel + 1;
+    }
+    ids
+}
+
+/// Find the next unseen `<faceplate-partial ... src="/svc/shreddit/more-comments/...">`
+/// element in `html`. Prioritizes top-level pagination (`top-level=1`) ahead of
+/// collapsed reply branches so the full breadth of the thread is always read first.
+pub(crate) fn find_next_partial(
+    html: &str,
+    origin: &str,
+    seen: &HashSet<String>,
+) -> Option<(Range<usize>, String)> {
+    let mut first_branch: Option<(Range<usize>, String)> = None;
+    for (span, url, top_level) in scan_more_comment_partials(html, origin) {
+        if seen.contains(&url) {
+            continue;
+        }
+        if top_level {
+            return Some((span, url));
+        }
+        if first_branch.is_none() {
+            first_branch = Some((span, url));
+        }
+    }
+    first_branch
+}
+
+fn count_unseen_partials(html: &str, seen: &HashSet<String>) -> usize {
+    let mut unique = HashSet::new();
+    for (_, url, _) in scan_more_comment_partials(html, "https://www.reddit.com") {
+        if !seen.contains(&url) {
+            unique.insert(url);
+        }
+    }
+    unique.len()
+}
+
+fn scan_more_comment_partials(html: &str, origin: &str) -> Vec<(Range<usize>, String, bool)> {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel) = find_tag_start_ci(&html[cursor..], "<faceplate-partial") {
+        let start = cursor + rel;
+        let Some(open_end_rel) = html[start..].find('>') else {
+            break;
+        };
+        let open_end = start + open_end_rel + 1;
+        let open_tag = &html[start..open_end];
+        let full_end = if open_tag.ends_with("/>") {
+            open_end
+        } else if let Some(close_rel) = find_tag_start_ci(&html[open_end..], "</faceplate-partial")
+            && let Some(gt_rel) = html[open_end + close_rel..].find('>')
+        {
+            open_end + close_rel + gt_rel + 1
+        } else {
+            open_end
+        };
+        cursor = full_end;
+
+        let Some(raw_src) = extract_attr_ci(open_tag, "src") else {
+            continue;
+        };
+        let src = decode_basic_entities(&raw_src);
+        if !src.contains("/svc/shreddit/more-comments/") {
+            continue;
+        }
+        let Some(resolved) = resolve_same_origin(origin, &src) else {
+            continue;
+        };
+        let top_level = src.contains("top-level=1");
+        out.push((start..full_end, resolved, top_level));
+    }
+    out
+}
+
+/// Find the next unseen `"continue this thread"` / `"more replies"` link in `html`.
+pub(crate) fn find_next_continue_link(
+    html: &str,
+    origin: &str,
+    sub: &str,
+    post_id: &str,
+    seen: &HashSet<String>,
+) -> Option<(Range<usize>, String)> {
+    scan_continue_links(html, origin, sub, post_id)
+        .into_iter()
+        .find(|(_, url)| !seen.contains(url))
+}
+
+fn count_unseen_continue_links(
+    html: &str,
+    sub: &str,
+    post_id: &str,
+    seen: &HashSet<String>,
+) -> usize {
+    let mut unique = HashSet::new();
+    for (_, url) in scan_continue_links(html, "https://www.reddit.com", sub, post_id) {
+        if !seen.contains(&url) {
+            unique.insert(url);
+        }
+    }
+    unique.len()
+}
+
+fn scan_continue_links(
+    html: &str,
+    origin: &str,
+    sub: &str,
+    post_id: &str,
+) -> Vec<(Range<usize>, String)> {
+    let needle = format!("/r/{sub}/comments/{post_id}/comment/");
+    let needle_low = needle.to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel) = find_tag_start_ci(&html[cursor..], "<a") {
+        let start = cursor + rel;
+        // Must be `<a ` or `<a\t` or `<a\n` (not `<article` or `<aside`).
+        let after = html.as_bytes().get(start + 2).copied().unwrap_or(b' ');
+        if !after.is_ascii_whitespace() && after != b'>' {
+            cursor = start + 2;
+            continue;
+        }
+        let Some(open_end_rel) = html[start..].find('>') else {
+            break;
+        };
+        let open_end = start + open_end_rel + 1;
+        let open_tag = &html[start..open_end];
+        let Some(close_rel) = find_tag_start_ci(&html[open_end..], "</a") else {
+            cursor = open_end;
+            continue;
+        };
+        let Some(gt_rel) = html[open_end + close_rel..].find('>') else {
+            cursor = open_end;
+            continue;
+        };
+        let full_end = open_end + close_rel + gt_rel + 1;
+        cursor = full_end;
+
+        let Some(raw_href) = extract_attr_ci(open_tag, "href") else {
+            continue;
+        };
+        let href = decode_basic_entities(&raw_href);
+        if !href.to_ascii_lowercase().contains(&needle_low) {
+            continue;
+        }
+        let inner = strip_tags(&html[open_end..open_end + close_rel]).to_ascii_lowercase();
+        let is_continuation_text = inner.contains("continue this thread")
+            || inner.contains("more replies")
+            || inner.contains("more reply");
+        if !is_continuation_text {
+            continue;
+        }
+        let Some(resolved) = resolve_same_origin(origin, &href) else {
+            continue;
+        };
+        out.push((start..full_end, resolved));
+    }
+    out
+}
+
+fn resolve_same_origin(origin: &str, raw: &str) -> Option<String> {
+    let base = url::Url::parse(origin).ok()?;
+    let joined = base.join(raw).ok()?;
+    if joined.scheme() != base.scheme()
+        || joined.host_str() != base.host_str()
+        || joined.port() != base.port()
+    {
+        return None;
+    }
+    Some(joined.to_string())
+}
+
+fn decode_basic_entities(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+}
+
+fn strip_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_tag = false;
+    for ch in s.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                out.push(' ');
+            }
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn find_tag_start_ci(haystack: &str, needle_lower: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return None;
+    }
+    for i in 0..=h.len() - n.len() {
+        if h[i..i + n.len()].eq_ignore_ascii_case(n) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn find_matching_close(html: &str, open_pos: usize, tag_name: &str) -> Option<usize> {
+    let open_pat = format!("<{tag_name}");
+    let close_pat = format!("</{tag_name}");
+    let mut depth = 0usize;
+    let mut cursor = open_pos;
+    while cursor < html.len() {
+        let next_open = find_tag_start_ci(&html[cursor..], &open_pat).map(|r| cursor + r);
+        let next_close = find_tag_start_ci(&html[cursor..], &close_pat).map(|r| cursor + r);
+        match (next_open, next_close) {
+            (Some(o), Some(c)) if o < c => {
+                depth += 1;
+                cursor = o + open_pat.len();
+            }
+            (_, Some(c)) => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(c);
+                }
+                cursor = c + close_pat.len();
+            }
+            _ => break,
+        }
+    }
+    None
+}
+
+fn extract_attr_ci(open_tag: &str, attr_name_lower: &str) -> Option<String> {
+    let bytes = open_tag.as_bytes();
+    let name = attr_name_lower.as_bytes();
+    let mut i = 0usize;
+    while i + name.len() < bytes.len() {
+        if bytes[i..i + name.len()].eq_ignore_ascii_case(name) {
+            let boundary_before =
+                i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b'<';
+            if boundary_before {
+                let mut j = i + name.len();
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'=' {
+                    j += 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                        let quote = bytes[j];
+                        let val_start = j + 1;
+                        if let Some(end_rel) = bytes[val_start..].iter().position(|&b| b == quote) {
+                            return Some(open_tag[val_start..val_start + end_rel].to_string());
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapters::reddit_html;
+    use crate::extract::ExtractOptions;
+
+    #[test]
+    fn rate_ledger_decrements_without_headers_reserves_budget_and_cools_down_on_429() {
+        let mut ledger = RedditRateLedger::default();
+        let t0 = Instant::now();
+        // Initial thread page reports 12 remaining.
+        ledger.record_response(
+            200,
+            &[
+                ("x-ratelimit-remaining".into(), "12.0".into()),
+                ("x-ratelimit-reset".into(), "300".into()),
+            ],
+            false,
+            t0,
+        );
+        assert!(ledger.can_spend(t0).is_ok());
+
+        // Partial POST #1 omits rate-limit headers: remaining drops 12 -> 11.
+        ledger.record_response(200, &[], true, t0);
+        assert!(ledger.can_spend(t0).is_ok());
+
+        // Partial POST #2 omits headers: remaining drops 11 -> 10 (hits reserve!).
+        ledger.record_response(200, &[], true, t0);
+        assert_eq!(ledger.can_spend(t0), Err("rate limit reserve"));
+
+        // 429 triggers immediate cooldown without retry.
+        let mut ledger2 = RedditRateLedger::default();
+        ledger2.record_response(429, &[("retry-after".into(), "30".into())], true, t0);
+        assert_eq!(ledger2.can_spend(t0), Err("rate limited (429)"));
+        assert!(ledger2.can_spend(t0 + Duration::from_secs(31)).is_ok());
+    }
+
+    #[test]
+    fn cookieless_check_blocks_unauthenticated_expansion_and_refuses_login_step() {
+        assert!(!has_session_cookie(&["edgebucket".into()], &[]));
+        assert!(has_session_cookie(&["token_v2".into()], &[]));
+        assert!(has_session_cookie(
+            &[],
+            &[(
+                "set-cookie".into(),
+                "loid=abc123; Domain=reddit.com; Path=/".into()
+            )]
+        ));
+
+        let login_step =
+            r#"<faceplate-partial src="/svc/shreddit/partial/xyz/login-step"></faceplate-partial>"#;
+        assert!(is_login_or_challenge_fragment(login_step));
+        let mut ids = HashSet::new();
+        assert!(extract_spliceable_comments(login_step, &mut ids, false).is_none());
+    }
+
+    #[test]
+    fn splices_top_level_partial_branch_partial_and_continue_link_in_place() {
+        let mut html = r#"<html><body>
+            <shreddit-post id="t3_abc" post-title="Best camping tent?" author="op" score="99" comment-count="4" subreddit-prefixed-name="r/camping">
+              <h1 slot="title">Best camping tent?</h1>
+            </shreddit-post>
+            <shreddit-comment thingid="t1_c1" author="alice" score="10">
+              <div slot="comment"><p>First top-level comment.</p></div>
+              <faceplate-partial method="post" src="/svc/shreddit/more-comments/camping/t3_abc?startingDepth=1&amp;commentParentPositions=0"></faceplate-partial>
+            </shreddit-comment>
+            <faceplate-partial method="post" src="/svc/shreddit/more-comments/camping/t3_abc?top-level=1&amp;comments-remaining=1&amp;commentPositionOffset=1"></faceplate-partial>
+        </body></html>"#
+            .to_string();
+
+        let origin = "https://www.reddit.com";
+        let mut seen = HashSet::new();
+        let mut ids = collect_comment_ids(&html);
+
+        // 1. Top-level partial is prioritized ahead of collapsed reply branch.
+        let (span1, url1) = find_next_partial(&html, origin, &seen).expect("top-level partial");
+        assert!(
+            url1.contains("top-level=1"),
+            "expected top-level first, got {url1}"
+        );
+        seen.insert(url1);
+        let top_reply = r#"<!DOCTYPE html><html><body>
+            <shreddit-comment thingid="t1_c4" author="dave" score="4">
+              <div slot="comment"><p>Second top-level comment from page 2.</p></div>
+            </shreddit-comment>
+        </body></html>"#;
+        let frag1 = extract_spliceable_comments(top_reply, &mut ids, false).expect("frag1");
+        html.replace_range(span1, &frag1);
+
+        // 2. Next partial is the collapsed branch inside t1_c1, which returns a reply + continue link.
+        let (span2, url2) = find_next_partial(&html, origin, &seen).expect("branch partial");
+        assert!(url2.contains("startingDepth=1"));
+        seen.insert(url2);
+        let branch_reply = r#"<shreddit-comment thingid="t1_c2" author="bob" score="7">
+            <div slot="comment"><p>Nested reply from collapsed branch.</p></div>
+            <a href="/r/camping/comments/abc/comment/c2/">Continue this thread</a>
+        </shreddit-comment>"#;
+        let frag2 = extract_spliceable_comments(branch_reply, &mut ids, false).expect("frag2");
+        html.replace_range(span2, &frag2);
+
+        // 3. Continue link returns a full comment-tree page anchored at already-seen t1_c2.
+        let (span3, url3) =
+            find_next_continue_link(&html, origin, "camping", "abc", &seen).expect("continue link");
+        assert!(url3.ends_with("/r/camping/comments/abc/comment/c2/"));
+        seen.insert(url3);
+        let continue_page = r#"<html><body><shreddit-comment-tree>
+            <shreddit-comment thingid="t1_c2" author="bob" score="7">
+              <div slot="comment"><p>Nested reply from collapsed branch.</p></div>
+              <shreddit-comment thingid="t1_c3" author="carol" score="3">
+                <div slot="comment"><p>Deep reply past continue-this-thread.</p></div>
+              </shreddit-comment>
+            </shreddit-comment>
+        </shreddit-comment-tree></body></html>"#;
+        let frag3 = extract_spliceable_comments(continue_page, &mut ids, true).expect("frag3");
+        html.replace_range(span3, &frag3);
+
+        // Render via reddit_html: all 4 comments present, zero duplicates, not partial!
+        let ex = reddit_html::extract(
+            &html,
+            "https://www.reddit.com/r/camping/comments/abc/best_tent/",
+            &ExtractOptions::default(),
+        )
+        .expect("reddit_html extract");
+        assert!(ex.markdown.contains("First top-level comment."));
+        assert!(ex.markdown.contains("Nested reply from collapsed branch."));
+        assert!(
+            ex.markdown
+                .contains("Deep reply past continue-this-thread.")
+        );
+        assert!(
+            ex.markdown
+                .contains("Second top-level comment from page 2.")
+        );
+        // Anchor comment t1_c2 must appear exactly once.
+        assert_eq!(
+            ex.markdown
+                .matches("Nested reply from collapsed branch.")
+                .count(),
+            1,
+            "anchor comment duplicated:\n{}",
+            ex.markdown
+        );
+        assert_eq!(ex.blocks_total, 4);
+        assert!(ex.partial.is_none(), "all 4 stated comments served");
+    }
+
+    #[test]
+    fn partial_report_names_served_stated_and_stop_reason() {
+        let mut html = r#"<html><body>
+            <shreddit-post id="t3_abc" post-title="Big thread" author="op" score="50" comment-count="169" subreddit-prefixed-name="r/camping">
+              <h1 slot="title">Big thread</h1>
+            </shreddit-post>
+            <shreddit-comment thingid="t1_c1" author="alice" score="10">
+              <div slot="comment"><p>Comment one.</p></div>
+            </shreddit-comment>
+        </body></html>"#
+            .to_string();
+        embed_report(
+            &mut html,
+            &ExpansionReport {
+                requests: 12,
+                spliced: 12,
+                remaining_partials: 0,
+                remaining_deep: 9,
+                stop_reason: Some("time budget".to_string()),
+            },
+        );
+        let ex = reddit_html::extract(
+            &html,
+            "https://www.reddit.com/r/camping/comments/abc/big/",
+            &ExtractOptions::default(),
+        )
+        .expect("extract");
+        assert!(
+            ex.markdown
+                .contains("partial: 1 of 169 stated; 9 deep branches not followed (time budget)"),
+            "got:\n{}",
+            ex.markdown
+        );
+        let p = ex.partial.expect("must be marked partial");
+        assert_eq!(p.items_found, 1);
+        assert_eq!(p.items_total, Some(169));
+        assert!(
+            p.reason
+                .contains("9 deep branches not followed (time budget)")
+        );
+    }
+
+    #[tokio::test]
+    async fn end_to_end_http_expansion_follows_post_partial_and_continue_link() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://{addr}");
+
+        let seen_requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_clone = seen_requests.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req.lines().next().unwrap_or("").to_string();
+                seen_clone.lock().unwrap().push(first_line.clone());
+
+                let body = if first_line.starts_with("POST /svc/shreddit/more-comments/") {
+                    r#"<shreddit-comment thingid="t1_c2" author="bob" score="8">
+                        <div slot="comment"><p>Second page comment via POST.</p></div>
+                        <a href="/r/camping/comments/abc/comment/c2/">Continue this thread</a>
+                    </shreddit-comment>"#
+                } else if first_line.starts_with("GET /r/camping/comments/abc/comment/c2/") {
+                    r#"<html><body><shreddit-comment-tree>
+                        <shreddit-comment thingid="t1_c2" author="bob" score="8">
+                          <div slot="comment"><p>Second page comment via POST.</p></div>
+                          <shreddit-comment thingid="t1_c3" author="carol" score="5">
+                            <div slot="comment"><p>Deep reply via GET continue.</p></div>
+                          </shreddit-comment>
+                        </shreddit-comment>
+                    </shreddit-comment-tree></body></html>"#
+                } else {
+                    ""
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        // Nextest isolates each test in its own process.
+        let mut config = crate::config::DonsetchConfig::default();
+        config.proxy.from_environment = false;
+        config.fetch.allow_private_egress = true;
+        config.state.no_disk_state = true;
+        crate::config::install(config).unwrap();
+        let fetcher =
+            crate::fetch::client::Fetcher::new(crate::profile::BrowserProfile::host_default())
+                .unwrap();
+        let initial_html = r#"<html><body>
+            <shreddit-post id="t3_abc" post-title="Live test" author="op" score="10" comment-count="3" subreddit-prefixed-name="r/camping">
+              <h1 slot="title">Live test</h1>
+            </shreddit-post>
+            <shreddit-comment thingid="t1_c1" author="alice" score="12">
+              <div slot="comment"><p>Initial SSR comment.</p></div>
+            </shreddit-comment>
+            <faceplate-partial method="post" src="/svc/shreddit/more-comments/camping/t3_abc?top-level=1&amp;comments-remaining=2&amp;commentPositionOffset=1"></faceplate-partial>
+        </body></html>"#;
+
+        let mut outcome = FetchOutcome {
+            route: crate::egress::request_route::RequestRoute::direct(),
+            url: format!("{origin}/r/camping/comments/abc/live_test/"),
+            status: 200,
+            alpn: "v5:http:chrome-local".to_string(),
+            headers: vec![
+                ("set-cookie".into(), "token_v2=test_jwt; Path=/".into()),
+                ("x-ratelimit-remaining".into(), "100.0".into()),
+                ("x-ratelimit-reset".into(), "300".into()),
+            ],
+            body: initial_html.as_bytes().to_vec(),
+            redirects: 0,
+            cache: crate::fetch::client::CacheState::None,
+            used_pool: false,
+            verdict: crate::detect::walls::Verdict::ContentOk,
+            elapsed: Duration::from_millis(10),
+            verified: true,
+            class: donsetch_fetch::Class::Content,
+            gate: false,
+        };
+
+        let report = expand_thread_with_coords(
+            &fetcher,
+            &mut outcome,
+            None,
+            origin,
+            "camping".into(),
+            "abc".into(),
+            "127.0.0.1".into(),
+        )
+        .await
+        .expect("expansion report");
+        server.await.unwrap();
+
+        assert_eq!(report.requests, 2);
+        assert_eq!(report.spliced, 2);
+        assert_eq!(report.remaining_partials, 0);
+        assert_eq!(report.remaining_deep, 0);
+        assert!(report.stop_reason.is_none());
+
+        let reqs = seen_requests.lock().unwrap();
+        assert!(
+            reqs[0].starts_with("POST /svc/shreddit/more-comments/"),
+            "got: {:?}",
+            *reqs
+        );
+        assert!(
+            reqs[1].starts_with("GET /r/camping/comments/abc/comment/c2/"),
+            "got: {:?}",
+            *reqs
+        );
+
+        let expanded = String::from_utf8_lossy(&outcome.body);
+        let ex = reddit_html::extract(
+            &expanded,
+            "https://www.reddit.com/r/camping/comments/abc/live_test/",
+            &ExtractOptions::default(),
+        )
+        .expect("reddit_html extract");
+        assert!(ex.markdown.contains("Initial SSR comment."));
+        assert!(ex.markdown.contains("Second page comment via POST."));
+        assert!(ex.markdown.contains("Deep reply via GET continue."));
+        assert_eq!(ex.blocks_total, 3);
+        assert!(ex.partial.is_none());
+    }
+}

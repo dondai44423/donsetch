@@ -356,6 +356,40 @@ impl Fetcher {
             .await
     }
 
+    /// Method-, identity-, and timeout-aware one-shot request on the shared v5
+    /// session (used for same-origin page continuations such as Reddit thread
+    /// `<faceplate-partial method="post">` expansion).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn fetch_once_method_as(
+        &self,
+        method: &str,
+        url_str: &str,
+        extra_headers: &[(String, String)],
+        proxy: Option<&proxy::Proxy>,
+        use_jar: bool,
+        referer: Option<&str>,
+        class: RequestClass,
+        identity: Option<&'static str>,
+        timeout: Duration,
+    ) -> Result<FetchOutcome, FetchError> {
+        self.v5
+            .once_method_within(
+                method,
+                crate::fetch::layer::OneShot {
+                    url: url_str,
+                    conditional: extra_headers,
+                    proxy,
+                    use_jar,
+                    referer,
+                    class,
+                    user_agent: None,
+                    identity,
+                },
+                timeout,
+            )
+            .await
+    }
+
     /// The daemon's document read. Honors the fetch pool opt-in like every
     /// other fetch path (`proxy.fetch_rotate`).
     pub async fn fetch_persona(&self, url_str: &str) -> Result<FetchOutcome, FetchError> {
