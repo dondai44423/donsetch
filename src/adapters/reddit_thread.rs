@@ -311,12 +311,12 @@ async fn expand_thread_with_coords(
 
     loop {
         let next = find_next_partial(&html, &origin, &seen_urls)
-            .map(|(span, url)| (span, url, false))
+            .map(|(span, url, cursor)| (span, url, cursor, false))
             .or_else(|| {
                 find_next_continue_link(&html, &origin, &sub, &post_id, &seen_urls)
-                    .map(|(span, url)| (span, url, true))
+                    .map(|(span, url)| (span, url, None, true))
             });
-        let Some((span, target_url, is_continue)) = next else {
+        let Some((span, target_url, cursor, is_continue)) = next else {
             break;
         };
 
@@ -359,7 +359,7 @@ async fn expand_thread_with_coords(
             break;
         }
 
-        let (method, class, extra_headers) = if is_continue {
+        let (method, class, mut extra_headers) = if is_continue {
             ("GET", RequestClass::Navigation, Vec::new())
         } else {
             (
@@ -375,12 +375,27 @@ async fn expand_thread_with_coords(
                 ],
             )
         };
+        // The partial's hidden `cursor` input is its position in the thread:
+        // `more-comments` reads it from the form body, and a POST without it
+        // is answered with the whole thread page again (every comment a
+        // duplicate), not the next page or branch.
+        let form = cursor.as_deref().map(|cursor| {
+            extra_headers.push((
+                "content-type".to_string(),
+                "application/x-www-form-urlencoded".to_string(),
+            ));
+            format!(
+                "cursor={}",
+                url::form_urlencoded::byte_serialize(cursor.as_bytes()).collect::<String>()
+            )
+        });
 
         let reply = match fetcher
             .fetch_once_method_as(
                 method,
                 &target_url,
                 &extra_headers,
+                form.as_deref().map(str::as_bytes),
                 proxy,
                 true,
                 Some(&referer),
@@ -418,7 +433,7 @@ async fn expand_thread_with_coords(
         }
 
         let body_str = String::from_utf8_lossy(&reply.body);
-        if is_login_or_challenge_fragment(&body_str) {
+        if is_login_or_challenge_answer(&body_str, is_continue) {
             stop_reason = Some("login required".to_string());
             break;
         }
@@ -489,6 +504,18 @@ pub(crate) fn is_login_or_challenge_fragment(body: &str) -> bool {
         || body.contains("shreddit-auth-modal")
 }
 
+/// Whether a continuation's answer is a sign-in step or a challenge rather
+/// than comments. A `"continue this thread"` answer is a whole permalink page,
+/// and a logged-out page links its own sign-in (`login-step`) in the header,
+/// so such a page is judged by its `<shreddit-comment-tree>` when it has one.
+/// A page with no comment tree, and every partial's answer, is judged whole.
+pub(crate) fn is_login_or_challenge_answer(body: &str, is_continue_page: bool) -> bool {
+    if is_continue_page && let Some(tree) = comment_tree_inner(body) {
+        return is_login_or_challenge_fragment(tree);
+    }
+    is_login_or_challenge_fragment(body)
+}
+
 /// Extract comment markup from a continuation response, stripping outer
 /// document wrappers (`<html><body>...</body></html>`) when present and
 /// deduplicating the anchor comment on `"continue this thread"` pages.
@@ -497,7 +524,7 @@ pub(crate) fn extract_spliceable_comments(
     existing_ids: &mut HashSet<String>,
     is_continue_page: bool,
 ) -> Option<String> {
-    if is_login_or_challenge_fragment(body) || !body.contains("<shreddit-comment") {
+    if is_login_or_challenge_answer(body, is_continue_page) || !body.contains("<shreddit-comment") {
         return None;
     }
     let slice = unwrap_body_or_comment_tree(body);
@@ -520,14 +547,8 @@ pub(crate) fn extract_spliceable_comments(
 fn unwrap_body_or_comment_tree(html: &str) -> &str {
     // Prefer `<shreddit-comment-tree ...>...</shreddit-comment-tree>` when present
     // (on full `/comment/<cid>/` pages, this excludes site header/sidebar/post).
-    if let Some(tree_start) = find_tag_start_ci(html, "<shreddit-comment-tree")
-        && let Some(open_end) = html[tree_start..].find('>')
-    {
-        let inner_start = tree_start + open_end + 1;
-        if let Some(close_rel) = find_tag_start_ci(&html[inner_start..], "</shreddit-comment-tree")
-        {
-            return &html[inner_start..inner_start + close_rel];
-        }
+    if let Some(tree) = comment_tree_inner(html) {
+        return tree;
     }
     if let Some(body_start) = find_tag_start_ci(html, "<body")
         && let Some(open_end) = html[body_start..].find('>')
@@ -539,6 +560,14 @@ fn unwrap_body_or_comment_tree(html: &str) -> &str {
         return &html[inner_start..];
     }
     html
+}
+
+/// The inside of the first `<shreddit-comment-tree>...</shreddit-comment-tree>`.
+fn comment_tree_inner(html: &str) -> Option<&str> {
+    let tree_start = find_tag_start_ci(html, "<shreddit-comment-tree")?;
+    let inner_start = tree_start + html[tree_start..].find('>')? + 1;
+    let close_rel = find_tag_start_ci(&html[inner_start..], "</shreddit-comment-tree")?;
+    Some(&html[inner_start..inner_start + close_rel])
 }
 
 /// On a `"continue this thread"` page (`/r/<sub>/comments/<id>/comment/<cid>/`),
@@ -595,24 +624,51 @@ pub(crate) fn collect_comment_ids(html: &str) -> HashSet<String> {
 /// Find the next unseen `<faceplate-partial ... src="/svc/shreddit/more-comments/...">`
 /// element in `html`. Prioritizes top-level pagination (`top-level=1`) ahead of
 /// collapsed reply branches so the full breadth of the thread is always read first.
+///
+/// Returns the element's span, the resolved URL, and the value of its hidden
+/// `cursor` input when it has one (the form field the POST must carry).
 pub(crate) fn find_next_partial(
     html: &str,
     origin: &str,
     seen: &HashSet<String>,
-) -> Option<(Range<usize>, String)> {
+) -> Option<(Range<usize>, String, Option<String>)> {
     let mut first_branch: Option<(Range<usize>, String)> = None;
     for (span, url, top_level) in scan_more_comment_partials(html, origin) {
         if seen.contains(&url) {
             continue;
         }
         if top_level {
-            return Some((span, url));
+            let cursor = partial_cursor(&html[span.clone()]);
+            return Some((span, url, cursor));
         }
         if first_branch.is_none() {
             first_branch = Some((span, url));
         }
     }
-    first_branch
+    first_branch.map(|(span, url)| {
+        let cursor = partial_cursor(&html[span.clone()]);
+        (span, url, cursor)
+    })
+}
+
+/// The value of the `<input name="cursor">` inside one `<faceplate-partial>`
+/// element (`element` is the element's own markup, open tag to close tag).
+fn partial_cursor(element: &str) -> Option<String> {
+    let mut cursor = 0usize;
+    while let Some(rel) = find_tag_start_ci(&element[cursor..], "<input") {
+        let start = cursor + rel;
+        let end = element[start..]
+            .find('>')
+            .map_or(element.len(), |e| start + e + 1);
+        let tag = &element[start..end];
+        cursor = end;
+        if extract_attr_ci(tag, "name").as_deref() == Some("cursor") {
+            return extract_attr_ci(tag, "value")
+                .map(|v| decode_basic_entities(&v))
+                .filter(|v| !v.is_empty());
+        }
+    }
+    None
 }
 
 fn count_unseen_partials(html: &str, seen: &HashSet<String>) -> usize {
@@ -783,6 +839,11 @@ fn strip_tags(s: &str) -> String {
     out
 }
 
+/// The first `needle_lower` (`<name` or `</name`) in `haystack` that is that
+/// whole tag name: the byte after it ends the name (whitespace, `>`, `/`, or
+/// the end), so `<shreddit-comment-tree` never matches
+/// `<shreddit-comment-tree-stats` and `<shreddit-comment` never matches
+/// `<shreddit-comment-action-row`.
 fn find_tag_start_ci(haystack: &str, needle_lower: &str) -> Option<usize> {
     let h = haystack.as_bytes();
     let n = needle_lower.as_bytes();
@@ -791,7 +852,12 @@ fn find_tag_start_ci(haystack: &str, needle_lower: &str) -> Option<usize> {
     }
     for i in 0..=h.len() - n.len() {
         if h[i..i + n.len()].eq_ignore_ascii_case(n) {
-            return Some(i);
+            let ends_name = h
+                .get(i + n.len())
+                .is_none_or(|&b| b.is_ascii_whitespace() || b == b'>' || b == b'/');
+            if ends_name {
+                return Some(i);
+            }
         }
     }
     None
@@ -913,6 +979,84 @@ mod tests {
     }
 
     #[test]
+    fn continue_page_is_judged_by_its_comment_tree_not_its_sign_in_header() {
+        // A "continue this thread" link is a whole permalink page, and every
+        // logged-out Reddit page links its own sign-in (`login-step`) in the
+        // header. Judged whole, the first deep branch read as a login wall and
+        // ended the expansion with the branch's replies in hand.
+        let continue_page = r#"<!DOCTYPE html><html><body>
+            <header><faceplate-partial src="/svc/shreddit/partial/xyz/login-step"></faceplate-partial></header>
+            <shreddit-comment-tree>
+              <shreddit-comment thingid="t1_p" author="alice" score="3">
+                <div slot="comment"><p>Parent already in the thread.</p></div>
+                <shreddit-comment thingid="t1_c" author="bob" score="2">
+                  <div slot="comment"><p>Deep reply.</p></div>
+                </shreddit-comment>
+              </shreddit-comment>
+            </shreddit-comment-tree>
+        </body></html>"#;
+        assert!(!is_login_or_challenge_answer(continue_page, true));
+        let mut ids: HashSet<String> = ["t1_p".to_string()].into_iter().collect();
+        let fragment = extract_spliceable_comments(continue_page, &mut ids, true)
+            .expect("the deep reply is spliced");
+        assert!(fragment.contains("t1_c"), "{fragment}");
+
+        // The same markup as a partial's answer is still a refusal, and a
+        // continue page with no comment tree is a real sign-in wall.
+        assert!(is_login_or_challenge_answer(continue_page, false));
+        let wall = r#"<!DOCTYPE html><html><body>
+            <faceplate-partial src="/svc/shreddit/partial/xyz/login-step"></faceplate-partial>
+        </body></html>"#;
+        assert!(is_login_or_challenge_answer(wall, true));
+        let mut ids = HashSet::new();
+        assert!(extract_spliceable_comments(wall, &mut ids, true).is_none());
+    }
+
+    #[test]
+    fn tag_names_match_whole_not_as_a_prefix_of_a_longer_element() {
+        // A live permalink page opens with `<shreddit-comment-tree-stats>` before
+        // the real `<shreddit-comment-tree>`, and every comment carries a
+        // `<shreddit-comment-action-row>`. Matched as prefixes, the tree was the
+        // stats element (empty) and the action rows counted as nested comments.
+        let continue_page = r#"<!DOCTYPE html><html><body>
+            <shreddit-comment-tree-stats total-comments="0" sort=""></shreddit-comment-tree-stats>
+            <shreddit-comment-tree thingId="t1_p" ui="desktop">
+              <shreddit-comment thingId="t1_p" author="alice" score="3">
+                <div slot="comment"><p>Parent already in the thread.</p></div>
+                <shreddit-comment-action-row slot="actionRow"></shreddit-comment-action-row>
+                <shreddit-comment thingId="t1_c" author="bob" score="2">
+                  <div slot="comment"><p>Deep reply.</p></div>
+                  <shreddit-comment-action-row slot="actionRow"></shreddit-comment-action-row>
+                </shreddit-comment>
+              </shreddit-comment>
+            </shreddit-comment-tree>
+        </body></html>"#;
+
+        let tree = comment_tree_inner(continue_page).expect("the comment tree");
+        assert!(tree.contains("t1_c"), "{tree}");
+        assert_eq!(
+            collect_comment_ids(continue_page),
+            ["t1_p".to_string(), "t1_c".to_string()]
+                .into_iter()
+                .collect()
+        );
+        assert_eq!(
+            find_tag_start_ci("<shreddit-comment-tree-stats>", "<shreddit-comment-tree"),
+            None
+        );
+        assert_eq!(find_tag_start_ci("<x></body>", "</body"), Some(3));
+
+        let mut ids: HashSet<String> = ["t1_p".to_string()].into_iter().collect();
+        let fragment = extract_spliceable_comments(continue_page, &mut ids, true)
+            .expect("the deep reply is spliced");
+        assert!(fragment.contains("Deep reply."), "{fragment}");
+        assert!(
+            !fragment.contains("Parent already in the thread."),
+            "{fragment}"
+        );
+    }
+
+    #[test]
     fn splices_top_level_partial_branch_partial_and_continue_link_in_place() {
         let mut html = r#"<html><body>
             <shreddit-post id="t3_abc" post-title="Best camping tent?" author="op" score="99" comment-count="4" subreddit-prefixed-name="r/camping">
@@ -931,7 +1075,7 @@ mod tests {
         let mut ids = collect_comment_ids(&html);
 
         // 1. Top-level partial is prioritized ahead of collapsed reply branch.
-        let (span1, url1) = find_next_partial(&html, origin, &seen).expect("top-level partial");
+        let (span1, url1, _) = find_next_partial(&html, origin, &seen).expect("top-level partial");
         assert!(
             url1.contains("top-level=1"),
             "expected top-level first, got {url1}"
@@ -946,7 +1090,7 @@ mod tests {
         html.replace_range(span1, &frag1);
 
         // 2. Next partial is the collapsed branch inside t1_c1, which returns a reply + continue link.
-        let (span2, url2) = find_next_partial(&html, origin, &seen).expect("branch partial");
+        let (span2, url2, _) = find_next_partial(&html, origin, &seen).expect("branch partial");
         assert!(url2.contains("startingDepth=1"));
         seen.insert(url2);
         let branch_reply = r#"<shreddit-comment thingid="t1_c2" author="bob" score="7">
@@ -1175,5 +1319,168 @@ mod tests {
         assert!(ex.markdown.contains("Deep reply via GET continue."));
         assert_eq!(ex.blocks_total, 3);
         assert!(ex.partial.is_none());
+    }
+
+    #[tokio::test]
+    async fn post_partial_sends_its_cursor_as_a_form_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Live shreddit pages carry the page position in a hidden `cursor`
+        // input inside each `<faceplate-partial>`, and `more-comments` reads it
+        // from the POST body: without it Reddit answers with the whole thread
+        // page again (~550 KB on a 169-comment thread), whose comments are all
+        // duplicates. This server behaves the same way.
+        const CURSOR: &str = "Y29tbWVudHRyZWU6YjVjMDU3NTcsOjoyOmQxOnQxX2t3NnNjcTg=";
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://{addr}");
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_clone = seen.clone();
+        let server = tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut req = Vec::new();
+            let mut buf = vec![0u8; 4096];
+            loop {
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&req).to_string();
+                if let Some(head_end) = text.find("\r\n\r\n") {
+                    let length = text[..head_end]
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if req.len() >= head_end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            let req = String::from_utf8_lossy(&req).to_string();
+            seen_clone.lock().unwrap().push(req.clone());
+
+            let expected = format!(
+                "cursor={}",
+                url::form_urlencoded::byte_serialize(CURSOR.as_bytes()).collect::<String>()
+            );
+            let body = if req.ends_with(&expected) {
+                r#"<shreddit-comment thingid="t1_c2" author="bob" score="8">
+                    <div slot="comment"><p>Second page comment via POST.</p></div>
+                </shreddit-comment>"#
+            } else {
+                r#"<html><body><shreddit-comment-tree>
+                    <shreddit-comment thingid="t1_c1" author="alice" score="12">
+                      <div slot="comment"><p>Initial SSR comment.</p></div>
+                    </shreddit-comment>
+                </shreddit-comment-tree></body></html>"#
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let mut config = crate::config::DonsetchConfig::default();
+        config.proxy.from_environment = false;
+        config.fetch.allow_private_egress = true;
+        config.state.no_disk_state = true;
+        crate::config::install(config).unwrap();
+        let fetcher =
+            crate::fetch::client::Fetcher::new(crate::profile::BrowserProfile::host_default())
+                .unwrap();
+        let initial_html = format!(
+            r#"<html><body>
+            <shreddit-post id="t3_abc" post-title="Live test" author="op" score="10" comment-count="2" subreddit-prefixed-name="r/camping">
+              <h1 slot="title">Live test</h1>
+            </shreddit-post>
+            <shreddit-comment thingid="t1_c1" author="alice" score="12">
+              <div slot="comment"><p>Initial SSR comment.</p></div>
+            </shreddit-comment>
+            <faceplate-partial loading="lazy" src="/svc/shreddit/more-comments/camping/t3_abc?top-level=1&amp;comments-remaining=1&amp;commentPositionOffset=1" method="post">
+              <input type="hidden" name="cursor" value="{CURSOR}">
+              <shreddit-loading></shreddit-loading>
+            </faceplate-partial>
+        </body></html>"#
+        );
+
+        let mut outcome = FetchOutcome {
+            route: crate::egress::request_route::RequestRoute::direct(),
+            url: format!("{origin}/r/camping/comments/abc/live_test/"),
+            status: 200,
+            alpn: "v5:http:chrome-local".to_string(),
+            headers: vec![
+                ("set-cookie".into(), "token_v2=test_jwt; Path=/".into()),
+                ("x-ratelimit-remaining".into(), "100.0".into()),
+                ("x-ratelimit-reset".into(), "300".into()),
+            ],
+            body: initial_html.into_bytes(),
+            redirects: 0,
+            cache: crate::fetch::client::CacheState::None,
+            used_pool: false,
+            verdict: crate::detect::walls::Verdict::ContentOk,
+            elapsed: Duration::from_millis(10),
+            verified: true,
+            class: donsetch_fetch::Class::Content,
+            gate: false,
+        };
+
+        let report = expand_thread_with_coords(
+            &fetcher,
+            &mut outcome,
+            None,
+            origin,
+            "camping".into(),
+            "abc".into(),
+            "127.0.0.1".into(),
+        )
+        .await
+        .expect("expansion report");
+        server.await.unwrap();
+
+        let reqs = seen.lock().unwrap();
+        let req = reqs.first().expect("one request");
+        let lower = req.to_ascii_lowercase();
+        assert!(
+            req.starts_with("POST /svc/shreddit/more-comments/"),
+            "got: {req}"
+        );
+        assert!(
+            lower.contains("content-type: application/x-www-form-urlencoded"),
+            "got: {req}"
+        );
+        assert_eq!(report.requests, 1);
+        assert_eq!(report.spliced, 1);
+
+        let expanded = String::from_utf8_lossy(&outcome.body);
+        let ex = reddit_html::extract(
+            &expanded,
+            "https://www.reddit.com/r/camping/comments/abc/live_test/",
+            &ExtractOptions::default(),
+        )
+        .expect("reddit_html extract");
+        assert!(
+            ex.markdown.contains("Second page comment via POST."),
+            "{}",
+            ex.markdown
+        );
+        assert!(
+            ex.partial.as_ref().is_none(),
+            "partial: {:?}",
+            ex.partial.as_ref().map(|p| p.reason.to_string())
+        );
     }
 }
