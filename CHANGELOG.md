@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- **`web_fetch` change notice names what is compared and this read's route.** The one-line notice prepended to a changed read was `*[changed since last fetch (changed, 1023s ago) : since_last=true returns just the delta]*`, which agents took to mean the site had changed. The check compares the fingerprint of the returned markdown with that of this server's previous read of the URL, whichever route produced either, so a local read after a browser render of a script-filled page was marked changed while the site served the same content. The notice is now `*[differs vs donsetch read 1023s ago; this read: no browser; to get only changed sections: since_last=true]*`, where `this read` is mapped from `structuredContent.transport`: `browser cache`, `browser`, or `no browser` when the field is absent. Structured fields (`changed`, `changed_sections`, `transport`) and the `since_last` output are unchanged.
+
 ## [5.7.1] - 2026-11-29
 
 ### Added
