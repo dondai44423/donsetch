@@ -1,3 +1,5 @@
+use std::io::IsTerminal;
+
 use donsetch::cli;
 use donsetch::config;
 use donsetch::dev;
@@ -153,6 +155,7 @@ const KNOWN_COMMANDS: &[&str] = &[
     "screenshot",
     "tools",
     "mcp",
+    "setup",
     "settings",
     "keys",
     "proxy",
@@ -301,11 +304,18 @@ async fn run() {
             .reject(&args[2..]);
             config_cli(&args);
         }
+        "setup" => cli::mcp_setup::run_cli(&args).await,
         "mcp" => {
+            let is_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+            let is_http_cfg = config::cfg().transport.kind == config::TransportKind::Http;
+            if cli::mcp_setup::is_setup_invocation(&args, is_tty, is_http_cfg) {
+                cli::mcp_setup::run_cli(&args).await;
+                return;
+            }
             cli::args::Spec::new(
                 "mcp",
-                "donsetch mcp [--http] [--host HOST] [--port PORT] [--supervised]",
-                &["--http", "--supervised"],
+                "donsetch mcp [--supervised | --stdio | --http] [--host HOST] [--port PORT]",
+                &["--http", "--supervised", "--stdio"],
             )
             .with_valued(&["--host", "--port"])
             .reject(&args[2..]);
@@ -465,43 +475,7 @@ async fn route_help(cmd: &str) {
         "update" | "-u" | "--update" => cli::update::help(),
         "rollback" | "--rollback" => cli::rollback::help(),
         "version" | "-v" | "-V" | "--version" => cli::version::help(),
-        "mcp" => {
-            cli::print_header(
-                &format!("{} MCP Server", donsetch::DISPLAY_NAME),
-                "Model Context Protocol daemon",
-            );
-            println!();
-            println!(
-                "  {} {}",
-                cli::dim("Usage:"),
-                cli::bold("donsetch mcp [--http] [--host HOST] [--port PORT] [--supervised]")
-            );
-            println!();
-            println!("  Options");
-            cli::print_opt(
-                "--supervised",
-                "Run with crash-recovery supervisor (recommended for stdio)",
-            );
-            cli::print_opt("--http", "Serve Streamable HTTP on /mcp instead of stdio");
-            cli::print_opt(
-                "--host HOST",
-                "Bind address for HTTP mode (default: 127.0.0.1)",
-            );
-            cli::print_opt("--port PORT", "Listen port for HTTP mode (default: 8765)");
-            println!();
-            println!("  Environment Overrides");
-            println!("    DONSETCH_TRANSPORT__KIND=http      Same as --http");
-            println!("    DONSETCH_TRANSPORT__HOST=HOST      Same as --host");
-            println!("    DONSETCH_TRANSPORT__PORT=PORT      Same as --port");
-            println!("    DONSETCH_TRANSPORT__TOKEN=TOKEN    Require Bearer token on /mcp");
-            println!("    DONSETCH_TRANSPORT__TIMEOUT_SECS=N Per-request timeout (default 300)");
-            println!("    DONSETCH_TRANSPORT__CORS=1         Allow cross-origin requests");
-            println!();
-            cli::print_nav(&[
-                ("donsetch doctor --mcp", "client config snippets"),
-                ("donsetch tools", "inspect tool schemas"),
-            ]);
-        }
+        "mcp" | "setup" => cli::mcp_setup::help(),
         "tools" => {
             cli::print_header(
                 &format!("{} Tools", donsetch::DISPLAY_NAME),

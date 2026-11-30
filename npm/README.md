@@ -16,16 +16,21 @@
 
 ```bash
 npm install -g donsetch
-donsetch doctor
+donsetch mcp
 ```
 
-The first `donsetch` command downloads a SHA256-verified release binary. There are no install scripts to approve, including with npm, pnpm, or bun. No Rust build tools needed. Linux, macOS, and Windows are supported; [the setup guide](https://github.com/dondai44423/donsetch/blob/master/docs/setup.md) lists platform requirements and OCR availability.
+The first `donsetch` command downloads a SHA256-verified release binary and opens the interactive MCP setup UI. There are no install scripts to approve, including with npm, pnpm, or bun. No Rust build tools needed. Linux, macOS, and Windows are supported; [the setup guide](https://github.com/dondai44423/donsetch/blob/master/docs/setup.md) lists platform requirements and OCR availability.
 
 | Platform / Agent | Install or connect |
 |---|---|
-| **Pi** *(native extension)* | `pi install npm:donsetch` |
+| **Interactive MCP Setup** *(all supported agents)* | `donsetch mcp` |
+| **Hermes Agent** *(`~/.hermes/config.yaml`)* | `donsetch mcp connect hermes` |
+| **OpenCode** *(`~/.config/opencode/opencode.json`)* | `donsetch mcp connect opencode` |
+| **Oh My Pi (`omp`)** *(`~/.omp/agent/mcp.json`)* | `donsetch mcp connect omp` |
+| **Pi** *(native extension)* | `pi install npm:donsetch` *(or `donsetch mcp connect pi`)* |
+| **Claude Code / Desktop** | `donsetch mcp connect claude-code` / `claude-desktop` |
+| **Codex (CLI & Desktop)** *(`~/.codex/config.toml`)* | `donsetch mcp connect codex` |
 | **DeepSeek Harness** *(native plugin)* | `dsh plugin --profile web add github:dondai44423/donsetch-dsh` |
-| **Hermes** *(`~/.hermes/config.yaml`)* | Add `donsetch` under `mcp_servers` below (or run `donsetch doctor --mcp`) |
 | **Homebrew** *(macOS / Linux)* | `brew tap dondai44423/donsetch && brew install donsetch` |
 | **Docker** *(GHCR, amd64/arm64)* | `docker run -i --rm --init ghcr.io/dondai44423/donsetch:latest` |
 
@@ -33,7 +38,9 @@ A read-only global package uses your user cache automatically. Windows releases 
 
 ## Connect your agent
 
-Add this to your MCP client's server configuration (Claude Code, Cursor, OpenCode, `.mcp.json`), then restart the client:
+Run **`donsetch mcp`** in your terminal to pick your AI agent interactively, or run **`donsetch mcp connect <agent>`** (`hermes`, `opencode`, `omp`, `pi`, `claude-code`, `claude-desktop`, `codex`, `cursor`, `all`). Run `donsetch mcp test` to verify the live MCP handshake.
+
+For manual setup in any MCP client, run `donsetch mcp snippet [agent]` or add this to your client's config (Claude Code, Claude Desktop, Oh My Pi, Cursor, `.mcp.json`):
 
 ```json
 {
@@ -46,17 +53,7 @@ Add this to your MCP client's server configuration (Claude Code, Cursor, OpenCod
 }
 ```
 
-For **Hermes** (`~/.hermes/config.yaml`):
-
-```yaml
-mcp_servers:
-  donsetch:
-    command: donsetch
-    args: ["mcp", "--supervised"]
-    transport: stdio
-```
-
-`donsetch doctor --mcp` detects installed clients and prints absolute-path registration examples. The stdio supervisor restarts the daemon after a crash. HTTP transport is available with `donsetch mcp --http --port 8765` on supported builds.
+For **Hermes** (`~/.hermes/config.yaml`), **OpenCode** (`opencode.json`), **Codex** (`~/.codex/config.toml`), or **HTTP transport** (`donsetch mcp --http --port 8765`), run `donsetch mcp snippet` or see the [setup guide](https://github.com/dondai44423/donsetch/blob/master/docs/setup.md#connect-your-agent-mcp-over-stdio).
 
 ## Four tools
 

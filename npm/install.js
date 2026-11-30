@@ -329,9 +329,15 @@ function createReporter({ stream, log, warn, version, platKey, cacheNote }) {
       restoreCursor();
       process.removeListener('exit', onExit);
       const total = formatDuration(Date.now() - startedAt);
+      const rule = pal.muted('\u2500'.repeat(Math.min(56, cols() - 4)));
       try {
         stream.write(
-          `  ${pal.emerald('\u2713')}  ${pal.bold('Installed   ')} ${pal.cyan(binaryPath)} ${pal.muted(`(${total})`)}\n\n`
+          `  ${pal.emerald('\u2713')}  ${pal.bold('Installed   ')} ${pal.cyan(binaryPath)} ${pal.muted(`(${total})`)}\n` +
+          `  ${rule}\n` +
+          `  ${pal.crimson('\u25B8')}  ${pal.bold('Next steps:')}\n` +
+          `     ${pal.cyan('donsetch mcp     ')} ${pal.muted('Connect your AI agent (Hermes, OpenCode, Oh My Pi, Pi, Claude, Codex)')}\n` +
+          `     ${pal.cyan('donsetch doctor  ')} ${pal.muted('Check your local environment & tools')}\n` +
+          `     ${pal.cyan('donsetch settings')} ${pal.muted('Interactive settings for search, keys, proxies & browser')}\n\n`
         );
       } catch (_) {}
     },

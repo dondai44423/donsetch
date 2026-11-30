@@ -2288,85 +2288,76 @@ fn print_json_summary(
 }
 
 /// Detect installed MCP clients and print ready-to-paste
-/// registration blocks. Clients manage their own process model,
-/// so the block is the stdio form; donsetch's own supervisor
-/// (--supervised) is the recommended argv for every client.
+/// registration blocks plus one-command auto-setup guidance.
 fn print_mcp_section() {
+    use crate::cli::mcp_setup::harnesses::{self, CommandStyle, EnvPaths, HarnessId, Scope};
+
     println!();
     println!("  {}", cli::bold("MCP client registration"));
-    let exe = std::env::current_exe()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| "donsetch".to_string());
-    let npm_install =
-        exe.contains("node_modules/donsetch/") || exe.contains("node_modules\\donsetch\\");
-    let command = &exe;
-    let found = detect_mcp_clients();
-    if found.is_empty() {
-        cli::check_dim("MCP clients", "none detected; generic stdio block below");
-    } else {
-        for (client, path) in &found {
+    let env = EnvPaths::detect();
+    let statuses = harnesses::inspect_all(&env, Scope::Global);
+    let cmd = harnesses::resolve_mcp_command(&CommandStyle::Absolute);
+    let npm_install = cmd.program.contains("node_modules/donsetch/")
+        || cmd.program.contains("node_modules\\donsetch\\");
+
+    let mut any_found = false;
+    for st in &statuses {
+        if st.connected {
+            any_found = true;
             cli::check_pass(
-                &format!("{client} (detected)"),
-                &format!("config at {}", path.display()),
+                &format!("{} (connected)", st.name),
+                &format!("config at {}", st.config_path.display()),
+            );
+        } else if st.detected {
+            any_found = true;
+            cli::check_dim(
+                &format!("{} (detected)", st.name),
+                &format!("not connected yet — run `donsetch mcp connect {}`", st.slug),
             );
         }
     }
+    if !any_found {
+        cli::check_dim(
+            "MCP clients",
+            "none auto-detected — run `donsetch mcp` to set up any agent interactively",
+        );
+    }
+    println!();
+    println!(
+        "      {} Run {} for interactive one-click setup (Hermes, OpenCode, Oh My Pi, Pi, Claude, Codex).",
+        cli::cyan("Tip:"),
+        cli::bold("donsetch mcp")
+    );
     let generic = format!(
         "{{\"mcpServers\": {{\"donsetch\": {{\"command\": {}, \
          \"args\": [\"mcp\", \"--supervised\"]}}}}}}",
-        json_escape(command)
+        json_escape(&cmd.program)
     );
-    println!("      Add to an MCP client (Claude Desktop, OpenCode, .mcp.json):");
+    println!("      Standard JSON (Claude Desktop, Claude Code, Oh My Pi, Cursor, .mcp.json):");
     println!("      {generic}");
-    println!("      Hermes (~/.hermes/config.yaml):");
-    println!("        mcp_servers:");
-    println!("          donsetch:");
-    println!("            command: {command}");
-    println!("            args: [\"mcp\", \"--supervised\"]");
-    println!("            transport: stdio");
-    if npm_install {
-        println!("      For npm installs, use `npx donsetch` if `donsetch` is not on PATH.");
+    println!("      OpenCode (~/.config/opencode/opencode.json):");
+    for line in harnesses::manual_snippet(HarnessId::OpenCode, &cmd, None).lines() {
+        println!("        {line}");
     }
-    println!("      Supervised mode restarts donsetch if it is ever killed,",);
-    println!("      which is why the blocks above prefer it.");
+    println!("      Hermes (~/.hermes/config.yaml):");
+    for line in harnesses::manual_snippet(HarnessId::Hermes, &cmd, None).lines() {
+        println!("        {line}");
+    }
+    println!("      Codex CLI & Desktop (~/.codex/config.toml):");
+    for line in harnesses::manual_snippet(HarnessId::Codex, &cmd, None).lines() {
+        println!("        {line}");
+    }
+    if npm_install {
+        println!(
+            "      Without a global PATH entry, use `donsetch mcp --npx` or `npx -y donsetch mcp --supervised`."
+        );
+    }
+    println!("      Supervised mode restarts donsetch if it is ever killed,");
+    println!("      which is why the configs above prefer it.");
 }
 
 fn json_escape(value: &str) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string())
-}
-
-/// Known MCP client config locations. Only these small fixed files
-/// are probed: detection is cheap and never scans the filesystem.
-fn detect_mcp_clients() -> Vec<(String, std::path::PathBuf)> {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(std::path::PathBuf::from);
-    let mut out = Vec::new();
-    let mut add = |id: &str, p: std::path::PathBuf| {
-        if p.exists() {
-            out.push((id.to_string(), p));
-        }
-    };
-    if let Some(h) = &home {
-        add(
-            "Claude Desktop (macOS)",
-            h.join("Library/Application Support/Claude/claude_desktop_config.json"),
-        );
-        add(
-            "Claude Desktop (Windows)",
-            h.join("AppData/Roaming/Claude/claude_desktop_config.json"),
-        );
-        add("OpenCode", h.join(".config/opencode/opencode.json"));
-        add("OpenCode", h.join(".config/opencode/opencode.jsonc"));
-        add("Hermes", h.join(".hermes/config.yaml"));
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        add(".mcp.json", cwd.join(".mcp.json"));
-        if let Some(h) = &home {
-            add(".mcp.json (home)", h.join(".mcp.json"));
-        }
-    }
-    out
 }
 
 /// Apply safe, reversible repairs for the mechanical failure

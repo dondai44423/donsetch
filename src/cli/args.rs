@@ -87,11 +87,15 @@ impl<'a> Spec<'a> {
 }
 
 /// `donsetch <cmd>` never matches a command: say so, suggest the nearest
-/// one, exit 1. `known` is the top-level command list.
+/// one, guide beginners to the right starting commands, and exit 1.
 pub fn unknown_command(cmd: &str, known: &[&str]) -> ! {
     crate::diag!("donsetch: unknown command '{cmd}'");
     if let Some(tip) = suggest(cmd, known) {
-        crate::diag!("  tip: a similar command exists: '{tip}'");
+        crate::diag!("  tip: a similar command exists: '{tip}' (try `donsetch {tip} --help`)");
+    } else {
+        crate::diag!(
+            "  tip: run `donsetch mcp` to connect an AI agent, `donsetch settings` to configure, or `donsetch --help` for all commands."
+        );
     }
     crate::diag!("");
     cli::tool::print_top_help();

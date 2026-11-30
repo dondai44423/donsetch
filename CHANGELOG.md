@@ -1,10 +1,27 @@
 # Changelog
 
-## [Unreleased]
+## [5.7.2] - 2026-11-30
+
+### Added
+
+- **Interactive `donsetch mcp` setup TUI & one-command cross-platform agent auto-setup (`donsetch mcp`, alias `donsetch setup`):**
+  - Running `donsetch mcp` in an interactive terminal now launches a Crimson-Noir Agent Setup TUI instead of hanging silently on stdin, while piped MCP hosts (`stdin` not a TTY) and daemon flags (`--supervised`, `--stdio`, `--http`) continue to speak raw JSON-RPC on stdout with zero extra output.
+  - First-class automatic setup and clean removal across Linux, macOS, and Windows for **Hermes Agent** (`~/.hermes/config.yaml`, comment-preserving YAML), **OpenCode** (`~/.config/opencode/opencode.json`, auto-detecting both v2 `mcp.servers.<name>` and v1 `mcp.<name>` schemas), **Oh My Pi (`omp`)** (`~/.omp/agent/mcp.json`, clearing `disabledServers` entries), **Pi** (native extension `pi install npm:donsetch` with `~/.pi/agent/settings.json` fallback), **Claude Code (CLI)** (`~/.claude.json`), **Claude Desktop (App)** (including Windows Microsoft Store MSIX package paths), **Codex (CLI & Desktop App)** (`~/.codex/config.toml`, comment-preserving TOML), **Cursor** (`~/.cursor/mcp.json`), and project-local `.mcp.json`.
+  - Handles real-world config quirks safely: UTF-8 BOMs, JSONC comments and trailing commas, Windows `\\?\` verbatim paths and backslash quoting, Homebrew Cellar symlink resolution, atomic writes preserving file permissions (`0600` on sensitive files), and `--project`, `--use-path`, `--npx`, `--command <PATH>`, and `--dry-run` options.
+  - Scriptable subcommands: `donsetch mcp connect <agent|all>`, `donsetch mcp remove <agent>`, `donsetch mcp status [--json]`, `donsetch mcp snippet [agent] [--http]`, and `donsetch mcp test [--json]` (runs a live JSON-RPC `initialize` + `tools/list` self-test). Also wired directly into `donsetch settings` (Server tab) and `donsetch doctor --mcp`.
+  - Upgraded the npm installer completion card (`npm/install.js`), top-level help (`donsetch --help`), and unknown-command error suggestions to guide beginners straight to `donsetch mcp`, `donsetch doctor`, and `donsetch settings`, alongside complete automatic + manual setup documentation in `README.md`, `docs/setup.md`, and `npm/README.md`.
+- **Reddit comment-tree continuation in HTML reads (#489):**
+  - `web_fetch` / `donsetch fetch` on Reddit comment permalinks now expands `<faceplate-partial method="post" src="/svc/shreddit/more-comments/...">` and `"continue this thread"` / `"more replies"` branches within the caller's deadline using a per-host rate ledger (headerless decrement, 10-request reserve, `429` cooldown without retry, session-cookie guard, login-step refusal, `thingid` deduplication, 1,000-comment render cap, and honest served/stated stop-reason partial notices).
 
 ### Changed
 
-- **`web_fetch` change notice names what is compared and this read's route.** The one-line notice prepended to a changed read was `*[changed since last fetch (changed, 1023s ago) : since_last=true returns just the delta]*`, which agents took to mean the site had changed. The check compares the fingerprint of the returned markdown with that of this server's previous read of the URL, whichever route produced either, so a local read after a browser render of a script-filled page was marked changed while the site served the same content. The notice is now `*[differs vs donsetch read 1023s ago; this read: no browser; to get only changed sections: since_last=true]*`, where `this read` is mapped from `structuredContent.transport`: `browser cache`, `browser`, or `no browser` when the field is absent. Structured fields (`changed`, `changed_sections`, `transport`) and the `since_last` output are unchanged.
+- **`web_fetch` change notice names what is compared and this read's route (#491).** The one-line notice prepended to a changed read was `*[changed since last fetch (changed, 1023s ago) : since_last=true returns just the delta]*`, which agents took to mean the site had changed. The check compares the fingerprint of the returned markdown with that of this server's previous read of the URL, whichever route produced either, so a local read after a browser render of a script-filled page was marked changed while the site served the same content. The notice is now `*[differs vs donsetch read 1023s ago; this read: no browser; to get only changed sections: since_last=true]*`, where `this read` is mapped from `structuredContent.transport`: `browser cache`, `browser`, or `no browser` when the field is absent. Structured fields (`changed`, `changed_sections`, `transport`) and the `since_last` output are unchanged.
+
+### Fixed
+
+- **Restored `fetch_url_shape_error` diagnostic for malformed URLs (#488):** `resolve_fetch_url` in `web_fetch` now preserves the exact actionable shape diagnostic for scheme-less URLs, bad schemes, and malformed inputs instead of generic fallback errors.
+- **Filtered static Meta ServerJS lookup tables and MIME/accept lists in inline JS extraction (#490):** `jsdata` extraction no longer misreads Facebook/Meta `__bbox.define` module tuple arrays, ISO country/phone-code lookup maps, or comma-separated MIME/extension accept lists as page prose, returning honest `Incomplete` on `--tier2 off` and clean Page profile text on `--tier2 auto`.
+- **Removed unused `ed25519-dalek` dependency:** eliminated the unused `curve25519-dalek 4.1.3` transitive crate flagged by `RUSTSEC-2026-0620` in `cargo-deny`.
 
 ## [5.7.1] - 2026-11-29
 

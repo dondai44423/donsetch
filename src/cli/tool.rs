@@ -814,6 +814,10 @@ pub fn print_top_help() {
     cli::print_section("Quick Start");
     for (cmd_ex, note) in [
         (
+            "donsetch mcp",
+            "# connect your AI agent (interactive setup UI)",
+        ),
+        (
             "donsetch search \"rust async\" --intent code",
             "# ranked web sources",
         ),
@@ -868,7 +872,11 @@ pub fn print_top_help() {
         ),
         (
             "mcp",
-            "Start MCP server on stdio (--supervised) or HTTP (--http)",
+            "Connect an AI agent interactively (`donsetch mcp`) or run MCP daemon",
+        ),
+        (
+            "setup",
+            "Alias for `donsetch mcp` interactive agent setup & one-command connect",
         ),
         (
             "config",

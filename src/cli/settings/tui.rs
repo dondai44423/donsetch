@@ -38,6 +38,7 @@ enum Row {
     AddRule,
     TestRule,
     RuleItem(String),
+    McpSetup,
     Preset(&'static Preset),
 }
 
@@ -231,8 +232,15 @@ impl App {
         }
 
         match self.active_tab {
-            TabId::Search | TabId::Fetch | TabId::Browser | TabId::Server => {
+            TabId::Search | TabId::Fetch | TabId::Browser => {
                 self.push_tab_settings(&mut out, self.active_tab);
+            }
+            TabId::Server => {
+                out.push(Row::Header(
+                    "AI Agent Integration (One-Click Auto-Setup)".into(),
+                ));
+                out.push(Row::McpSetup);
+                self.push_tab_settings(&mut out, TabId::Server);
             }
             TabId::Providers => {
                 out.push(Row::Header("Search Routing & Self-Hosted".into()));
@@ -673,6 +681,29 @@ impl App {
                 });
             }
             Row::RuleItem(_) => self.adjust_current(0, false),
+            Row::McpSetup => {
+                match crate::cli::mcp_setup::tui::run_embedded(
+                    crate::cli::mcp_setup::harnesses::Scope::Global,
+                    crate::cli::mcp_setup::harnesses::CommandStyle::Absolute,
+                ) {
+                    Ok(changes) if !changes.is_empty() => {
+                        self.set_toast(
+                            format!(
+                                "Updated {} MCP agent config{}",
+                                changes.len(),
+                                if changes.len() == 1 { "" } else { "s" }
+                            ),
+                            false,
+                        );
+                    }
+                    Ok(_) => {
+                        self.set_toast("Returned from MCP Setup", false);
+                    }
+                    Err(e) => {
+                        self.set_toast(format!("MCP Setup error: {e}"), true);
+                    }
+                }
+            }
             Row::Preset(preset) => self.apply_preset(preset),
         }
     }
@@ -1782,12 +1813,17 @@ impl App {
                     line
                 }
             }
-            Row::AddPlugin | Row::AddProxy | Row::AddRule | Row::TestRule => {
+            Row::AddPlugin | Row::AddProxy | Row::AddRule | Row::TestRule | Row::McpSetup => {
                 let (icon, label, tag) = match row {
                     Row::AddPlugin => ("+", "Register Custom Search Plugin", "[Enter]"),
                     Row::AddProxy => ("+", "Add Proxy to Pool (SOCKS5 / HTTP)", "[Enter]"),
                     Row::AddRule => ("+", "Add Per-Host Deny / Allow Rule", "[Enter]"),
                     Row::TestRule => ("\u{25C7}", "Test Any URL Against Active Rules", "[Enter]"),
+                    Row::McpSetup => (
+                        "\u{25C6}",
+                        "Connect AI Agents (Hermes, OpenCode, Oh My Pi, Pi, Claude, Codex)",
+                        "[Enter]",
+                    ),
                     _ => unreachable!(),
                 };
                 let marker = if selected {
@@ -2292,6 +2328,21 @@ impl App {
                 out.push(String::new());
                 out.push(term::fg_cyan("Space / Enter  Toggle enabled"));
                 out.push(term::fg_cyan("d              Delete rule"));
+            }
+            Row::McpSetup => {
+                out.push(term::fg_white_bold("Interactive MCP Agent Setup"));
+                out.push(term::fg_crimson(
+                    "donsetch mcp  ·  donsetch mcp connect <agent>",
+                ));
+                out.push(String::new());
+                for line in term::wrap_plain(
+                    "Auto-detect and configure DonSeTch inside Hermes Agent, OpenCode, Oh My Pi, Pi, Claude Code, Claude Desktop, Codex (CLI & Desktop), Cursor, or .mcp.json — preserving all existing settings and comments.",
+                    width,
+                ) {
+                    out.push(term::fg_soft(&line));
+                }
+                out.push(String::new());
+                out.push(term::fg_cyan("Enter      Launch MCP Setup wizard"));
             }
             Row::Preset(preset) => {
                 out.push(term::fg_white_bold(preset.name));
