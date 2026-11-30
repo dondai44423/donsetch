@@ -35,20 +35,47 @@ const READY: &str = concat!(
     "const t = ((document.body ? document.body.innerText : '') || '').trim();",
     "const head = t.slice(0, 1200).toLowerCase();",
     "const title = (document.title || '').toLowerCase();",
-    "const hasFrame = !!document.querySelector(",
-    "'iframe[src*=\"captcha-delivery\"],iframe[src*=\"datadome\"],iframe[src*=\"challenges.cloudflare\"],iframe[src*=\"turnstile\"],iframe[src*=\"hcaptcha\"]'",
+    "const hasAutoFrame = !!document.querySelector(",
+    "'iframe[src*=\"challenges.cloudflare\"],iframe[src*=\"turnstile\"]'",
+    ");",
+    "const hasHardCaptcha = !!document.querySelector(",
+    "'iframe[src*=\"captcha-delivery\"],iframe[src*=\"datadome\"],iframe[src*=\"hcaptcha\"],iframe[src*=\"recaptcha\"],#px-captcha'",
     ");",
     "const nav = performance.getEntriesByType('navigation')[0];",
     "const st = nav ? nav.responseStatus : 0;",
-    "if (!hasFrame && (st === 429 || st === 404 || st === 410 || (st >= 500 && st !== 503))) return true;",
-    "if (!hasFrame && t.length === 0 && document.scripts.length === 0) return true;",
-    "if (!hasFrame && /access denied|you don't have permission|request unsuccessful|too many requests|error 1020|sorry, you have been blocked|pardon our interruption|403 forbidden|reference #[0-9a-f.]+/.test(head)) return true;",
-    "const challengeRx = /verifying you are human|verify you are human|verify your session|just a moment|performing security verification|security verification|checking your browser|checking if the site connection is secure|needs to review the security|attention required|are you a robot|enable javascript and cookies|one more step|please wait\\.\\.\\./;",
+    "if (hasHardCaptcha && !hasAutoFrame && t.length < 1500) return true;",
+    "if (!hasAutoFrame && (st === 429 || st === 404 || st === 410 || (st >= 500 && st !== 503))) return true;",
+    "if (!hasAutoFrame && t.length === 0 && document.scripts.length === 0) return true;",
+    "if (!hasAutoFrame && /access denied|you don't have permission|request unsuccessful|too many requests|error 1020|sorry, you have been blocked|pardon our interruption|403 forbidden|reference #[0-9a-f.]+/.test(head)) return true;",
+    "const challengeRx = /verifying your connection|verifying you are human|verify you are human|verify your session|just a moment|performing security verification|security verification|checking your browser|checking if the site connection is secure|needs to review the security|attention required|are you a robot|enable javascript and cookies|one more step|please wait\\.\\.\\./;",
     "if (challengeRx.test(title) || challengeRx.test(head)) return false;",
-    "if (hasFrame && t.length < 1500) return false;",
+    "if (hasAutoFrame && t.length < 1500) return false;",
     "return t.length >= 200;",
     "})()"
 );
+
+/// Caller + learned-memory hints that tune wait windows and reload eligibility
+/// for one Tier-2 render without weakening stealth.
+#[derive(Debug, Clone, Copy)]
+pub struct RenderHint {
+    /// True when Tier 1 or host memory indicates an active bot challenge
+    /// (Cloudflare/Turnstile/DataDome) rather than an unhydrated SPA shell.
+    pub is_challenge: bool,
+    /// Learned Pass-1 wait ceiling from prior clears on this host, if known.
+    pub wait_secs_override: Option<u64>,
+    /// False when prior renders proved a Pass-2 reload never clears this host.
+    pub allow_reload: bool,
+}
+
+impl Default for RenderHint {
+    fn default() -> Self {
+        Self {
+            is_challenge: true,
+            wait_secs_override: None,
+            allow_reload: true,
+        }
+    }
+}
 
 /// What one render produced.
 #[derive(Debug)]
@@ -67,6 +94,12 @@ pub struct Rendered {
     pub read_chars: usize,
     /// Wall-clock for the whole command.
     pub elapsed: Duration,
+    /// Wall-clock spent in Pass 1 (initial navigate + wait + read).
+    pub pass1_ms: u64,
+    /// Wall-clock spent in Pass 2 reload (0 when Pass 1 was final).
+    pub pass2_ms: u64,
+    /// Whether Pass 2 reload ran during this render.
+    pub reloaded: bool,
     /// Which lane served it.
     pub lane: usize,
     /// The lane paid a start for this render.
@@ -103,11 +136,26 @@ const SNAPSHOT_JS: &str = "JSON.stringify({url:location.href,status:(performance
 /// already sitting on `url` (where Bladebro would short-circuit `navigate` with
 /// `already here`).
 pub fn plan(url: &str, page_budget: Duration, force_reload: bool) -> String {
-    // Bladebro's own `navigate` already handles load settle and native stealth
-    // checks; this wait gives auto-clearing Cloudflare/Turnstile/JS challenges
-    // up to 10s when budget allows, while real pages and terminal hard blocks
-    // exit in 0 ms via READY.
-    let seconds = page_budget.as_secs().clamp(4, 10);
+    plan_with_hint(url, page_budget, force_reload, RenderHint::default())
+}
+
+/// Hint-aware Pass-1 render plan: sizes the post-navigate JS wait tightly to
+/// challenge vs SPA shell vs learned host timing so real pages and terminal
+/// blocks exit in 0 ms via `READY` and challenges never stall unnecessarily.
+pub fn plan_with_hint(
+    url: &str,
+    page_budget: Duration,
+    force_reload: bool,
+    hint: RenderHint,
+) -> String {
+    let budget_secs = page_budget.as_secs().max(3);
+    let seconds = if let Some(learned) = hint.wait_secs_override {
+        learned.clamp(3, 8).min(budget_secs)
+    } else if hint.is_challenge {
+        budget_secs.clamp(4, 7)
+    } else {
+        budget_secs.clamp(3, 5)
+    };
     let mut steps = Vec::with_capacity(if force_reload { 5 } else { 4 });
     if force_reload {
         steps.push(serde_json::json!({
@@ -144,20 +192,14 @@ pub fn plan(url: &str, page_budget: Duration, force_reload: bool) -> String {
 /// One-shot reload plan on the same warm lane (keeping any clearance cookies
 /// minted during pass 1) for transient JS/Turnstile challenges that clear after
 /// a single reload. Never clicks, types, scrolls, or solves.
+///
+/// Omits any fixed network-idle wait (which stalled 5s on analytics/challenge
+/// pings) and polls `READY` with a tight 3–5s cap: if clearance cookies were
+/// minted on pass 1, the reloaded document lands in 1–3s.
 pub fn reload_plan(page_budget: Duration) -> String {
-    let seconds = page_budget.as_secs().clamp(4, 9);
-    let net_wait = (seconds / 2).clamp(3, 5);
+    let seconds = page_budget.as_secs().clamp(3, 5);
     let steps = vec![
         serde_json::json!({ "action": "reload", "slim": true }),
-        // Wait for network idle first so Cloudflare managed JS / Turnstile
-        // challenge redirects and subresource tokens finish settling.
-        serde_json::json!({
-            "action": "wait",
-            "condition": "network",
-            "timeout": net_wait,
-            "optional": true,
-            "slim": true,
-        }),
         serde_json::json!({
             "action": "wait",
             "condition": "js",
@@ -179,8 +221,20 @@ pub fn reload_plan(page_budget: Duration) -> String {
 /// Whether a first-pass render landed on a transient challenge interstitial
 /// that a single browser reload on the same lane can clear (e.g. Cloudflare /
 /// Turnstile / JS challenge), rather than a terminal refusal (404/410/429/5xx,
-/// hard Access Denied, or login redirect).
+/// hard Access Denied, login redirect, or a host whose learned memory already
+/// proved reloading never helps).
 pub fn should_reload_challenge(rendered: &Rendered, requested_url: &str) -> bool {
+    should_reload_challenge_with_hint(rendered, requested_url, RenderHint::default())
+}
+
+pub fn should_reload_challenge_with_hint(
+    rendered: &Rendered,
+    requested_url: &str,
+    hint: RenderHint,
+) -> bool {
+    if !hint.allow_reload {
+        return false;
+    }
     if rendered
         .http_status
         .is_some_and(|s| matches!(s, 404 | 410 | 429) || s >= 500)
@@ -203,9 +257,14 @@ pub fn should_reload_challenge(rendered: &Rendered, requested_url: &str) -> bool
         let v = vendor.to_ascii_lowercase();
         if matches!(
             v.as_str(),
-            "cloudflare" | "turnstile" | "js-challenge" | "datadome" | "perimeterx" | "unknown"
+            "cloudflare" | "turnstile" | "js-challenge" | "unknown"
         ) {
             return true;
+        }
+        // DataDome / PerimeterX hard 403 interstitials never clear from a blind reload
+        // after pass 1 already waited on them.
+        if matches!(v.as_str(), "datadome" | "perimeterx") {
+            return false;
         }
     }
     rendered.read_chars < 1500
@@ -354,6 +413,9 @@ pub async fn read(text: &str) -> Result<Rendered, String> {
         http_status,
         read_chars,
         elapsed: Duration::ZERO,
+        pass1_ms: 0,
+        pass2_ms: 0,
+        reloaded: false,
         lane: 0,
         cold: false,
         url: String::new(),
@@ -451,24 +513,47 @@ mod tests {
             "a short page must not stop the run"
         );
         assert_eq!(
-            steps[1]["timeout"], 10,
-            "the wait gives auto-clearing JS/Turnstile challenges up to 10s when budget allows"
+            steps[1]["timeout"], 7,
+            "the default challenge wait gives auto-clearing JS/Turnstile checks up to 7s after navigate"
         );
         assert_eq!(steps[2]["action"], "see");
         assert_eq!(steps[2]["mode"], "content");
         assert_eq!(steps[3]["action"], "eval");
         assert!(steps[3]["js"].as_str().unwrap().contains("outerHTML"));
 
-        let reload_plan: Value = serde_json::from_str(&super::plan(
+        // Non-challenge SPA shells cap wait tighter (5s max).
+        let spa_plan: Value = serde_json::from_str(&plan_with_hint(
+            "https://a.test/spa",
+            page_budget(Duration::from_secs(40)),
+            false,
+            RenderHint {
+                is_challenge: false,
+                wait_secs_override: None,
+                allow_reload: false,
+            },
+        ))
+        .unwrap();
+        assert_eq!(spa_plan[1]["timeout"], 5);
+
+        // Reload plan drops the dead 5s network-idle wait and caps JS READY wait to 5s.
+        let retry_steps: Value =
+            serde_json::from_str(&reload_plan(Duration::from_secs(20))).unwrap();
+        let retry_arr = retry_steps.as_array().unwrap();
+        assert_eq!(retry_arr.len(), 4);
+        assert_eq!(retry_arr[0]["action"], "reload");
+        assert_eq!(retry_arr[1]["condition"], "js");
+        assert_eq!(retry_arr[1]["timeout"], 5);
+
+        let force_plan: Value = serde_json::from_str(&super::plan(
             "https://a.test/x",
             page_budget(Duration::from_secs(40)),
             true,
         ))
         .unwrap();
-        let reload_steps = reload_plan.as_array().unwrap();
-        assert_eq!(reload_steps.len(), 5);
-        assert_eq!(reload_steps[0]["url"], "about:blank");
-        assert_eq!(reload_steps[1]["url"], "https://a.test/x");
+        let force_steps = force_plan.as_array().unwrap();
+        assert_eq!(force_steps.len(), 5);
+        assert_eq!(force_steps[0]["url"], "about:blank");
+        assert_eq!(force_steps[1]["url"], "https://a.test/x");
     }
 
     #[test]
@@ -625,6 +710,9 @@ mod tests {
             http_status: Some(403),
             read_chars: 260,
             elapsed: Duration::ZERO,
+            pass1_ms: 0,
+            pass2_ms: 0,
+            reloaded: false,
             lane: 0,
             cold: false,
             url: "https://lviv.energy-ua.info/grupa/5-1".into(),
@@ -636,8 +724,41 @@ mod tests {
             &cf,
             "https://lviv.energy-ua.info/grupa/5-1"
         ));
+        // Learned no-reload hint suppresses pointless Pass-2 reload.
+        assert!(!should_reload_challenge_with_hint(
+            &cf,
+            "https://lviv.energy-ua.info/grupa/5-1",
+            RenderHint {
+                allow_reload: false,
+                ..RenderHint::default()
+            }
+        ));
 
-        // Negative: 429 rate limit or hard Access Denied must NOT reload.
+        // Negative: 429 rate limit or DataDome hard block must NOT reload.
+        let dd = Rendered {
+            walled: Some("datadome".into()),
+            ..Rendered {
+                html: cf.html.clone(),
+                final_url: cf.final_url.clone(),
+                walled: None,
+                http_status: cf.http_status,
+                read_chars: cf.read_chars,
+                elapsed: cf.elapsed,
+                pass1_ms: 0,
+                pass2_ms: 0,
+                reloaded: false,
+                lane: 0,
+                cold: false,
+                url: cf.url.clone(),
+                transcript: Vec::new(),
+                cookies: Vec::new(),
+                harvest_note: String::new(),
+            }
+        };
+        assert!(!should_reload_challenge(
+            &dd,
+            "https://lviv.energy-ua.info/grupa/5-1"
+        ));
         let rate = Rendered {
             http_status: Some(429),
             ..cf

@@ -74,8 +74,8 @@ impl Daemon {
             Arc::clone(&state),
         );
 
-        let searcher = Arc::new(Searcher::new_shared(
-            Fetcher::new(profile.clone())?.with_egress(std::sync::Arc::clone(&egress)),
+        let searcher = Arc::new(Searcher::new_with_shared_fetcher(
+            Arc::clone(&fetcher),
             egress,
         ));
         let preflight_task = searcher.preflight();

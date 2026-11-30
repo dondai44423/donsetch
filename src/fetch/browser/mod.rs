@@ -174,6 +174,19 @@ impl Tier2 {
     /// Render `url` in a leased lane. Bounded by `budget`; a lane that does not
     /// answer inside it is killed and reported, never left running.
     pub async fn render(&self, url: &str, budget: Duration) -> Result<Rendered, String> {
+        self.render_with_hint(url, budget, render::RenderHint::default())
+            .await
+    }
+
+    /// Render `url` with caller + learned-host hints (adaptive wait window,
+    /// reload eligibility, per-call retry ceiling, and post-render tab parking
+    /// to reclaim renderer RAM while keeping Chrome 100% warm).
+    pub async fn render_with_hint(
+        &self,
+        url: &str,
+        budget: Duration,
+        hint: render::RenderHint,
+    ) -> Result<Rendered, String> {
         let started = Instant::now();
         let Ok(lease) = tokio::time::timeout(budget, self.pool.lease()).await else {
             return Err("caller deadline exhausted waiting for a free browser lane".into());
@@ -216,7 +229,7 @@ impl Tier2 {
         let remaining = budget.saturating_sub(started.elapsed());
         if remaining < Duration::from_secs(2) {
             if let Some(sensor) = sensor {
-                let _ = sensor.finish(Vec::new()).await;
+                let _ = sensor.finish(Vec::new(), false).await;
             }
             return Err(format!(
                 "caller deadline left {}ms after lane{} start",
@@ -233,11 +246,12 @@ impl Tier2 {
                 .trim_end_matches('/')
                 == norm_req
         });
-        let plan = render::plan(url, page, force_reload);
+        let plan = render::plan_with_hint(url, page, force_reload, hint);
         // The command must not outlive the caller's deadline: a lane that cannot
         // start inside the budget is a wall reported on time, not a read that
         // arrives after the caller stopped waiting.
         let ceiling = remaining.max(Duration::from_millis(500));
+        let pass1_started = Instant::now();
         let raw = match self
             .pool
             .run_with_stdin(
@@ -254,66 +268,89 @@ impl Tier2 {
                 // fresh navigation instead of hitting Bladebro's `already here`.
                 self.pool.set_last_url(lease.id(), None);
                 if let Some(sensor) = sensor {
-                    let _ = sensor.finish(Vec::new()).await;
+                    let _ = sensor.finish(Vec::new(), true).await;
                 }
                 return Err(error);
             }
         };
+        let pass1_ms = pass1_started.elapsed().as_millis() as u64;
         let text = String::from_utf8_lossy(&raw).into_owned();
         let mut rendered = match render::read(&text).await {
             Ok(r) => r,
             Err(error) => {
                 self.pool.set_last_url(lease.id(), None);
                 if let Some(sensor) = sensor {
-                    let _ = sensor.finish(Vec::new()).await;
+                    let _ = sensor.finish(Vec::new(), true).await;
                 }
                 return Err(error);
             }
         };
-        // G2: if pass 1 landed on a transient JS/Turnstile challenge and enough
-        // budget remains, do ONE reload on the same warm lane (preserving any
-        // clearance cookies minted on pass 1, never clicking/typing/solving).
-        let post_pass1_left = budget.saturating_sub(started.elapsed());
-        if post_pass1_left >= Duration::from_secs(7)
-            && render::should_reload_challenge(&rendered, url)
+        rendered.pass1_ms = pass1_ms;
+
+        // Per-call retry budget: if pass 1 landed on a transient JS/Turnstile
+        // challenge and both the caller budget and per-call retry ceiling allow
+        // it, run ONE tight reload on the same warm lane (keeping any clearance
+        // cookies minted on pass 1, never clicking/typing/solving).
+        let elapsed_after_p1 = started.elapsed();
+        let post_pass1_left = budget.saturating_sub(elapsed_after_p1);
+        let retry_elapsed_ceiling = Duration::from_secs(if cold { 20 } else { 16 });
+        if post_pass1_left >= Duration::from_secs(4)
+            && elapsed_after_p1 <= retry_elapsed_ceiling
+            && render::should_reload_challenge_with_hint(&rendered, url, hint)
         {
-            let retry_plan = render::reload_plan(render::page_budget(post_pass1_left));
+            let pass2_started = Instant::now();
+            let pass2_ceiling = post_pass1_left.min(Duration::from_secs(9));
+            let retry_plan = render::reload_plan(render::page_budget(pass2_ceiling));
+            rendered.reloaded = true;
             if let Ok(retry_raw) = self
                 .pool
                 .run_with_stdin(
                     &lease,
                     &["run", "-", "--json"],
                     Some(retry_plan.as_bytes()),
-                    post_pass1_left,
+                    pass2_ceiling,
                 )
                 .await
             {
+                let pass2_ms = pass2_started.elapsed().as_millis() as u64;
                 let retry_text = String::from_utf8_lossy(&retry_raw);
-                if let Ok(retried) = render::read(&retry_text).await
+                if let Ok(mut retried) = render::read(&retry_text).await
                     && (retried.read_chars > rendered.read_chars
                         || (retried.walled.is_none() && rendered.walled.is_some()))
                 {
+                    retried.pass1_ms = pass1_ms;
+                    retried.pass2_ms = pass2_ms;
+                    retried.reloaded = true;
                     rendered = retried;
+                } else {
+                    rendered.pass2_ms = pass2_ms;
                 }
+            } else {
+                rendered.pass2_ms = pass2_started.elapsed().as_millis() as u64;
             }
         }
+
         let landed = rendered
             .final_url
             .clone()
             .unwrap_or_else(|| url.to_string());
-        self.pool.set_last_url(lease.id(), Some(landed.clone()));
         rendered.elapsed = started.elapsed();
         rendered.lane = lease.id();
         rendered.cold = cold;
         rendered.url = url.to_string();
         let mut cookies_captured = false;
+        let mut tab_parked = false;
         if let Some(sensor) = sensor {
             let mut cookie_urls = vec![url.to_string()];
             if landed != url {
                 cookie_urls.push(landed.clone());
             }
-            let captured = sensor.finish(cookie_urls).await;
+            // Read cookies first on the open CDP socket, then park the warm tab
+            // back on `about:blank` + GC so the site's DOM/images/JS heap are
+            // freed while Chrome, its profile, cookies, and stealth stay warm.
+            let captured = sensor.finish(cookie_urls, true).await;
             rendered.transcript = captured.entries;
+            tab_parked = captured.tab_parked;
             if captured.cookies_captured {
                 rendered.cookies = captured.cookies;
                 cookies_captured = true;
@@ -341,6 +378,14 @@ impl Tier2 {
                 }
             }
         }
+        if !tab_parked {
+            let _ = cdp::park_lane_tab(&lease.home()).await;
+        }
+        // Keep `landed` in `last_url` even after CDP tab parking: Bladebro's
+        // daemon tracks its own last-navigated URL in memory and would
+        // short-circuit a repeat render of the exact same URL with `already here`
+        // unless `force_reload` resets through Bladebro's own `about:blank` step.
+        self.pool.set_last_url(lease.id(), Some(landed));
         rendered.harvest_note = harvest_note;
         Ok(rendered)
     }

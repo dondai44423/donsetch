@@ -50,6 +50,8 @@ impl PrewarmCache {
     }
 
     pub(super) fn put(&mut self, url: &str, outcome: crate::fetch::client::FetchOutcome) {
+        // Reclaim expired entries first so stale 1.5 MB HTML pages never sit in RAM.
+        self.entries.retain(|_, e| e.at.elapsed() < PREWARM_TTL);
         if outcome.body.len() > PREWARM_BODY_MAX {
             return; // huge pages: extraction is cheap, RAM isn't
         }
@@ -76,6 +78,7 @@ impl PrewarmCache {
     /// One-shot: a served prewarm is consumed : the second
     /// fetch of the same URL goes to the network for freshness.
     pub fn take(&mut self, url: &str) -> Option<PrewarmEntry> {
+        self.entries.retain(|_, e| e.at.elapsed() < PREWARM_TTL);
         let e = self.entries.remove(url)?;
         (e.at.elapsed() < PREWARM_TTL).then_some(e)
     }

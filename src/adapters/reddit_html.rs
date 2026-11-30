@@ -12,7 +12,8 @@
 //! returns `None` on anything unrecognized : generic DonSift stays
 //! the fallback.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 
 use scraper::{ElementRef, Html, Selector};
 
@@ -24,6 +25,15 @@ const MAX_ITEMS: usize = 40;
 /// so expanded multi-page threads (#489) render all fetched comments before
 /// caller pagination applies).
 const MAX_HTML_COMMENTS: usize = 1000;
+
+static SEL_POST: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("shreddit-post").expect("valid selector"));
+static SEL_TITLE: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("h1[slot='title']").expect("valid selector"));
+static SEL_BODY: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("[slot='text-body']").expect("valid selector"));
+static SEL_COMMENT: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("shreddit-comment").expect("valid selector"));
 
 pub fn extract(html: &str, url: &str, opts: &ExtractOptions) -> Option<Extracted> {
     let u = url::Url::parse(url).ok()?;
@@ -114,7 +124,6 @@ fn render_thread(
     segs: &[&str],
     html: &str,
 ) -> Option<(String, String, usize, Option<PartialContent>)> {
-    let post_sel = Selector::parse("shreddit-post").ok()?;
     // Prefer the post the URL names (a thread page can carry
     // sidebar/related posts too).
     let want = segs
@@ -123,16 +132,15 @@ fn render_thread(
         .and_then(|i| segs.get(i + 1))
         .map(|id| format!("t3_{id}"));
     let post = doc
-        .select(&post_sel)
+        .select(&SEL_POST)
         .find(|p| {
             want.as_deref()
                 .is_some_and(|w| p.value().attr("id") == Some(w))
         })
-        .or_else(|| doc.select(&post_sel).next())?;
+        .or_else(|| doc.select(&SEL_POST).next())?;
 
-    let title_sel = Selector::parse("h1[slot='title']").ok()?;
     let title = post
-        .select(&title_sel)
+        .select(&SEL_TITLE)
         .next()
         .map(text_of)
         .filter(|t| !t.is_empty())
@@ -175,9 +183,8 @@ fn render_thread(
     }
 
     // Body or link, mirroring the `.json` card.
-    let body_sel = Selector::parse("[slot='text-body']").ok()?;
     let body_md = post
-        .select(&body_sel)
+        .select(&SEL_BODY)
         .next()
         .map(|b| {
             inline::markdown(b, "https://www.reddit.com", &link_opts())
@@ -195,13 +202,29 @@ fn render_thread(
         md.push_str(&format!("→ {href}\n\n---\n\n"));
     }
 
+    // Single O(N) pass to index all comments by their nearest `<shreddit-comment>` parent,
+    // preserving document order and avoiding quadratic descendant re-scans.
+    let mut roots: Vec<ElementRef> = Vec::new();
+    let mut children_by_parent: HashMap<ego_tree::NodeId, Vec<ElementRef>> = HashMap::new();
+    for c in doc.select(&SEL_COMMENT) {
+        if let Some(parent) = nearest_comment(&c) {
+            children_by_parent.entry(parent.id()).or_default().push(c);
+        } else {
+            roots.push(c);
+        }
+    }
+
     let mut rendered = 0usize;
     let mut seen_ids: HashSet<String> = HashSet::new();
-    let comment_sel = Selector::parse("shreddit-comment").ok()?;
-    for c in doc.select(&comment_sel).collect::<Vec<_>>() {
-        if nearest_comment(&c).is_none() {
-            render_comment(c, 0, &mut md, &mut rendered, &mut seen_ids);
-        }
+    for root in roots {
+        render_comment(
+            root,
+            0,
+            &children_by_parent,
+            &mut md,
+            &mut rendered,
+            &mut seen_ids,
+        );
     }
     let expansion = super::reddit_thread::parse_report(html);
     let total = usize::try_from(comments_n).ok();
@@ -245,9 +268,10 @@ fn render_thread(
     Some((md, title, rendered, partial))
 }
 
-fn render_comment(
-    el: ElementRef,
+fn render_comment<'a>(
+    el: ElementRef<'a>,
     depth: usize,
+    children_by_parent: &HashMap<ego_tree::NodeId, Vec<ElementRef<'a>>>,
     md: &mut String,
     rendered: &mut usize,
     seen_ids: &mut HashSet<String>,
@@ -293,18 +317,33 @@ fn render_comment(
             "{indent}*(+{n} more replies : deeper thread)*\n\n"
         ));
     }
-    for child in child_comments(el) {
-        render_comment(child, depth + 1, md, rendered, seen_ids);
+    if let Some(children) = children_by_parent.get(&el.id()) {
+        for &child in children {
+            render_comment(child, depth + 1, children_by_parent, md, rendered, seen_ids);
+        }
     }
 }
 
-/// The comment's own body slot (its nested replies carry their own
-/// `[slot='comment']` elements, so scope by the nearest
-/// `shreddit-comment` ancestor).
-fn own_body(el: ElementRef) -> Option<ElementRef> {
-    let sel = Selector::parse("[slot='comment']").ok()?;
-    el.select(&sel)
-        .find(|b| nearest_comment(b).map(|a| a.id()) == Some(el.id()))
+/// The comment's own body slot: walks direct descendants without entering any
+/// nested `<shreddit-comment>` subtree (O(own chrome) instead of O(subtree)).
+fn own_body<'a>(el: ElementRef<'a>) -> Option<ElementRef<'a>> {
+    let mut stack: Vec<ElementRef<'a>> = el
+        .children()
+        .filter_map(ElementRef::wrap)
+        .collect::<Vec<_>>();
+    stack.reverse();
+    while let Some(node) = stack.pop() {
+        if node.value().name() == "shreddit-comment" {
+            continue;
+        }
+        if node.value().attr("slot") == Some("comment") {
+            return Some(node);
+        }
+        let mut kids: Vec<ElementRef<'a>> = node.children().filter_map(ElementRef::wrap).collect();
+        kids.reverse();
+        stack.extend(kids);
+    }
+    None
 }
 
 fn nearest_comment<'a>(el: &ElementRef<'a>) -> Option<ElementRef<'a>> {
@@ -313,20 +352,37 @@ fn nearest_comment<'a>(el: &ElementRef<'a>) -> Option<ElementRef<'a>> {
         .find(|a| a.value().name() == "shreddit-comment")
 }
 
-fn own_more_replies(el: ElementRef) -> Option<i64> {
-    let sel = Selector::parse("faceplate-tracker[noun='more_replies'] faceplate-number").ok()?;
-    el.select(&sel)
-        .find(|t| nearest_comment(t).map(|a| a.id()) == Some(el.id()))
-        .and_then(|t| t.value().attr("number").and_then(|n| n.parse().ok()))
-}
-
-fn child_comments(el: ElementRef) -> Vec<ElementRef> {
-    let Ok(sel) = Selector::parse("shreddit-comment") else {
-        return Vec::new();
-    };
-    el.select(&sel)
-        .filter(|c| nearest_comment(c).map(|a| a.id()) == Some(el.id()))
-        .collect()
+/// Own `faceplate-tracker[noun='more_replies'] faceplate-number` without
+/// descending into nested `<shreddit-comment>` children.
+fn own_more_replies(el: ElementRef<'_>) -> Option<i64> {
+    let mut stack: Vec<(ElementRef<'_>, bool)> = el
+        .children()
+        .filter_map(ElementRef::wrap)
+        .map(|n| (n, false))
+        .collect();
+    stack.reverse();
+    while let Some((node, in_tracker)) = stack.pop() {
+        let name = node.value().name();
+        if name == "shreddit-comment" {
+            continue;
+        }
+        let now_in_tracker = in_tracker
+            || (name == "faceplate-tracker" && node.value().attr("noun") == Some("more_replies"));
+        if now_in_tracker
+            && name == "faceplate-number"
+            && let Some(n) = node.value().attr("number").and_then(|s| s.parse().ok())
+        {
+            return Some(n);
+        }
+        let mut kids: Vec<(ElementRef<'_>, bool)> = node
+            .children()
+            .filter_map(ElementRef::wrap)
+            .map(|c| (c, now_in_tracker))
+            .collect();
+        kids.reverse();
+        stack.extend(kids);
+    }
+    None
 }
 
 // ── Listing ───────────────────────────────────────────────────

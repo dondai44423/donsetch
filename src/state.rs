@@ -1105,14 +1105,60 @@ impl GhostState {
         self.save();
     }
 
+    /// Apex <-> `www.` sibling host name so intelligence learned on
+    /// `reuters.com` is immediately shared with `www.reuters.com` (and vice versa).
+    pub fn sibling_host(host: &str) -> String {
+        let low = host.to_ascii_lowercase();
+        if let Some(apex) = low.strip_prefix("www.") {
+            apex.to_string()
+        } else {
+            format!("www.{low}")
+        }
+    }
+
     /// Tier 2: what this host's browser renders have produced so far. Read by
     /// every escalation decision, so a host whose renders never carried content
-    /// stops costing a browser cycle per read.
+    /// stops costing a browser cycle per read. Falls back to the apex/`www.`
+    /// sibling when `host` has no direct observations yet.
     pub fn browser_memory(&self, host: &str) -> crate::fetch::browser::policy::BrowserMemory {
+        if let Some(profile) = self.profiles.get(host)
+            && (profile.browser.attempts > 0
+                || profile.browser.harvest_rung.is_some()
+                || profile.browser.tightened_until > 0
+                || profile.browser.shell_rescued > 0)
+        {
+            return profile.browser.clone();
+        }
+        let sib = Self::sibling_host(host);
+        if let Some(profile) = self.profiles.get(&sib)
+            && (profile.browser.attempts > 0
+                || profile.browser.harvest_rung.is_some()
+                || profile.browser.tightened_until > 0
+                || profile.browser.shell_rescued > 0)
+        {
+            return profile.browser.clone();
+        }
         self.profiles
             .get(host)
             .map(|profile| profile.browser.clone())
             .unwrap_or_default()
+    }
+
+    /// True when either `host` or its `www.`/apex sibling has an active Tier-1
+    /// wall streak, returning `(wall_failing, last_wall_fail)`.
+    pub fn wall_failure_state(&self, host: &str) -> (bool, u64) {
+        if let Some(p) = self.profiles.get(host)
+            && p.wall_fail_streak > 0
+        {
+            return (true, p.last_wall_fail);
+        }
+        let sib = Self::sibling_host(host);
+        if let Some(p) = self.profiles.get(&sib)
+            && p.wall_fail_streak > 0
+        {
+            return (true, p.last_wall_fail);
+        }
+        (false, 0)
     }
 
     /// Record one completed escalation: what it cost, whether the rendered page
@@ -1151,15 +1197,70 @@ impl GhostState {
         self.save();
     }
 
-    /// Record a render-cache reuse hit for `host`.
+    /// Record Pass-1 timing and whether Pass-2 reload helped or wasted time on
+    /// `host` (and optionally its canonical `www.`/apex redirect sibling).
+    pub fn note_browser_reload_outcome(
+        &mut self,
+        host: &str,
+        canonical_host: Option<&str>,
+        reloaded: bool,
+        ok: bool,
+        pass1_ms: u64,
+        cold: bool,
+    ) {
+        if !route_memory_enabled() || route_memory_readonly() {
+            return;
+        }
+        let profile = self.profiles.entry(host.to_string()).or_default();
+        profile
+            .browser
+            .note_reload_outcome(reloaded, ok, pass1_ms, cold);
+        self.dirty_profiles.insert(host.to_string());
+        if let Some(canon) = canonical_host
+            && !canon.eq_ignore_ascii_case(host)
+            && Self::sibling_host(host).eq_ignore_ascii_case(canon)
+        {
+            let sib_key = canon.to_ascii_lowercase();
+            let sib = self.profiles.entry(sib_key.clone()).or_default();
+            sib.browser
+                .note_reload_outcome(reloaded, ok, pass1_ms, cold);
+            self.dirty_profiles.insert(sib_key);
+        }
+        self.save();
+    }
+
+    /// Record that Tier 2 rescued an HTTP 200 unhydrated SPA shell on `host`.
+    pub fn note_browser_shell_rescue(&mut self, host: &str) {
+        if !route_memory_enabled() || route_memory_readonly() {
+            return;
+        }
+        let stamp = now();
+        let profile = self.profiles.entry(host.to_string()).or_default();
+        profile.browser.note_shell_rescue(stamp);
+        self.dirty_profiles.insert(host.to_string());
+        self.save();
+    }
+
+    /// Record a render-cache reuse hit for `host` (debounces disk flush to at
+    /// most once every 5s so hot cache hits stay sub-millisecond).
     pub fn note_browser_render_reused(&mut self, host: &str) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static LAST_FLUSH: AtomicU64 = AtomicU64::new(0);
         if !route_memory_enabled() || route_memory_readonly() {
             return;
         }
         let profile = self.profiles.entry(host.to_string()).or_default();
         profile.browser.note_render_reused();
         self.dirty_profiles.insert(host.to_string());
-        self.save();
+        let current = now();
+        let prev = LAST_FLUSH.load(Ordering::Relaxed);
+        if current.saturating_sub(prev) >= 5
+            && LAST_FLUSH
+                .compare_exchange(prev, current, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            self.save();
+        }
     }
 
     /// Record that a previously proven harvested rung failed to clear a live

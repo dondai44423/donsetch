@@ -1402,6 +1402,27 @@ async fn fetch_single_inner(
         out = Some(entry.outcome);
     }
 
+    // Recently expanded Reddit thread hit: serves `offset > 0` pagination and
+    // repeat reads inside the 5-minute TTL in milliseconds with zero network
+    // roundtrips and zero Reddit rate-limit spend.
+    if out.is_none()
+        && yt_extracted.is_none()
+        && !since_last
+        && !no_adapter
+        && crate::config::cfg().fetch.adapters
+        && crate::adapters::reddit_thread::is_reddit_thread_url(&url)
+        && let Some((cached_out, rep)) =
+            crate::adapters::reddit_thread::cached_outcome(&url, &call.route)
+    {
+        trace.step(
+            "adapter",
+            "reddit-expand-cache",
+            &format!("hit (spliced={})", rep.spliced),
+            0,
+        );
+        out = Some(cached_out);
+    }
+
     // A render already answered this URL inside its learned per-host window:
     // serve it in microseconds and report its age. `since_last`, sub-hops, PDFs,
     // and proxied reads (which may target a different egress/region) bypass the
@@ -1882,13 +1903,18 @@ async fn fetch_single_inner(
         && crate::config::cfg().fetch.adapters
         && let Some(o) = out.as_mut()
         && matches!(o.verdict, Verdict::ContentOk)
+        && o.alpn != "v5:cache:reddit-expanded"
         && crate::adapters::reddit_thread::is_reddit_thread_url(&o.url)
     {
         let exp_t0 = std::time::Instant::now();
         let lane_proxy = call.route.proxy_for(&o.url).ok().flatten();
-        if let Some(rep) =
-            crate::adapters::reddit_thread::expand_thread(&daemon.fetcher, o, lane_proxy.as_ref())
-                .await
+        if let Some(rep) = crate::adapters::reddit_thread::expand_thread(
+            &daemon.fetcher,
+            o,
+            lane_proxy.as_ref(),
+            !since_last,
+        )
+        .await
         {
             trace.step(
                 "adapter",
@@ -2287,6 +2313,9 @@ async fn fetch_single_inner(
                     final_status = rendered_out.status;
                     final_url = rendered_out.url.clone();
                     final_verdict = "ContentOk".to_string();
+                    if !wall_like && !auth_gate && !e.thin {
+                        daemon.state.lock().await.note_browser_shell_rescue(&host);
+                    }
                     out = Some(rendered_out);
                     final_ex = Some(e);
                     extraction_wall = None;
@@ -2765,7 +2794,18 @@ async fn tier2_escalate(
         return Some((cached_render_outcome(call, cached), Some(age)));
     }
     let remaining_budget = browser_budget();
-    let rendered = match tier.render(url, remaining_budget).await {
+    let is_challenge = matches!(
+        tier1.verdict,
+        crate::detect::walls::Verdict::Challenge(_) | crate::detect::walls::Verdict::Blocked
+    ) || matches!(
+        tier1.class,
+        donsetch_fetch::Class::WallState
+            | donsetch_fetch::Class::WallProgram
+            | donsetch_fetch::Class::WallContract
+            | donsetch_fetch::Class::WallIdentity
+    );
+    let hint = memory.render_hint(is_challenge);
+    let rendered = match tier.render_with_hint(url, remaining_budget, hint).await {
         Ok(rendered) => rendered,
         Err(error) => {
             trace.step("tier2", "render-error", &format!("failed: {error}"), 0);
@@ -2914,11 +2954,7 @@ async fn tier2_first(
     let (profile, local_failing, last_wall_fail) = {
         let state = daemon.state.lock().await;
         let profile = state.browser_memory(host);
-        let (failing, last_wall) = state
-            .profiles
-            .get(host)
-            .map(|p| (p.wall_fail_streak > 0, p.last_wall_fail))
-            .unwrap_or((false, 0));
+        let (failing, last_wall) = state.wall_failure_state(host);
         (profile, failing, last_wall)
     };
     // If we hold proven HTML cookies, OR a mined API contract matching THIS
@@ -2932,12 +2968,17 @@ async fn tier2_first(
     if profile.blocked_by_policy(now_s) {
         return None;
     }
-    if !(profile.ok > 0 && profile.fail_streak == 0 && local_failing) {
+    let learned_shell = profile.is_learned_shell_host(now_s, TIER2_FIRST_RECHECK_SECS);
+    if !(profile.ok > 0 && profile.fail_streak == 0 && (local_failing || learned_shell)) {
         return None;
     }
     // Natural graduation: if the last local wall observation is older than 6 h,
     // let tier 1 try once so a site that dropped its wall graduates back to plain HTTP.
-    if last_wall_fail > 0 && now_s.saturating_sub(last_wall_fail) >= TIER2_FIRST_RECHECK_SECS {
+    if local_failing
+        && !learned_shell
+        && last_wall_fail > 0
+        && now_s.saturating_sub(last_wall_fail) >= TIER2_FIRST_RECHECK_SECS
+    {
         trace.step(
             "tier2",
             "recheck",
@@ -2970,11 +3011,16 @@ async fn tier2_first(
     trace.step(
         "tier2",
         "first",
-        "learned: local reads wall here, a render works",
+        if learned_shell && !local_failing {
+            "learned: local reads return unhydrated shell here, a render works"
+        } else {
+            "learned: local reads wall here, a render works"
+        },
         0,
     );
     let remaining_budget = browser_budget();
-    let rendered = match tier.render(url, remaining_budget).await {
+    let hint = profile.render_hint(local_failing);
+    let rendered = match tier.render_with_hint(url, remaining_budget, hint).await {
         Ok(rendered) => rendered,
         Err(error) => {
             trace.step("tier2", "render-error", &format!("failed: {error}"), 0);
@@ -3012,11 +3058,19 @@ async fn finish_render(
         .as_deref()
         .map(|vendor| format!(", blocked: {vendor}"))
         .unwrap_or_default();
+    let reload_note = if rendered.reloaded {
+        format!(
+            ", pass1 {}ms + reload {}ms",
+            rendered.pass1_ms, rendered.pass2_ms
+        )
+    } else {
+        String::new()
+    };
     trace.step(
         "tier2",
         "render",
         &format!(
-            "lane{} {} {} bytes, lane read {} chars{status_note}{wall_note}",
+            "lane{} {} {} bytes, lane read {} chars{status_note}{wall_note}{reload_note}",
             rendered.lane,
             if rendered.cold { "cold" } else { "warm" },
             rendered.html.len(),
@@ -3039,6 +3093,9 @@ async fn finish_render(
     let ceiling = crate::config::cfg().browser.render_ttl_secs;
     let url_hash = crate::fetch::browser::store::url_hash(url);
     let prev_obs = crate::fetch::browser::store::previous_observation(url);
+    let canonical_host = url::Url::parse(&judge_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
     let effective_ttl = if judged.login_redirected {
         // Redirecting to a sign-in endpoint is neither content nor a browser failure:
         // skip cache, skip harvest, and let the caller's login_redirected gate return AuthWall.
@@ -3056,6 +3113,30 @@ async fn finish_render(
             prev_obs,
             ceiling,
         );
+        state.note_browser_reload_outcome(
+            host,
+            canonical_host.as_deref(),
+            rendered.reloaded,
+            judged.ok,
+            rendered.pass1_ms,
+            rendered.cold,
+        );
+        if let Some(ref canon) = canonical_host
+            && !canon.eq_ignore_ascii_case(host)
+            && crate::state::GhostState::sibling_host(host).eq_ignore_ascii_case(canon)
+        {
+            state.note_browser_render(
+                canon,
+                judged.ok,
+                ms,
+                rendered.walled.as_deref(),
+                rendered.http_status,
+                url_hash,
+                judged.text_hash,
+                prev_obs,
+                ceiling,
+            );
+        }
         state.browser_memory(host).effective_render_ttl(ceiling)
     };
     // A render that produced no content (blocked, 429, empty, or extractor wall)

@@ -1632,11 +1632,24 @@ impl Worker {
         {
             self.wires.clear();
         } else {
-            // Do not accumulate unbounded per-host private-allowed wires across
-            // distinct test/local hosts; shared public-only wires stay pooled.
+            // Do not accumulate unbounded per-host private-allowed wires or
+            // excess proxy/identity wires across long-lived MCP sessions;
+            // keep direct public-only wires warm up to a bounded cap.
             if matches!(prev_guard, WireGuardKey::PrivateHost(_)) {
                 self.wires
                     .retain(|(_, _, k), _| !matches!(k, WireGuardKey::PrivateHost(_)));
+            }
+            const MAX_WORKER_WIRES: usize = 8;
+            if self.wires.len() > MAX_WORKER_WIRES {
+                // Drop proxied wires first, then trim remaining entries to cap.
+                self.wires.retain(|(_, proxy, _), _| proxy.is_none());
+                while self.wires.len() > MAX_WORKER_WIRES {
+                    if let Some(first_key) = self.wires.keys().next().cloned() {
+                        self.wires.remove(&first_key);
+                    } else {
+                        break;
+                    }
+                }
             }
             // `wire` sets the policy of the request that uses a wire before
             // every use, so the default left here is never applied.
@@ -2943,7 +2956,19 @@ impl Worker {
                     | Class::WallProgram
                     | Class::WallInteraction
             );
+            // Active Cloudflare managed challenges (`cf-mitigated: challenge`)
+            // hand back `__cf_bm` / `_cfuvid` telemetry cookies that never clear
+            // the challenge by themselves (only `cf_clearance` does); retrying
+            // the same identity without `cf_clearance` burns a full RTT per class.
+            let is_cf_mitigated = response.headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("cf-mitigated")
+                    && v.to_ascii_lowercase().contains("challenge")
+            });
+            let set_cf_clearance = cookies
+                .iter()
+                .any(|c| c.name.eq_ignore_ascii_case("cf_clearance") && !c.value.is_empty());
             let will_cookie_retry = cookie_retryable
+                && !(is_cf_mitigated && !set_cf_clearance)
                 && !stateless_redirect
                 && cookie_retried.len() < 2
                 && !cookie_retried.contains(identity.name)

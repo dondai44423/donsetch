@@ -66,12 +66,23 @@ pub async fn judge(rendered: &Rendered, url: &str) -> Judgement {
             text_hash: None,
         };
     }
-    let login_redirected = crate::detect::substance::login_redirect(&rendered.url, url);
+    let login_redirected = crate::detect::substance::login_redirect(&rendered.url, url)
+        || crate::detect::walls::auth_shell(rendered.html.as_bytes());
     if login_redirected {
         return Judgement {
             ok: true,
             cacheable: false,
             login_redirected: true,
+            text_hash: None,
+        };
+    }
+    // Never accept or cache transient outage / error / cookie-gate pages that
+    // returned HTTP 200 with short visible error text.
+    if is_transient_error_dom(&rendered.html, rendered.read_chars) {
+        return Judgement {
+            ok: false,
+            cacheable: false,
+            login_redirected: false,
             text_hash: None,
         };
     }
@@ -93,7 +104,10 @@ pub async fn judge(rendered: &Rendered, url: &str) -> Judgement {
             .await
         {
             Ok(extracted) => {
-                cacheable = true;
+                // Guard against caching transient thin shells or soft-404 pages
+                // under a content URL for 15 minutes.
+                let soft_bad = extracted.thin && rendered.read_chars < 120;
+                cacheable = !soft_bad;
                 text_hash = content_hash(&extracted.markdown);
                 false
             }
@@ -107,6 +121,28 @@ pub async fn judge(rendered: &Rendered, url: &str) -> Judgement {
         login_redirected: false,
         text_hash: ok.then_some(text_hash).flatten(),
     }
+}
+
+/// Detect short HTTP-200 error/outage/cookie-gate interstitials that must never
+/// be accepted as good content or cached in the render store.
+fn is_transient_error_dom(html: &str, read_chars: usize) -> bool {
+    if read_chars >= 600 {
+        return false;
+    }
+    let sample = &html[..html.len().min(16 * 1024)];
+    let low = sample.to_ascii_lowercase();
+    const PATTERNS: &[&str] = &[
+        "this page is currently unavailable",
+        "temporarily unavailable",
+        "something went wrong on our end",
+        "please enable cookies",
+        "cookies must be enabled",
+        "502 bad gateway",
+        "503 service unavailable",
+        "504 gateway time-out",
+        "access to this page has been denied",
+    ];
+    PATTERNS.iter().any(|p| low.contains(p))
 }
 
 #[cfg(test)]
@@ -130,6 +166,9 @@ mod tests {
             http_status: None,
             read_chars,
             elapsed: Duration::ZERO,
+            pass1_ms: 0,
+            pass2_ms: 0,
+            reloaded: false,
             lane: 0,
             url: "https://a.test/x".into(),
             transcript: Vec::new(),
@@ -243,5 +282,33 @@ mod tests {
             assert!(!judged.ok, "HTTP {status} must never pass judge as ok");
             assert!(!judged.cacheable, "HTTP {status} must never be cached");
         }
+    }
+
+    #[test]
+    fn transient_http_200_outage_and_cookie_gate_pages_are_never_cached() {
+        let outage = rendered(
+            "<html><body><main><h1>Oops</h1><p>This page is currently unavailable. Please try again later.</p></main></body></html>",
+            68,
+            None,
+        );
+        let judged = block_on(judge(&outage, "https://shop.test/item/1"));
+        assert!(!judged.ok, "transient 200 outage page must not pass as ok");
+        assert!(
+            !judged.cacheable,
+            "transient 200 outage page must not be cached"
+        );
+
+        // Negative: a long real article mentioning "temporarily unavailable" in prose passes!
+        let article = rendered(
+            &format!(
+                "<html><body><article><h1>Status Report</h1><p>Yesterday the API was temporarily unavailable during maintenance. {}</p></article></body></html>",
+                "Detailed postmortem notes and metrics for engineering teams. ".repeat(15)
+            ),
+            950,
+            None,
+        );
+        let ok_judged = block_on(judge(&article, "https://blog.test/postmortem"));
+        assert!(ok_judged.ok, "long real article must not false-positive");
+        assert!(ok_judged.cacheable);
     }
 }

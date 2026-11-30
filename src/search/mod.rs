@@ -607,7 +607,7 @@ fn early_consensus_enough(
 }
 
 pub struct Searcher {
-    fetcher: Fetcher,
+    fetcher: Arc<Fetcher>,
     lane_cache: Mutex<lane_cache::LaneCache>,
     last_requests: std::sync::atomic::AtomicUsize,
     /// Shared with crawl + fetch (v4 A2): one health world for
@@ -778,8 +778,18 @@ impl Searcher {
         Self::new_shared(fetcher, std::sync::Arc::new(pool))
     }
 
-    /// Share one process-wide pool (daemon path).
+    /// Share one process-wide pool (CLI path).
     pub fn new_shared(fetcher: Fetcher, pool: std::sync::Arc<EgressPool>) -> Self {
+        Self::new_with_shared_fetcher(Arc::new(fetcher), pool)
+    }
+
+    /// Share both the process-wide `Fetcher` (connection pools, TLS state,
+    /// `donsetch_fetch::Session`) and `EgressPool` across daemon subsystems so
+    /// search, crawl, and fetch never duplicate worker pools or runtimes.
+    pub fn new_with_shared_fetcher(
+        fetcher: Arc<Fetcher>,
+        pool: std::sync::Arc<EgressPool>,
+    ) -> Self {
         let (trust, trust_intent, failures) = load_health_disk();
         Self {
             fetcher,

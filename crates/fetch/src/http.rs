@@ -752,8 +752,11 @@ impl Wire {
             // Keep the peer chain on the response: the compromised-CA list is
             // checked after the handshake because wreq exposes no verify hook.
             .tls_info(true)
-            // One identity, one pool: connections are reused inside a process.
-            .pool_max_idle_per_host(4);
+            // One identity, one pool: HTTP/2 multiplexes streams per host, so 2
+            // idle connections per host with a 45s idle timeout keep hot origins
+            // instant while reclaiming idle TLS/socket buffers promptly.
+            .pool_max_idle_per_host(2)
+            .pool_idle_timeout(Duration::from_secs(45));
         if let Some(roots) = trust_roots() {
             builder = builder.tls_cert_store(roots);
         }

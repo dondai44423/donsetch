@@ -16,7 +16,7 @@
 //! a retry), skips expansion when no session cookie is present, and refuses to
 //! splice login-step or challenge responses.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -34,11 +34,19 @@ const HARD_BUDGET: Duration = Duration::from_secs(30);
 const CALLER_HEADROOM: Duration = Duration::from_secs(2);
 /// Maximum continuation requests per thread read.
 const MAX_REQUESTS: usize = 80;
+/// Maximum independent continuation requests dispatched concurrently per wave
+/// over the shared HTTP/2 connection (kept polite to avoid edge stream resets).
+const WAVE_CONCURRENCY: usize = 3;
 /// Requests kept in reserve in Reddit's rate-limit window so a second read
 /// in the same window still gets its initial page.
 const RATE_LIMIT_RESERVE: f64 = 10.0;
-/// Gentle spacing between live sequential continuation requests.
-const LIVE_PACE: Duration = Duration::from_millis(60);
+/// Gentle spacing between concurrent waves on live Reddit hosts.
+const LIVE_WAVE_PACE: Duration = Duration::from_millis(35);
+/// In-memory expanded-thread cache (serves `offset > 0` pagination and repeat
+/// reads inside the TTL in milliseconds with zero extra Reddit requests).
+const EXPANDED_CACHE_CAP: usize = 12;
+const EXPANDED_CACHE_TTL: Duration = Duration::from_secs(300);
+const EXPANDED_CACHE_MAX_BYTES: usize = 6 * 1024 * 1024;
 /// HTML comment prefix carrying the expansion summary into `reddit_html`.
 pub(crate) const REPORT_MARKER_PREFIX: &str = "<!-- donsetch-reddit-expansion:";
 const REPORT_MARKER_SUFFIX: &str = " -->";
@@ -117,6 +125,21 @@ impl RedditRateLedger {
         Ok(())
     }
 
+    /// Maximum concurrent requests that can safely be admitted in one wave
+    /// without dipping into `RATE_LIMIT_RESERVE`.
+    pub(crate) fn allowed_batch(
+        &mut self,
+        max_n: usize,
+        now: Instant,
+    ) -> Result<usize, &'static str> {
+        self.can_spend(now)?;
+        let cap = match self.remaining {
+            Some(rem) => ((rem - RATE_LIMIT_RESERVE).floor() as usize).max(1),
+            None => max_n,
+        };
+        Ok(cap.min(max_n).max(1))
+    }
+
     /// Record headers from an initial page or continuation response.
     /// `count_admitted` is `true` for continuation requests so a missing
     /// `x-ratelimit-remaining` header still decrements the tracked allowance.
@@ -179,6 +202,82 @@ fn rate_ledger() -> &'static Mutex<RedditRateLedger> {
     LEDGER.get_or_init(|| Mutex::new(RedditRateLedger::default()))
 }
 
+struct CachedExpansion {
+    zstd_html: Vec<u8>,
+    report: ExpansionReport,
+    stored_at: Instant,
+}
+
+#[derive(Default)]
+struct ExpandedCache {
+    entries: HashMap<String, CachedExpansion>,
+    total_bytes: usize,
+}
+
+impl ExpandedCache {
+    fn get(&mut self, key: &str) -> Option<(Vec<u8>, ExpansionReport)> {
+        let now = Instant::now();
+        let entry = self.entries.get(key)?;
+        if now.saturating_duration_since(entry.stored_at) > EXPANDED_CACHE_TTL {
+            if let Some(old) = self.entries.remove(key) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.zstd_html.len());
+            }
+            return None;
+        }
+        let html = zstd::stream::decode_all(&entry.zstd_html[..]).ok()?;
+        Some((html, entry.report.clone()))
+    }
+
+    fn put(&mut self, key: String, html: &[u8], report: ExpansionReport) {
+        let Ok(compressed) = zstd::stream::encode_all(html, 1) else {
+            return;
+        };
+        if compressed.len() > EXPANDED_CACHE_MAX_BYTES / 2 {
+            return;
+        }
+        if let Some(old) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.zstd_html.len());
+        }
+        let now = Instant::now();
+        self.entries.retain(|_, v| {
+            let keep = now.saturating_duration_since(v.stored_at) <= EXPANDED_CACHE_TTL;
+            if !keep {
+                self.total_bytes = self.total_bytes.saturating_sub(v.zstd_html.len());
+            }
+            keep
+        });
+        while self.entries.len() >= EXPANDED_CACHE_CAP
+            || self.total_bytes + compressed.len() > EXPANDED_CACHE_MAX_BYTES
+        {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.stored_at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(old) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.zstd_html.len());
+            }
+        }
+        self.total_bytes += compressed.len();
+        self.entries.insert(
+            key,
+            CachedExpansion {
+                zstd_html: compressed,
+                report,
+                stored_at: now,
+            },
+        );
+    }
+}
+
+fn expanded_cache() -> &'static Mutex<ExpandedCache> {
+    static CACHE: OnceLock<Mutex<ExpandedCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(ExpandedCache::default()))
+}
+
 /// Whether `url` is a Reddit thread page (`/r/<sub>/comments/<id>/...`)
 /// eligible for shreddit comment continuation.
 pub(crate) fn is_reddit_thread_url(url: &str) -> bool {
@@ -238,19 +337,99 @@ pub(crate) fn has_session_cookie(
     })
 }
 
+fn thread_cache_key(url: &str, route_id: &str, origin: &str, sub: &str, post_id: &str) -> String {
+    let sort = url::Url::parse(url)
+        .ok()
+        .and_then(|u| {
+            u.query_pairs()
+                .find(|(k, _)| k.eq_ignore_ascii_case("sort"))
+                .map(|(_, v)| v.to_ascii_lowercase())
+        })
+        .unwrap_or_default();
+    format!("{route_id}|{origin}|/r/{sub}/comments/{post_id}/|{sort}")
+}
+
+/// Serve a recently expanded shreddit thread straight from the bounded in-memory
+/// zstd cache (eliminating redundant origin fetches and 40-request re-expansions
+/// during `offset > 0` pagination and repeat reads inside the 5-minute TTL).
+pub(crate) fn cached_outcome(
+    url: &str,
+    route: &crate::egress::request_route::RequestRoute,
+) -> Option<(FetchOutcome, ExpansionReport)> {
+    let (origin, sub, post_id) = parse_thread_coords(url)?;
+    let cache_key = thread_cache_key(url, &route.id(), &origin, &sub, &post_id);
+    let (html, report) = expanded_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&cache_key)?;
+    let outcome = FetchOutcome {
+        route: route.clone(),
+        url: url.to_string(),
+        status: 200,
+        alpn: "v5:cache:reddit-expanded".to_string(),
+        headers: vec![(
+            "content-type".to_string(),
+            "text/html; charset=utf-8".to_string(),
+        )],
+        body: html,
+        redirects: 0,
+        cache: crate::fetch::client::CacheState::Fresh,
+        used_pool: false,
+        verdict: crate::detect::walls::Verdict::ContentOk,
+        elapsed: Duration::ZERO,
+        verified: true,
+        class: donsetch_fetch::Class::Content,
+        gate: false,
+    };
+    Some((outcome, report))
+}
+
 /// Expand a fetched shreddit thread HTML document in place by following its
 /// `more-comments` partials and `"continue this thread"` links.
 pub(crate) async fn expand_thread(
     fetcher: &Fetcher,
     outcome: &mut FetchOutcome,
     proxy: Option<&crate::egress::proxy::Proxy>,
+    allow_cache: bool,
 ) -> Option<ExpansionReport> {
     let (origin, sub, post_id) = parse_thread_coords(&outcome.url)?;
     let host = url::Url::parse(&outcome.url)
         .ok()
         .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
         .unwrap_or_else(|| "www.reddit.com".to_string());
-    expand_thread_with_coords(fetcher, outcome, proxy, origin, sub, post_id, host).await
+    let cache_key = thread_cache_key(&outcome.url, &outcome.route.id(), &origin, &sub, &post_id);
+    if allow_cache
+        && outcome.status == 200
+        && let Some((cached_html, cached_report)) = expanded_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&cache_key)
+    {
+        outcome.body = cached_html;
+        return Some(cached_report);
+    }
+    let report =
+        expand_thread_with_coords(fetcher, outcome, proxy, origin, sub, post_id, host).await?;
+    let cacheable = report.spliced > 0
+        && matches!(
+            report.stop_reason.as_deref(),
+            None | Some("time budget") | Some("request budget")
+        );
+    if allow_cache && cacheable {
+        expanded_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .put(cache_key, &outcome.body, report.clone());
+    }
+    Some(report)
+}
+
+struct PlannedContinuation {
+    span: Range<usize>,
+    url: String,
+    cursor: Option<String>,
+    branch_cid: Option<String>,
+    is_continue: bool,
 }
 
 async fn expand_thread_with_coords(
@@ -275,8 +454,16 @@ async fn expand_thread_with_coords(
         ledger.record_response(outcome.status, &outcome.headers, false, Instant::now());
     }
 
-    let initial_partials = count_unseen_partials(&html_initial, &HashSet::new());
-    let initial_deep = count_unseen_continue_links(&html_initial, &sub, &post_id, &HashSet::new());
+    let mut covered_cids = collect_branch_partial_cids(&html_initial, &origin);
+    let initial_partials = count_unseen_partials(&html_initial, &origin, &HashSet::new());
+    let initial_deep = count_unseen_continue_links(
+        &html_initial,
+        &origin,
+        &sub,
+        &post_id,
+        &HashSet::new(),
+        &covered_cids,
+    );
     if initial_partials == 0 && initial_deep == 0 {
         return None;
     }
@@ -302,54 +489,61 @@ async fn expand_thread_with_coords(
     let started = Instant::now();
     let (soft_deadline, hard_deadline) = compute_deadlines(started);
     let is_loopback = host == "127.0.0.1" || host == "localhost" || host == "::1";
+    let wave_cap = if is_loopback { 1 } else { WAVE_CONCURRENCY };
 
     let mut seen_urls: HashSet<String> = HashSet::new();
     let mut existing_ids: HashSet<String> = collect_comment_ids(&html);
     let mut requests = 0usize;
     let mut spliced = 0usize;
     let mut stop_reason: Option<String> = None;
+    let mut wave_idx = 0usize;
+    let mut consecutive_errors = 0usize;
 
     loop {
-        let next = find_next_partial(&html, &origin, &seen_urls)
-            .map(|(span, url, cursor)| (span, url, cursor, false))
-            .or_else(|| {
-                find_next_continue_link(&html, &origin, &sub, &post_id, &seen_urls)
-                    .map(|(span, url)| (span, url, None, true))
-            });
-        let Some((span, target_url, cursor, is_continue)) = next else {
-            break;
-        };
-
+        let now = Instant::now();
         if requests >= MAX_REQUESTS {
             stop_reason = Some("request budget".to_string());
             break;
         }
-        let now = Instant::now();
         if now >= soft_deadline || now >= hard_deadline {
             stop_reason = Some("time budget".to_string());
             break;
         }
-        {
+        let max_by_budget = (MAX_REQUESTS - requests).min(wave_cap);
+        let batch_limit = {
             let mut ledger = rate_ledger()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Err(reason) = ledger.can_spend(now) {
-                stop_reason = Some(reason.to_string());
-                break;
+            match ledger.allowed_batch(max_by_budget, now) {
+                Ok(n) => n,
+                Err(reason) => {
+                    stop_reason = Some(reason.to_string());
+                    break;
+                }
             }
+        };
+
+        let wave = plan_wave(
+            &html,
+            &origin,
+            &sub,
+            &post_id,
+            &seen_urls,
+            &mut covered_cids,
+            batch_limit,
+        );
+        if wave.is_empty() {
+            break;
         }
 
-        if !is_loopback && requests > 0 {
+        if !is_loopback && wave_idx > 0 {
             let left = hard_deadline.saturating_duration_since(Instant::now());
-            if left <= LIVE_PACE {
+            if left <= LIVE_WAVE_PACE {
                 stop_reason = Some("time budget".to_string());
                 break;
             }
-            tokio::time::sleep(LIVE_PACE).await;
+            tokio::time::sleep(LIVE_WAVE_PACE).await;
         }
-
-        seen_urls.insert(target_url.clone());
-        requests += 1;
 
         let req_timeout = hard_deadline
             .saturating_duration_since(Instant::now())
@@ -359,95 +553,148 @@ async fn expand_thread_with_coords(
             break;
         }
 
-        let (method, class, mut extra_headers) = if is_continue {
-            ("GET", RequestClass::Navigation, Vec::new())
-        } else {
-            (
-                "POST",
-                RequestClass::Fetch,
-                vec![
-                    ("origin".to_string(), origin.clone()),
+        for item in &wave {
+            seen_urls.insert(item.url.clone());
+        }
+        requests += wave.len();
+        wave_idx += 1;
+
+        let futs = wave.into_iter().map(|item| {
+            let origin_ref = &origin;
+            let referer_ref = &referer;
+            async move {
+                let (method, class, mut extra_headers) = if item.is_continue {
+                    ("GET", RequestClass::Navigation, Vec::new())
+                } else {
                     (
-                        "accept".to_string(),
-                        "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-                            .to_string(),
-                    ),
-                ],
-            )
-        };
-        // The partial's hidden `cursor` input is its position in the thread:
-        // `more-comments` reads it from the form body, and a POST without it
-        // is answered with the whole thread page again (every comment a
-        // duplicate), not the next page or branch.
-        let form = cursor.as_deref().map(|cursor| {
-            extra_headers.push((
-                "content-type".to_string(),
-                "application/x-www-form-urlencoded".to_string(),
-            ));
-            format!(
-                "cursor={}",
-                url::form_urlencoded::byte_serialize(cursor.as_bytes()).collect::<String>()
-            )
+                        "POST",
+                        RequestClass::Fetch,
+                        vec![
+                            ("origin".to_string(), origin_ref.clone()),
+                            (
+                                "accept".to_string(),
+                                "text/vnd.reddit.partial+html, text/html;q=0.9".to_string(),
+                            ),
+                        ],
+                    )
+                };
+                // The partial's hidden `cursor` input is its position in the thread:
+                // `more-comments` reads it from the form body, and a POST without it
+                // is answered with the whole thread page again (every comment a
+                // duplicate), not the next page or branch.
+                let form = item.cursor.as_deref().map(|cursor| {
+                    extra_headers.push((
+                        "content-type".to_string(),
+                        "application/x-www-form-urlencoded".to_string(),
+                    ));
+                    format!(
+                        "cursor={}",
+                        url::form_urlencoded::byte_serialize(cursor.as_bytes()).collect::<String>()
+                    )
+                });
+                let reply = fetcher
+                    .fetch_once_method_as(
+                        method,
+                        &item.url,
+                        &extra_headers,
+                        form.as_deref().map(str::as_bytes),
+                        proxy,
+                        true,
+                        Some(referer_ref),
+                        class,
+                        identity,
+                        req_timeout,
+                    )
+                    .await;
+                (item, reply)
+            }
         });
 
-        let reply = match fetcher
-            .fetch_once_method_as(
-                method,
-                &target_url,
-                &extra_headers,
-                form.as_deref().map(str::as_bytes),
-                proxy,
-                true,
-                Some(&referer),
-                class,
-                identity,
-                req_timeout,
-            )
-            .await
-        {
-            Ok(r) => r,
-            Err(_) => {
-                stop_reason = Some("request error".to_string());
-                break;
+        let results = futures_util::future::join_all(futs).await;
+        let mut splices: Vec<(Range<usize>, String)> = Vec::new();
+        let mut spliced_branch_cids: HashSet<String> = HashSet::new();
+        let mut abort = false;
+
+        for (item, reply) in results {
+            let reply = match reply {
+                Ok(r) => {
+                    consecutive_errors = 0;
+                    r
+                }
+                Err(_) => {
+                    consecutive_errors += 1;
+                    // Tolerate isolated transient stream resets on individual
+                    // branches; abort only after 3 consecutive transport errors.
+                    if consecutive_errors >= 3 {
+                        if stop_reason.is_none() {
+                            stop_reason = Some("request error".to_string());
+                        }
+                        abort = true;
+                    }
+                    continue;
+                }
+            };
+            {
+                let mut ledger = rate_ledger()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                ledger.record_response(reply.status, &reply.headers, true, Instant::now());
             }
-        };
-
-        {
-            let mut ledger = rate_ledger()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            ledger.record_response(reply.status, &reply.headers, true, Instant::now());
+            if reply.status == 429 {
+                stop_reason = Some("rate limited (429)".to_string());
+                abort = true;
+                continue;
+            }
+            if matches!(reply.status, 401 | 403) {
+                if stop_reason.is_none() {
+                    stop_reason = Some("login required".to_string());
+                }
+                abort = true;
+                continue;
+            }
+            if !(200..300).contains(&reply.status) {
+                // Skip a dead branch without aborting other valid continuations.
+                continue;
+            }
+            let body_str = String::from_utf8_lossy(&reply.body);
+            if is_login_or_challenge_answer(&body_str, item.is_continue) {
+                if stop_reason.is_none() {
+                    stop_reason = Some("login required".to_string());
+                }
+                abort = true;
+                continue;
+            }
+            if let Some(fragment) =
+                extract_spliceable_comments(&body_str, &mut existing_ids, item.is_continue)
+            {
+                splices.push((item.span, fragment));
+                if let Some(cid) = item.branch_cid {
+                    spliced_branch_cids.insert(cid);
+                }
+                spliced += 1;
+            }
         }
 
-        if reply.status == 429 {
-            stop_reason = Some("rate limited (429)".to_string());
-            break;
-        }
-        if matches!(reply.status, 401 | 403) {
-            stop_reason = Some("login required".to_string());
-            break;
-        }
-        if !(200..300).contains(&reply.status) {
-            // Skip a dead branch without aborting other valid continuations.
-            continue;
-        }
-
-        let body_str = String::from_utf8_lossy(&reply.body);
-        if is_login_or_challenge_answer(&body_str, is_continue) {
-            stop_reason = Some("login required".to_string());
-            break;
-        }
-
-        if let Some(fragment) =
-            extract_spliceable_comments(&body_str, &mut existing_ids, is_continue)
-        {
+        // Apply splices from end to start so byte offsets remain valid across the wave.
+        splices.sort_unstable_by_key(|a| std::cmp::Reverse(a.0.start));
+        for (span, fragment) in splices {
             html.replace_range(span, &fragment);
-            spliced += 1;
+        }
+        if !spliced_branch_cids.is_empty() {
+            strip_redundant_permalink_links(&mut html, &sub, &post_id, &spliced_branch_cids);
+        }
+
+        if abort {
+            break;
         }
     }
 
-    let remaining_partials = count_unseen_partials(&html, &seen_urls);
-    let remaining_deep = count_unseen_continue_links(&html, &sub, &post_id, &seen_urls);
+    // Refresh covered_cids one last time so remaining_deep never counts
+    // fallback `<a slot="more-comments-permalink">` siblings of remaining partials.
+    covered_cids.extend(collect_branch_partial_cids(&html, &origin));
+    let remaining_partials = count_unseen_partials(&html, &origin, &seen_urls);
+    let remaining_deep =
+        count_unseen_continue_links(&html, &origin, &sub, &post_id, &seen_urls, &covered_cids);
     let report = ExpansionReport {
         requests,
         spliced,
@@ -458,6 +705,194 @@ async fn expand_thread_with_coords(
     embed_report(&mut html, &report);
     outcome.body = html.into_bytes();
     Some(report)
+}
+
+/// Plan a wave of up to `limit` non-overlapping unseen continuations:
+/// top-level pagination first, then collapsed reply branches, then deep
+/// `"continue this thread"` links not already covered by a branch partial.
+fn plan_wave(
+    html: &str,
+    origin: &str,
+    sub: &str,
+    post_id: &str,
+    seen: &HashSet<String>,
+    covered_cids: &mut HashSet<String>,
+    limit: usize,
+) -> Vec<PlannedContinuation> {
+    let partials = scan_more_comment_partials(html, origin);
+    let mut top_level_items: Vec<PlannedContinuation> = Vec::new();
+    let mut branch_items: Vec<PlannedContinuation> = Vec::new();
+
+    for (span, url, top_level) in partials {
+        let cursor = partial_cursor(&html[span.clone()]);
+        let branch_cid = if !top_level {
+            cursor.as_deref().and_then(partial_cursor_comment_id)
+        } else {
+            None
+        };
+        if let Some(ref cid) = branch_cid {
+            covered_cids.insert(cid.clone());
+        }
+        if seen.contains(&url) {
+            continue;
+        }
+        let planned = PlannedContinuation {
+            span,
+            url,
+            cursor,
+            branch_cid,
+            is_continue: false,
+        };
+        if top_level {
+            top_level_items.push(planned);
+        } else {
+            branch_items.push(planned);
+        }
+    }
+
+    let mut chosen: Vec<PlannedContinuation> = Vec::with_capacity(limit);
+    let mut chosen_urls: HashSet<String> = HashSet::new();
+    fn push_if_disjoint(
+        chosen: &mut Vec<PlannedContinuation>,
+        chosen_urls: &mut HashSet<String>,
+        limit: usize,
+        item: PlannedContinuation,
+    ) {
+        if chosen.len() >= limit || chosen_urls.contains(&item.url) {
+            return;
+        }
+        let overlaps = chosen.iter().any(|existing| {
+            existing.span.start < item.span.end && item.span.start < existing.span.end
+        });
+        if !overlaps {
+            chosen_urls.insert(item.url.clone());
+            chosen.push(item);
+        }
+    }
+
+    for item in top_level_items {
+        push_if_disjoint(&mut chosen, &mut chosen_urls, limit, item);
+    }
+    for item in branch_items {
+        push_if_disjoint(&mut chosen, &mut chosen_urls, limit, item);
+    }
+    if chosen.len() < limit {
+        for (span, url) in scan_continue_links(html, origin, sub, post_id) {
+            if seen.contains(&url) {
+                continue;
+            }
+            if comment_id_from_continue_url(&url, sub, post_id)
+                .is_some_and(|cid| covered_cids.contains(&cid))
+            {
+                continue;
+            }
+            push_if_disjoint(
+                &mut chosen,
+                &mut chosen_urls,
+                limit,
+                PlannedContinuation {
+                    span,
+                    url,
+                    cursor: None,
+                    branch_cid: None,
+                    is_continue: true,
+                },
+            );
+            if chosen.len() >= limit {
+                break;
+            }
+        }
+    }
+    chosen
+}
+
+/// Extract the parent comment ID (`<cid>` from `t1_<cid>`) encoded inside a
+/// branch partial's base64 `cursor` value (e.g. `commenttree:...::d1:t1_lt20umy`).
+pub(crate) fn partial_cursor_comment_id(cursor: &str) -> Option<String> {
+    let bytes = decode_base64_standard(cursor)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let (_, after) = text.rsplit_once("t1_")?;
+    let cid: String = after
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric())
+        .collect();
+    (!cid.is_empty()).then(|| cid.to_ascii_lowercase())
+}
+
+fn decode_base64_standard(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() / 4 * 3);
+    let mut chunk = 0u32;
+    let mut bits = 0u8;
+    for byte in input.bytes() {
+        let val = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' => break,
+            b'\r' | b'\n' | b' ' | b'\t' => continue,
+            _ => return None,
+        } as u32;
+        chunk = (chunk << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((chunk >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Extract `<cid>` from a `"continue this thread"` URL (`/r/<sub>/comments/<post_id>/comment/<cid>/`).
+fn comment_id_from_continue_url(url: &str, sub: &str, post_id: &str) -> Option<String> {
+    let needle = format!("/r/{sub}/comments/{post_id}/comment/").to_ascii_lowercase();
+    let lower = url.to_ascii_lowercase();
+    let idx = lower.find(&needle)?;
+    let rest = &lower[idx + needle.len()..];
+    let cid: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric())
+        .collect();
+    (!cid.is_empty()).then_some(cid)
+}
+
+fn collect_branch_partial_cids(html: &str, origin: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for (span, _, top_level) in scan_more_comment_partials(html, origin) {
+        if !top_level
+            && let Some(cursor) = partial_cursor(&html[span])
+            && let Some(cid) = partial_cursor_comment_id(&cursor)
+        {
+            out.insert(cid);
+        }
+    }
+    out
+}
+
+/// Remove no-JS `<a slot="more-comments-permalink" href=".../comment/<cid>/...">`
+/// fallback links for branches whose `<faceplate-partial>` was already spliced,
+/// so `reddit_html` does not emit phantom `(+N more replies)` markers above live replies.
+fn strip_redundant_permalink_links(
+    html: &mut String,
+    sub: &str,
+    post_id: &str,
+    spliced_cids: &HashSet<String>,
+) {
+    let mut spans: Vec<Range<usize>> =
+        scan_continue_links(html, "https://www.reddit.com", sub, post_id)
+            .into_iter()
+            .filter(|(span, url)| {
+                html[span.clone()].contains("more-comments-permalink")
+                    && comment_id_from_continue_url(url, sub, post_id)
+                        .is_some_and(|cid| spliced_cids.contains(&cid))
+            })
+            .map(|(span, _)| span)
+            .collect();
+    spans.sort_unstable_by_key(|a| std::cmp::Reverse(a.start));
+    for span in spans {
+        html.replace_range(span, "");
+    }
 }
 
 fn compute_deadlines(started: Instant) -> (Instant, Instant) {
@@ -627,6 +1062,7 @@ pub(crate) fn collect_comment_ids(html: &str) -> HashSet<String> {
 ///
 /// Returns the element's span, the resolved URL, and the value of its hidden
 /// `cursor` input when it has one (the form field the POST must carry).
+#[cfg(test)]
 pub(crate) fn find_next_partial(
     html: &str,
     origin: &str,
@@ -671,9 +1107,9 @@ fn partial_cursor(element: &str) -> Option<String> {
     None
 }
 
-fn count_unseen_partials(html: &str, seen: &HashSet<String>) -> usize {
+fn count_unseen_partials(html: &str, origin: &str, seen: &HashSet<String>) -> usize {
     let mut unique = HashSet::new();
-    for (_, url, _) in scan_more_comment_partials(html, "https://www.reddit.com") {
+    for (_, url, _) in scan_more_comment_partials(html, origin) {
         if !seen.contains(&url) {
             unique.insert(url);
         }
@@ -719,6 +1155,7 @@ fn scan_more_comment_partials(html: &str, origin: &str) -> Vec<(Range<usize>, St
 }
 
 /// Find the next unseen `"continue this thread"` / `"more replies"` link in `html`.
+#[cfg(test)]
 pub(crate) fn find_next_continue_link(
     html: &str,
     origin: &str,
@@ -733,15 +1170,23 @@ pub(crate) fn find_next_continue_link(
 
 fn count_unseen_continue_links(
     html: &str,
+    origin: &str,
     sub: &str,
     post_id: &str,
     seen: &HashSet<String>,
+    covered_cids: &HashSet<String>,
 ) -> usize {
     let mut unique = HashSet::new();
-    for (_, url) in scan_continue_links(html, "https://www.reddit.com", sub, post_id) {
-        if !seen.contains(&url) {
-            unique.insert(url);
+    for (_, url) in scan_continue_links(html, origin, sub, post_id) {
+        if seen.contains(&url) {
+            continue;
         }
+        if comment_id_from_continue_url(&url, sub, post_id)
+            .is_some_and(|cid| covered_cids.contains(&cid))
+        {
+            continue;
+        }
+        unique.insert(url);
     }
     unique.len()
 }
@@ -850,7 +1295,20 @@ fn find_tag_start_ci(haystack: &str, needle_lower: &str) -> Option<usize> {
     if n.is_empty() || h.len() < n.len() {
         return None;
     }
-    for i in 0..=h.len() - n.len() {
+    let first = n[0];
+    let limit = h.len() - n.len();
+    let mut pos = 0usize;
+    while pos <= limit {
+        let rel = if first == b'<' {
+            memchr::memchr(b'<', &h[pos..=limit])?
+        } else {
+            memchr::memchr2(
+                first.to_ascii_lowercase(),
+                first.to_ascii_uppercase(),
+                &h[pos..=limit],
+            )?
+        };
+        let i = pos + rel;
         if h[i..i + n.len()].eq_ignore_ascii_case(n) {
             let ends_name = h
                 .get(i + n.len())
@@ -859,6 +1317,7 @@ fn find_tag_start_ci(haystack: &str, needle_lower: &str) -> Option<usize> {
                 return Some(i);
             }
         }
+        pos = i + 1;
     }
     None
 }
@@ -1482,5 +1941,107 @@ mod tests {
             "partial: {:?}",
             ex.partial.as_ref().map(|p| p.reason.to_string())
         );
+    }
+
+    #[test]
+    fn branch_partial_deduplicates_fallback_permalink_while_keeping_deep_only_links() {
+        // Branch cursor encodes `t1_lt20umy`; top-level cursor encodes `t1_kw6scq8`.
+        // Only the branch cursor suppresses its sibling fallback permalink; the
+        // deep-only link for `kw6scq8` must stay eligible!
+        let branch_cursor = "Y29tbWVudHRyZWU6MjA3ODc2NWIsOjoxOmQxOnQxX2x0MjB1bXk=";
+        let top_cursor = "Y29tbWVudHRyZWU6YjVjMDU3NTcsOjoyOmQxOnQxX2t3NnNjcTg=";
+        assert_eq!(
+            partial_cursor_comment_id(branch_cursor).as_deref(),
+            Some("lt20umy")
+        );
+        assert_eq!(
+            partial_cursor_comment_id(top_cursor).as_deref(),
+            Some("kw6scq8")
+        );
+
+        let html = format!(
+            r#"<html><body>
+            <shreddit-comment thingid="t1_lt20umy" author="a" score="1">
+              <div slot="comment"><p>Hi</p></div>
+              <a href="/r/camping/comments/1ble2u3/comment/lt20umy/?force-legacy-sct=1" slot="more-comments-permalink">1 more reply</a>
+              <faceplate-partial method="post" src="/svc/shreddit/more-comments/camping/t3_1ble2u3?startingDepth=1&amp;commentParentPositions=1">
+                <input type="hidden" name="cursor" value="{branch_cursor}">
+              </faceplate-partial>
+            </shreddit-comment>
+            <shreddit-comment thingid="t1_kw6scq8" author="b" score="2">
+              <div slot="comment"><p>Deep</p></div>
+              <a href="/r/camping/comments/1ble2u3/comment/kw6scq8/?force-legacy-sct=1" slot="more-comments-permalink">1 more reply</a>
+            </shreddit-comment>
+            <faceplate-partial method="post" src="/svc/shreddit/more-comments/camping/t3_1ble2u3?top-level=1&amp;comments-remaining=10">
+              <input type="hidden" name="cursor" value="{top_cursor}">
+            </faceplate-partial>
+            </body></html>"#
+        );
+        let mut covered = HashSet::new();
+        let wave = plan_wave(
+            &html,
+            "https://www.reddit.com",
+            "camping",
+            "1ble2u3",
+            &HashSet::new(),
+            &mut covered,
+            6,
+        );
+        assert_eq!(wave.len(), 3, "top-level + branch + deep-only link");
+        assert!(wave[0].url.contains("top-level=1"), "top-level first");
+        assert!(wave[1].url.contains("startingDepth=1"), "branch second");
+        assert!(
+            wave[2].is_continue && wave[2].url.contains("/comment/kw6scq8/"),
+            "deep-only link kept, fallback permalink for lt20umy skipped: {:?}",
+            wave.iter().map(|w| &w.url).collect::<Vec<_>>()
+        );
+        assert!(covered.contains("lt20umy"));
+        assert!(!covered.contains("kw6scq8"));
+
+        // Stripping redundant fallback permalink removes only spliced branch's link.
+        let mut trimmed = html;
+        let spliced: HashSet<String> = ["lt20umy".to_string()].into_iter().collect();
+        strip_redundant_permalink_links(&mut trimmed, "camping", "1ble2u3", &spliced);
+        assert!(!trimmed.contains("/comment/lt20umy/"));
+        assert!(trimmed.contains("/comment/kw6scq8/"));
+    }
+
+    #[test]
+    fn rate_ledger_allowed_batch_never_dips_below_reserve() {
+        let mut ledger = RedditRateLedger::default();
+        let t0 = Instant::now();
+        ledger.record_response(
+            200,
+            &[("x-ratelimit-remaining".into(), "13.0".into())],
+            false,
+            t0,
+        );
+        // 13 remaining with reserve 10 -> at most 3 concurrent in a wave.
+        assert_eq!(ledger.allowed_batch(6, t0), Ok(3));
+        ledger.record_response(
+            200,
+            &[("x-ratelimit-remaining".into(), "10.0".into())],
+            false,
+            t0,
+        );
+        assert_eq!(ledger.allowed_batch(6, t0), Err("rate limit reserve"));
+    }
+
+    #[test]
+    fn expanded_cache_round_trips_zstd_payload_and_bounds_memory() {
+        let mut cache = ExpandedCache::default();
+        let body = "<shreddit-comment>hello</shreddit-comment>".repeat(50);
+        let report = ExpansionReport {
+            requests: 4,
+            spliced: 4,
+            remaining_partials: 0,
+            remaining_deep: 0,
+            stop_reason: None,
+        };
+        cache.put("direct|r/test/1".into(), body.as_bytes(), report.clone());
+        let (got_body, got_rep) = cache.get("direct|r/test/1").expect("cache hit");
+        assert_eq!(got_body, body.as_bytes());
+        assert_eq!(got_rep, report);
+        assert!(cache.total_bytes < body.len(), "zstd compresses HTML");
     }
 }

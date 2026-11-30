@@ -207,6 +207,20 @@ pub struct Session {
     path: Option<std::path::PathBuf>,
 }
 
+/// Maximum warm idle workers kept pooled per session: keeps warm HTTP/2
+/// connection pools ready for steady traffic while reclaiming burst workers
+/// (and their Tokio runtimes + BoringSSL client contexts) after parallel
+/// searches, batch fetches, or crawls.
+const MAX_IDLE_WORKERS: usize = 4;
+
+fn return_worker(idle: &Mutex<Vec<fetch::Worker>>, worker: fetch::Worker) {
+    let mut pool = lock(idle);
+    if pool.len() < MAX_IDLE_WORKERS {
+        pool.push(worker);
+    }
+    // Excess burst workers drop outside the lock once `worker` goes out of scope.
+}
+
 impl Session {
     /// `persist` keeps state at the default path ([`state::state_path`]): loaded
     /// now, written after every learning call. Otherwise state and page cache
@@ -300,7 +314,7 @@ impl Session {
         if request.learn {
             self.learn(&before, &after);
         }
-        lock(&self.idle).push(worker);
+        return_worker(&self.idle, worker);
         outcome
     }
 
@@ -324,7 +338,7 @@ impl Session {
         if once.cookies {
             self.learn(&before, &after);
         }
-        lock(&self.idle).push(worker);
+        return_worker(&self.idle, worker);
         reply
     }
 

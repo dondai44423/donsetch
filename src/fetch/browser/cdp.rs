@@ -44,6 +44,10 @@ pub struct Captured {
     pub cookies: Vec<StoredCookie>,
     /// True when CDP answered `Network.getCookies` (even if the jar was empty).
     pub cookies_captured: bool,
+    /// True when the warm lane's tab was parked back on `about:blank` after
+    /// reading cookies, freeing the rendered page's DOM/JS/image heap while
+    /// keeping Chrome warm and its profile/cookie jar intact.
+    pub tab_parked: bool,
     /// Why it is empty, when it is: an operator reads this instead of guessing.
     pub note: String,
 }
@@ -122,18 +126,22 @@ fn parse_launch_log_port(text: &str) -> Option<u16> {
 
 /// A live capture. Drop it without [`Sensor::finish`] and the task stops on its
 /// own; finish requests cookies on the open socket, drains any in-flight JSON
-/// replies, and hands back what was seen.
+/// replies, optionally parks the warm tab on `about:blank` to reclaim renderer
+/// RAM, and hands back what was seen.
 pub struct Sensor {
-    stop: tokio::sync::oneshot::Sender<Vec<String>>,
+    stop: tokio::sync::oneshot::Sender<(Vec<String>, bool)>,
     task: tokio::task::JoinHandle<Captured>,
 }
+
+/// Upper bound on parking the warm tab to `about:blank` + GC (typically 10-25 ms).
+const PARK_TIMEOUT: Duration = Duration::from_millis(180);
 
 impl Sensor {
     /// Attach to the browser on `port` and start listening. The render's own
     /// command runs while this is attached.
     pub async fn attach(port: u16) -> Result<Self, String> {
         let socket = page_socket(port).await?;
-        let (stop, mut stopped) = tokio::sync::oneshot::channel::<Vec<String>>();
+        let (stop, mut stopped) = tokio::sync::oneshot::channel::<(Vec<String>, bool)>();
         let task = tokio::spawn(async move {
             let mut captured = Captured::default();
             let Ok((mut ws, _)) = tokio_tungstenite::connect_async(socket.as_str()).await else {
@@ -162,11 +170,12 @@ impl Sensor {
             let mut wire = Wire::default();
             let mut draining: Option<tokio::time::Instant> = None;
             let mut cookie_req_id: Option<u64> = None;
+            let mut should_park = false;
             loop {
                 if draining.is_some() && wire.pending.is_empty() && cookie_req_id.is_none() {
                     break;
                 }
-                let (frame, stop_urls) = match draining {
+                let (frame, stop_msg) = match draining {
                     None => {
                         tokio::select! {
                             frame = ws.next() => (frame, None),
@@ -184,9 +193,10 @@ impl Sensor {
                         }
                     }
                 };
-                if let Some(cookie_urls) = stop_urls
+                if let Some((cookie_urls, park_tab)) = stop_msg
                     && draining.is_none()
                 {
+                    should_park = park_tab;
                     // Ask for any JSON responses whose `loadingFinished` did not
                     // arrive before the render finished, plus the tab's cookies
                     // over this same already-open WebSocket (~2 ms vs spawning a
@@ -258,6 +268,18 @@ impl Sensor {
                     _ => {}
                 }
             }
+            // Drop Chrome's 12 MiB Network buffer before parking/closing.
+            let dis_id = wire.alloc_id();
+            let _ = ws
+                .send(Message::Text(
+                    json!({ "id": dis_id, "method": "Network.disable" })
+                        .to_string()
+                        .into(),
+                ))
+                .await;
+            if should_park {
+                captured.tab_parked = park_over_ws(&mut ws, || wire.alloc_id()).await;
+            }
             captured.entries = wire.finish();
             captured.note = if captured.entries.is_empty() {
                 "no JSON response was captured".into()
@@ -271,16 +293,143 @@ impl Sensor {
     }
 
     /// Stop listening, read cookies for `cookie_urls` on the open socket, and
-    /// return what was captured as soon as pending replies land.
-    pub async fn finish(self, cookie_urls: Vec<String>) -> Captured {
-        let _ = self.stop.send(cookie_urls);
+    /// optionally park the warm tab on `about:blank` to reclaim renderer RAM
+    /// without shutting down Chrome.
+    pub async fn finish(self, cookie_urls: Vec<String>, park_tab: bool) -> Captured {
+        let _ = self.stop.send((cookie_urls, park_tab));
         self.task.await.unwrap_or_else(|error| Captured {
             entries: Vec::new(),
             cookies: Vec::new(),
             cookies_captured: false,
+            tab_parked: false,
             note: format!("the sensor task ended: {error}"),
         })
     }
+}
+
+/// Navigate an already-open page target to `about:blank`, reset navigation
+/// history (evicting BFCache snapshots), trigger V8 GC, and send Chromium's
+/// native critical memory-pressure notification so Blink image/font caches,
+/// PartitionAlloc freelists, V8 old space, and idle spare renderers are
+/// reclaimed immediately while the browser process, profile, cookies, and
+/// stealth seal stay 100% warm.
+async fn park_over_ws<S, F>(ws: &mut S, mut alloc_id: F) -> bool
+where
+    S: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error>
+        + futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
+        + Unpin,
+    F: FnMut() -> u64,
+{
+    // Clear navigation history (evicting BFCache snapshots) while the rendered
+    // page is still active, before navigating away to `about:blank`.
+    let reset_id = alloc_id();
+    let _ = ws
+        .send(Message::Text(
+            json!({
+                "id": reset_id,
+                "method": "Page.resetNavigationHistory",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await;
+    let nav_id = alloc_id();
+    let nav = json!({
+        "id": nav_id,
+        "method": "Page.navigate",
+        "params": { "url": "about:blank" },
+    });
+    if ws
+        .send(Message::Text(nav.to_string().into()))
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    let gc_id = alloc_id();
+    let _ = ws
+        .send(Message::Text(
+            json!({
+                "id": gc_id,
+                "method": "HeapProfiler.collectGarbage",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await;
+    let purge_id = alloc_id();
+    let _ = ws
+        .send(Message::Text(
+            json!({
+                "id": purge_id,
+                "method": "Memory.forciblyPurgeJavaScriptMemory",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await;
+    let pressure_id = alloc_id();
+    let _ = ws
+        .send(Message::Text(
+            json!({
+                "id": pressure_id,
+                "method": "Memory.simulatePressureNotification",
+                "params": { "level": "critical" },
+            })
+            .to_string()
+            .into(),
+        ))
+        .await;
+    let deadline = tokio::time::Instant::now() + PARK_TIMEOUT;
+    let mut parked = false;
+    let mut pressure_done = false;
+    while let Some(left) = deadline.checked_duration_since(tokio::time::Instant::now()) {
+        match tokio::time::timeout(left, ws.next()).await {
+            Ok(Some(Ok(Message::Text(text)))) => {
+                if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                    let id = val.get("id").and_then(Value::as_u64);
+                    if id == Some(nav_id) {
+                        parked = val.get("error").is_none();
+                    } else if id == Some(pressure_id) {
+                        pressure_done = true;
+                    }
+                    if parked && pressure_done {
+                        break;
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    parked
+}
+
+/// Standalone tab-park helper for lanes rendered without a CDP harvest sensor
+/// (e.g. `browser.harvest = off`).
+pub async fn park_lane_tab(lane_home: &Path) -> bool {
+    let Some(port) = port(lane_home).await else {
+        return false;
+    };
+    let Ok(socket) = page_socket(port).await else {
+        return false;
+    };
+    let Ok(Ok((mut ws, _))) = tokio::time::timeout(
+        Duration::from_millis(250),
+        tokio_tungstenite::connect_async(socket.as_str()),
+    )
+    .await
+    else {
+        return false;
+    };
+    let mut next_id = 1u64;
+    let parked = park_over_ws(&mut ws, || {
+        let id = next_id;
+        next_id += 1;
+        id
+    })
+    .await;
+    let _ = ws.close(None).await;
+    parked
 }
 
 /// The page target's WebSocket URL on a DevTools port.

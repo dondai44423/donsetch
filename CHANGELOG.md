@@ -1,5 +1,32 @@
 # Changelog
 
+## [5.7.3] - 2026-11-30
+
+### Added
+
+- **Per-call Tier-2 retry budget, adaptive wait learning, and step-level escalation telemetry:**
+  - `BrowserMemory` now learns `clear_ms_ewma` (EWMA of challenge clear times), `reload_helped` / `reload_wasted` (so hosts where a Pass-2 reload never clears skip Pass 2 automatically on subsequent visits), and `shell_rescued` / `last_shell_rescue` (so SPA shells that required browser hydration go straight to Tier 2 with a 6-hour graduation recheck).
+  - Apex ↔ `www.` sibling intelligence sharing in `GhostState`: learned wall streaks, Tier-2 render outcomes, clear-time EWMAs, and reload history transfer automatically between `example.com` and `www.example.com`.
+  - Tier-2 escalation traces now report `pass1 <ms> + reload <ms>` when a bounded reload runs, giving callers clear visibility into retry latency.
+- **Zstd-compressed Reddit expanded-thread cache:**
+  - Bounded in-memory cache (`ExpandedCache`, 12 threads max, 5-minute TTL, 6 MiB compressed budget, keyed by canonical URL + `sort`) checked before Tier 1 so `offset=` pagination and repeat reads of expanded Reddit threads answer in ~190–290 ms instead of re-fetching 40–60 partial requests (bypassed on `since_last`).
+
+### Changed
+
+- **Fast, complete Reddit comment-tree expansion (merges PR #492 + concurrency, dedup, and O(N) HTML parsing):**
+  - Merged PR #492 (`fix(reddit): expand threads past the first page`) fixing missing `cursor` POST form payloads, prefix tag matching on `<shreddit-comment-tree-stats>` / `<shreddit-comment-action-row>`, and `login-step` continue-page checks.
+  - Added `Accept: text/vnd.reddit.partial+html` on `/svc/shreddit/more-comments/`, concurrent wave expansion (`WAVE_CONCURRENCY = 3` respecting the 10-request rate reserve, with transient stream-reset tolerance), base64 branch-cursor deduplication eliminating redundant no-JS `<a slot="more-comments-permalink">` sibling fetches and phantom `(+N more replies)` badges, SIMD `memchr` tag scanning, and a single-pass O(N) `reddit_html` extractor with `LazyLock<Selector>`.
+  - Live `dist-thin` proof: `r/camping/comments/1ble2u3` drops from ~19 s (120/169 comments) to **11.6 s (164/169 comments, 42/42 spliced, 0 unfollowed)** with page 2 (`offset=15000`) in **188 ms**; `r/toddlers/comments/10vbd93` serves **222/223 comments** in **13.9 s**.
+- **Major Tier 1 + Tier 2 speedups without weakening stealth (`bladebro audit`: 108/108 pass):**
+  - Tier 1 skips pointless `__cf_bm`-only cookie retries when `cf-mitigated: challenge` is returned without `cf_clearance`, cutting failed Tier-1 Cloudflare rounds from 3.44 s to **1.3–1.4 s**.
+  - Tier 2 tightens Pass-1 `READY` wait windows (4–7 s for challenges, 3–5 s for SPA shells, or learned `clear_ms_ewma`), exits immediately (`0 ms` wait) on non-auto-solving interactive captchas (DataDome `captcha-delivery`, hCaptcha, reCAPTCHA, `#px-captcha`), removes the fixed 5 s network-idle stall from `reload_plan`, caps Pass-2 reloads to 3–5 s with a per-call retry ceiling (16 s warm / 20 s cold), and skips blind reloads on DataDome/PerimeterX 403 walls and hosts with `reload_wasted > reload_helped`.
+  - Live `dist-thin` proof: ZoomInfo drops from **35.3–36 s** to **24.3 s** (cold #1) → **15.2 s** (warm #2, reload skipped) → **1.4 s** (#3 exhausted, 0 ms Tier 2); Yelp DataDome drops from **18.4 s** to **11.4 s**; Capterra **2.8 s**, Etsy **5.8 s**, Reuters `www` sibling **7.4 s**, Lviv Turnstile cache hit **22 ms**.
+- **Anti-bad-caching guards and bounded render cache:**
+  - `judge.rs` refuses to cache `auth_shell` walls, transient HTTP 200 outage/error/cookie-gate DOMs (< 600 chars), and thin < 120-char shells; `store.rs` bumps cache schema to `2` with an 8 MiB per-entry cap and a 64 MiB LRU disk budget; `note_browser_render_reused` debounces disk flushes in long-lived MCP processes.
+- **Smart RAM efficiency across both Rust and warm Chromium lanes (without lazy browser shutdown):**
+  - Shared a single `Arc<Fetcher>` across `Daemon::fetcher`, `Daemon::crawler`, and `Daemon::searcher`; capped idle HTTP worker runtimes (`MAX_IDLE_WORKERS = 4`), per-worker client wires (`MAX_WORKER_WIRES = 8`), idle connections per host (`2`, 45 s timeout), and actively evicted expired `PrewarmCache` entries (`donsetch mcp` starts at **19.8 MB RSS** and stays flat across repeated searches).
+  - After every Tier-2 render and CDP cookie capture, DonSeTch now clears navigation history (`Page.resetNavigationHistory`), parks the warm tab on `about:blank`, triggers V8 GC (`HeapProfiler.collectGarbage`), purges JS memory (`Memory.forciblyPurgeJavaScriptMemory`), and sends Chromium's native critical memory-pressure signal (`Memory.simulatePressureNotification`), reclaiming **24%–60% of Chrome PSS** (531–1,014 MB unparked → **405 MB parked**) while keeping Chrome 100% warm (0 ms relaunch, cookies/profile/stealth intact).
+
 ## [5.7.2] - 2026-11-30
 
 ### Added

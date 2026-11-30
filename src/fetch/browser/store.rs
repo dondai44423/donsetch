@@ -18,6 +18,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Hard cap on stored renders on disk so `<cache>/browser/renders` never grows
 /// without bound across long sessions.
 const RENDER_CAP: usize = 256;
+/// Maximum HTML size for one cached render snapshot (8 MiB).
+const STORE_HTML_MAX: usize = 8 * 1024 * 1024;
+/// Total on-disk byte budget for `<cache>/browser/renders` (64 MiB).
+const STORE_DISK_BUDGET: u64 = 64 * 1024 * 1024;
 /// Minimum interval between best-effort directory sweeps.
 const SWEEP_INTERVAL_SECS: u64 = 60;
 
@@ -130,7 +134,7 @@ pub fn fresh(url: &str, ttl_secs: u64) -> Option<Cached> {
 /// Store the render of `url`. Best-effort: a read that cannot store is still a
 /// correct read.
 pub fn put(url: &str, final_url: Option<&str>, html: &str, text_hash: Option<u64>, ttl_secs: u64) {
-    if ttl_secs == 0 {
+    if ttl_secs == 0 || html.is_empty() || html.len() > STORE_HTML_MAX {
         return;
     }
     let canon = canonical_url(url);
@@ -139,6 +143,7 @@ pub fn put(url: &str, final_url: Option<&str>, html: &str, text_hash: Option<u64
         return;
     }
     let body = serde_json::json!({
+        "schema": 2,
         "url": canon,
         "final_url": final_url.unwrap_or(canon),
         "at": now(),
@@ -199,27 +204,30 @@ fn maybe_sweep(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let mut live: Vec<(u64, PathBuf)> = Vec::new();
+    let mut live: Vec<(u64, u64, PathBuf)> = Vec::new();
+    let mut total_bytes: u64 = 0;
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        let modified = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
+        let meta = entry.metadata().ok();
+        let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let modified = meta
+            .and_then(|m| m.modified().ok())
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        live.push((modified, path));
+        total_bytes = total_bytes.saturating_add(size);
+        live.push((modified, size, path));
     }
-    if live.len() <= RENDER_CAP {
+    if live.len() <= RENDER_CAP && total_bytes <= STORE_DISK_BUDGET {
         return;
     }
     // Evict expired snapshots first so stale entries never displace fresh ones.
-    let mut still_fresh: Vec<(u64, PathBuf)> = Vec::with_capacity(live.len());
-    for (modified, path) in live {
+    let mut still_fresh: Vec<(u64, u64, PathBuf)> = Vec::with_capacity(live.len());
+    let mut fresh_bytes: u64 = 0;
+    for (modified, size, path) in live {
         let expired = std::fs::read(&path)
             .ok()
             .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
@@ -234,15 +242,23 @@ fn maybe_sweep(dir: &Path) {
         if expired {
             let _ = std::fs::remove_file(&path);
         } else {
-            still_fresh.push((modified, path));
+            fresh_bytes = fresh_bytes.saturating_add(size);
+            still_fresh.push((modified, size, path));
         }
     }
-    if still_fresh.len() <= RENDER_CAP {
+    if still_fresh.len() <= RENDER_CAP && fresh_bytes <= STORE_DISK_BUDGET {
         return;
     }
-    still_fresh.sort_unstable_by_key(|(t, _)| *t);
-    for (_, path) in still_fresh.iter().take(still_fresh.len() - RENDER_CAP) {
-        let _ = std::fs::remove_file(path);
+    still_fresh.sort_unstable_by_key(|(t, _, _)| *t);
+    let mut kept_count = still_fresh.len();
+    for (_, size, path) in &still_fresh {
+        if kept_count <= RENDER_CAP && fresh_bytes <= STORE_DISK_BUDGET {
+            break;
+        }
+        if std::fs::remove_file(path).is_ok() {
+            kept_count = kept_count.saturating_sub(1);
+            fresh_bytes = fresh_bytes.saturating_sub(*size);
+        }
     }
 }
 

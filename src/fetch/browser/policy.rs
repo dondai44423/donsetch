@@ -81,6 +81,24 @@ pub struct BrowserMemory {
     pub tightened_until: u64,
     #[serde(default)]
     pub tightened_reason: Option<String>,
+    /// Learned warm Pass-1 clear duration EWMA (ms) so future wait windows fit
+    /// this host tightly without stalling on failures.
+    #[serde(default)]
+    pub clear_ms_ewma: f32,
+    /// Pass-2 challenge reload telemetry: once a host proves reloading never
+    /// clears its wall (`reload_wasted >= 1 && reload_helped == 0`), skip Pass 2
+    /// automatically on subsequent attempts.
+    #[serde(default)]
+    pub reload_helped: u32,
+    #[serde(default)]
+    pub reload_wasted: u32,
+    /// Times Tier 2 rescued an HTTP 200 unhydrated SPA shell on this host, plus
+    /// the most recent rescue timestamp (enables learned browser-first routing
+    /// for JS-only SPAs with 6h graduation recheck).
+    #[serde(default)]
+    pub shell_rescued: u32,
+    #[serde(default)]
+    pub last_shell_rescue: u64,
 }
 
 impl BrowserMemory {
@@ -267,6 +285,69 @@ impl BrowserMemory {
     /// What an escalation here has been costing, when it is known.
     pub fn expected_ms(&self) -> Option<u64> {
         (self.attempts > 0 && self.ms_ewma > 0.0).then_some(self.ms_ewma as u64)
+    }
+
+    /// Whether a Pass-2 challenge reload is still worth trying on this host:
+    /// false once a prior reload already failed with zero reload wins.
+    pub fn allow_reload(&self) -> bool {
+        !(self.reload_wasted >= 1 && self.reload_helped == 0)
+    }
+
+    /// Learned Pass-1 wait ceiling (seconds) from warm Pass-1 clears on this
+    /// host, keeping repeat renders tight while giving slow auto-clearing sites
+    /// enough room.
+    pub fn learned_wait_secs(&self) -> Option<u64> {
+        if self.ok < 2 || self.clear_ms_ewma <= 0.0 || !self.clear_ms_ewma.is_finite() {
+            return None;
+        }
+        // Pass-1 total includes navigate (~2-4s) + wait; give ~1.5x margin capped to [4, 7]s.
+        let secs = ((self.clear_ms_ewma / 1000.0).ceil() as u64).clamp(4, 7);
+        Some(secs)
+    }
+
+    /// Build a render hint for this host from its learned memory.
+    pub fn render_hint(&self, is_challenge: bool) -> super::render::RenderHint {
+        super::render::RenderHint {
+            is_challenge,
+            wait_secs_override: self.learned_wait_secs(),
+            allow_reload: self.allow_reload(),
+        }
+    }
+
+    /// Record Pass-1 timing and whether a Pass-2 reload helped or wasted time.
+    pub fn note_reload_outcome(&mut self, reloaded: bool, ok: bool, pass1_ms: u64, cold: bool) {
+        if ok && !reloaded && !cold && pass1_ms > 0 {
+            let ms = pass1_ms as f32;
+            self.clear_ms_ewma = if self.clear_ms_ewma <= 0.0 {
+                ms
+            } else {
+                self.clear_ms_ewma * 0.7 + ms * 0.3
+            };
+        }
+        if reloaded {
+            if ok {
+                self.reload_helped = self.reload_helped.saturating_add(1);
+            } else {
+                self.reload_wasted = self.reload_wasted.saturating_add(1);
+            }
+        }
+    }
+
+    /// Record that Tier 2 rescued an HTTP 200 unhydrated SPA shell on this host.
+    pub fn note_shell_rescue(&mut self, now: u64) {
+        self.shell_rescued = self.shell_rescued.saturating_add(1);
+        self.last_shell_rescue = now;
+    }
+
+    /// True when this host is a learned JS-shell SPA whose Tier-2 renders
+    /// succeed and whose shell observation is still fresh (inside `recheck_secs`).
+    pub fn is_learned_shell_host(&self, now: u64, recheck_secs: u64) -> bool {
+        self.shell_rescued > 0
+            && self.ok > 0
+            && self.fail_streak == 0
+            && self.last_shell_rescue > 0
+            && self.last_shell_rescue <= now
+            && now - self.last_shell_rescue < recheck_secs
     }
 }
 
@@ -545,5 +626,36 @@ mod tests {
         assert_eq!(decide(&a).why, "deadline floor");
         a.launch_ms = 0;
         assert!(decide(&a).go);
+    }
+
+    #[test]
+    fn adaptive_reload_and_wait_and_shell_rescue_learning() {
+        let mut memory = BrowserMemory::default();
+        assert!(memory.allow_reload());
+        assert_eq!(memory.learned_wait_secs(), None);
+
+        // One wasted Pass-2 reload with zero reload wins disables future reloads.
+        memory.note_reload_outcome(true, false, 9_500, false);
+        assert!(!memory.allow_reload());
+        assert!(!memory.render_hint(true).allow_reload);
+
+        // A host where reload actually helped keeps reload enabled.
+        let mut cf = BrowserMemory::default();
+        cf.note_reload_outcome(true, true, 7_000, false);
+        cf.note_reload_outcome(true, false, 7_000, false);
+        assert!(cf.allow_reload());
+
+        // Two warm Pass-1 clears learn a tight wait window.
+        let mut fast = BrowserMemory::default();
+        fast.note_render(true, 3_200, None, Some(200), 1, Some(10), None, 900, 100);
+        fast.note_reload_outcome(false, true, 3_200, false);
+        fast.note_render(true, 3_400, None, Some(200), 2, Some(20), None, 900, 120);
+        fast.note_reload_outcome(false, true, 3_400, false);
+        assert_eq!(fast.learned_wait_secs(), Some(4));
+
+        // Shell rescue marks SPA host for learned browser-first inside recheck window.
+        fast.note_shell_rescue(200);
+        assert!(fast.is_learned_shell_host(250, 3600));
+        assert!(!fast.is_learned_shell_host(4000, 3600));
     }
 }
