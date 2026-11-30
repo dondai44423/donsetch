@@ -176,8 +176,10 @@ pub fn classify(status: &str) -> Option<Outcome> {
         "rate-limited" | "throttled" | "429" => Some(Outcome::Throttled),
         "http-status" | "blocked" | "captcha" | "forbidden" | "auth-fail" => Some(Outcome::Blocked),
         // The scheduler cut the lane, or the plan never asked it: neither is
-        // evidence about the source.
-        "rested" | "not-asked" | "pacing-timeout" | "budget-skipped" | "skipped" | "late" => None,
+        // evidence about the source. `paced:N` is the plan skipping a lane
+        // whose token bucket said wait; the request never left.
+        "rested" | "not-asked" | "paced" | "pacing-timeout" | "budget-skipped" | "skipped"
+        | "late" => None,
         _ => Some(Outcome::Failed),
     }
 }
@@ -720,6 +722,34 @@ mod tests {
     }
 
     #[test]
+    fn paced_skips_do_not_rest_a_lane_but_real_failures_do() {
+        // Mirror of `Search::record_lane`: only a classified status is recorded.
+        fn receive(l: &mut Ledger, k: &str, status: &str) {
+            if let Some(outcome) = classify(status) {
+                l.record(k, outcome, retry_after(status));
+            }
+        }
+        let mut l = Ledger {
+            lanes: BTreeMap::new(),
+            dirty: false,
+        };
+        let paced = key("ddg", "serp");
+        receive(&mut l, &paced, "ok");
+        let before = l.lane(&paced).map(|x| (x.fails, x.tokens));
+        for _ in 0..3 {
+            receive(&mut l, &paced, "paced:2");
+        }
+        assert_eq!(l.lane(&paced).map(|x| (x.fails, x.tokens)), before);
+        assert_eq!(l.lane(&paced).unwrap().rest_until, 0);
+        assert_eq!(l.ready(&paced), State::Ready);
+        // Negative: two real failures in a row still rest the lane.
+        let failing = key("brave", "serp");
+        receive(&mut l, &failing, "net");
+        receive(&mut l, &failing, "net");
+        assert!(matches!(l.ready(&failing), State::Rested(_)));
+    }
+
+    #[test]
     fn an_answer_walks_the_lane_back_to_normal() {
         let mut l = Ledger {
             lanes: BTreeMap::new(),
@@ -796,6 +826,11 @@ mod tests {
         assert_eq!(classify("rate-limited:3600"), Some(Outcome::Throttled));
         assert_eq!(classify("rested:120"), None);
         assert_eq!(classify("not-asked"), None);
+        assert_eq!(
+            classify("paced:2"),
+            None,
+            "a paced skip never left the host"
+        );
         assert_eq!(retry_after("rate-limited:3600"), Some(3600));
         assert_eq!(retry_after("rate-limited:3600s"), Some(3600));
         assert_eq!(retry_after("429"), None);
