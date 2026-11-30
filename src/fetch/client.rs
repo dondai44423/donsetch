@@ -284,6 +284,7 @@ impl Fetcher {
                 class: RequestClass::Navigation,
                 user_agent: Some(user_agent),
                 identity: None,
+                body: None,
             })
             .await
     }
@@ -327,6 +328,7 @@ impl Fetcher {
                 class: RequestClass::Navigation,
                 user_agent: None,
                 identity: Some("firefox"),
+                body: None,
             })
             .await
     }
@@ -352,6 +354,7 @@ impl Fetcher {
                 class,
                 user_agent: None,
                 identity: None,
+                body: None,
             })
             .await
     }
@@ -365,6 +368,7 @@ impl Fetcher {
         method: &str,
         url_str: &str,
         extra_headers: &[(String, String)],
+        body: Option<&[u8]>,
         proxy: Option<&proxy::Proxy>,
         use_jar: bool,
         referer: Option<&str>,
@@ -384,6 +388,7 @@ impl Fetcher {
                     class,
                     user_agent: None,
                     identity,
+                    body,
                 },
                 timeout,
             )

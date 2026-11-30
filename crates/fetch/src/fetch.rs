@@ -1694,7 +1694,7 @@ impl Worker {
                     cookie: cookie.as_deref(),
                     timeout: once.timeout,
                     extra: &headers,
-                    body: None,
+                    body: once.body.as_deref(),
                     cap: once.cap,
                     kind: once.kind,
                 },

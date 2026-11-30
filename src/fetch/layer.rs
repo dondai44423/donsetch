@@ -231,6 +231,8 @@ pub struct OneShot<'a> {
     pub user_agent: Option<&'a str>,
     /// An internal measured portfolio identity for a single challenge retry.
     pub identity: Option<&'static str>,
+    /// The request body; `None` sends none (every GET, and a POST without fields).
+    pub body: Option<&'a [u8]>,
 }
 
 impl LayerFetcher {
@@ -311,6 +313,7 @@ impl LayerFetcher {
                         class: RequestClass::Fetch,
                         user_agent: None,
                         identity: None,
+                        body: None,
                     })
                     .await
                     .ok()
@@ -349,6 +352,7 @@ impl LayerFetcher {
                     class: RequestClass::Fetch,
                     user_agent: None,
                     identity: None,
+                    body: None,
                 }),
             )
             .await;
@@ -572,6 +576,7 @@ impl LayerFetcher {
             kind,
             headers,
             cookies: shot.use_jar,
+            body: shot.body.map(<[u8]>::to_vec),
             timeout,
             cap: REQUEST_COUNT.try_with(|_| 3 << 20).ok(),
             policy: donsetch_fetch::Policy {

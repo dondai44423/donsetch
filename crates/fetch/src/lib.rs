@@ -137,6 +137,8 @@ pub struct Once {
     pub headers: Vec<(String, String)>,
     /// Spend and keep this identity's cookies for the URL's host.
     pub cookies: bool,
+    /// The request body (a form POST's fields); `None` sends none.
+    pub body: Option<Vec<u8>>,
     /// The whole request, redirects included.
     pub timeout: Duration,
     /// Refuse a body larger than this (default: [`DOCUMENT_BODY_MAX`]).
@@ -159,6 +161,7 @@ impl Once {
             kind: Kind::Navigate,
             headers: Vec::new(),
             cookies: false,
+            body: None,
             timeout: Duration::from_secs(15),
             cap: None,
             policy: Policy {
