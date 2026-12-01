@@ -4136,6 +4136,7 @@ mod tests {
             "not-asked",
             "rested",
             "rested:45",
+            "paced:2",
             "late",
             "skipped",
         ] {
