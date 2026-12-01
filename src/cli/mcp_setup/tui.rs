@@ -1,7 +1,15 @@
-//! Interactive Crimson-Noir MCP Setup & Connect TUI (`donsetch mcp` / `donsetch setup`).
+//! Interactive Crimson-Noir MCP Setup & Connect TUI (`donsetch setup`).
 //!
 //! Reuses `crate::cli::settings::term` for zero-dependency, flicker-free
 //! Linux/macOS/Windows raw-mode rendering with DonSeTch's exact Crimson-Noir theme.
+//!
+//! Safety invariants:
+//! - Only `Enter` initiates a connect on the agent list (`Space` does nothing).
+//! - Every write (`Enter`, `a`, `x`/`d`/`Delete`) opens a scrollable confirmation
+//!   modal naming the file path, what will change or be lost, and requires an
+//!   explicit `y` to write (`n`/`Esc` cancels; `Enter`/`Space` cannot confirm).
+//! - Identical existing entries are a no-op (no prompt, no backup, no write).
+//! - Every existing file is backed up once per session before its first write.
 
 use std::io;
 use std::time::{Duration, Instant};
@@ -11,11 +19,26 @@ use crate::cli::settings::term::{self, KeyEvent, TerminalGuard};
 
 use super::SelfTestResult;
 use super::harnesses::{
-    self, ActionOutcome, CommandStyle, EnvPaths, HarnessId, HarnessStatus, Scope,
+    self, ActionOutcome, BackupSession, CommandStyle, ConnectPlan, DisconnectPlan, EnvPaths,
+    HarnessId, HarnessStatus, PlanKind, Scope,
 };
 
 #[derive(Debug, Clone)]
 enum Modal {
+    ConfirmConnect {
+        plan: Box<ConnectPlan>,
+        scroll: usize,
+    },
+    ConfirmConnectAll {
+        plans: Vec<ConnectPlan>,
+        unchanged: Vec<String>,
+        errors: Vec<String>,
+        scroll: usize,
+    },
+    ConfirmRemove {
+        plan: Box<DisconnectPlan>,
+        scroll: usize,
+    },
     Snippet {
         title: String,
         path_line: String,
@@ -26,6 +49,17 @@ enum Modal {
         scroll: usize,
     },
     Help,
+}
+
+impl Modal {
+    fn is_confirmation(&self) -> bool {
+        matches!(
+            self,
+            Self::ConfirmConnect { .. }
+                | Self::ConfirmConnectAll { .. }
+                | Self::ConfirmRemove { .. }
+        )
+    }
 }
 
 struct Toast {
@@ -43,6 +77,7 @@ struct SetupApp {
     scroll: usize,
     modal: Option<Modal>,
     toast: Option<Toast>,
+    backups: BackupSession,
     changes: Vec<ActionOutcome>,
     last_test: Option<SelfTestResult>,
     tick: usize,
@@ -69,6 +104,7 @@ impl SetupApp {
             scroll: 0,
             modal: None,
             toast: None,
+            backups: BackupSession::new(),
             changes: Vec::new(),
             last_test: None,
             tick: 0,
@@ -88,23 +124,48 @@ impl SetupApp {
         self.toast = Some(Toast {
             text: text.into(),
             is_error,
-            expires_at: Instant::now() + Duration::from_secs(if is_error { 7 } else { 4 }),
+            expires_at: Instant::now() + Duration::from_secs(if is_error { 7 } else { 5 }),
         });
     }
 
-    fn connect_selected(&mut self) {
+    fn request_connect_selected(&mut self) {
         let Some(item) = self.items.get(self.selected) else {
             return;
         };
         let id = item.id;
         let cmd = harnesses::resolve_mcp_command(&self.style);
-        match harnesses::connect(&self.env, id, self.scope, &cmd, false) {
+        match harnesses::plan_connect(&self.env, id, self.scope, &cmd) {
+            Ok(plan) => match plan.kind {
+                PlanKind::Unchanged => {
+                    self.set_toast(
+                        format!("✓ {} is already up to date — no changes needed", plan.name),
+                        false,
+                    );
+                }
+                PlanKind::Add | PlanKind::Replace(_) => {
+                    self.modal = Some(Modal::ConfirmConnect {
+                        plan: Box::new(plan),
+                        scroll: 0,
+                    });
+                }
+            },
+            Err(e) => {
+                self.set_toast(format!("✗ {e}"), true);
+            }
+        }
+    }
+
+    fn apply_confirmed_connect(&mut self, plan: &ConnectPlan) {
+        match harnesses::apply_connect_plan(&self.env, plan, &mut self.backups) {
             Ok(outcome) => {
                 self.flash_row = Some((self.selected, Instant::now() + Duration::from_millis(450)));
-                self.set_toast(
-                    format!("✓ {} — {}", outcome.summary, outcome.restart_hint),
-                    false,
-                );
+                let backup_note = outcome
+                    .backup_path
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .map(|n| format!(" (backup: {})", n.to_string_lossy()))
+                    .unwrap_or_default();
+                self.set_toast(format!("✓ {}{backup_note}", outcome.summary), false);
                 self.record_change(outcome);
                 self.refresh();
             }
@@ -114,17 +175,44 @@ impl SetupApp {
         }
     }
 
-    fn disconnect_selected(&mut self) {
+    fn request_disconnect_selected(&mut self) {
         let Some(item) = self.items.get(self.selected) else {
             return;
         };
         let id = item.id;
-        match harnesses::disconnect(&self.env, id, self.scope, false) {
+        match harnesses::plan_disconnect(&self.env, id, self.scope) {
+            Ok(plan) => {
+                if !plan.present {
+                    self.set_toast(
+                        format!("DonSeTch is not registered in {}", plan.name),
+                        false,
+                    );
+                } else {
+                    self.modal = Some(Modal::ConfirmRemove {
+                        plan: Box::new(plan),
+                        scroll: 0,
+                    });
+                }
+            }
+            Err(e) => {
+                self.set_toast(format!("✗ {e}"), true);
+            }
+        }
+    }
+
+    fn apply_confirmed_remove(&mut self, plan: &DisconnectPlan) {
+        match harnesses::apply_disconnect_plan(plan, &mut self.backups) {
             Ok(outcome) => {
                 if outcome.action == "removed" {
                     self.flash_row =
                         Some((self.selected, Instant::now() + Duration::from_millis(450)));
-                    self.set_toast(format!("✓ {}", outcome.summary), false);
+                    let backup_note = outcome
+                        .backup_path
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .map(|n| format!(" (backup: {})", n.to_string_lossy()))
+                        .unwrap_or_default();
+                    self.set_toast(format!("✓ {}{backup_note}", outcome.summary), false);
                     self.record_change(outcome);
                 } else {
                     self.set_toast(outcome.summary, false);
@@ -137,7 +225,7 @@ impl SetupApp {
         }
     }
 
-    fn connect_all_detected(&mut self) {
+    fn request_connect_all(&mut self) {
         let targets: Vec<HarnessId> = self
             .items
             .iter()
@@ -146,35 +234,83 @@ impl SetupApp {
             .collect();
         if targets.is_empty() {
             self.set_toast(
-                "No installed agents auto-detected — select any harness and press Enter to create its config",
+                "No installed agents auto-detected — select any harness and press Enter to review & configure",
                 false,
             );
             return;
         }
         let cmd = harnesses::resolve_mcp_command(&self.style);
-        let mut ok_count = 0usize;
-        let mut errs: Vec<String> = Vec::new();
+        let mut plans = Vec::new();
+        let mut unchanged = Vec::new();
+        let mut errors = Vec::new();
         for id in targets {
-            match harnesses::connect(&self.env, id, self.scope, &cmd, false) {
+            match harnesses::plan_connect(&self.env, id, self.scope, &cmd) {
+                Ok(plan) => match plan.kind {
+                    PlanKind::Unchanged => unchanged.push(plan.name.to_string()),
+                    PlanKind::Add | PlanKind::Replace(_) => plans.push(plan),
+                },
+                Err(e) => errors.push(format!("{}: {e}", id.display_name())),
+            }
+        }
+        if plans.is_empty() {
+            if !errors.is_empty() {
+                self.set_toast(format!("✗ {}", errors.join("; ")), true);
+            } else {
+                self.set_toast(
+                    format!(
+                        "✓ All {} detected agent{} already up to date — no changes needed",
+                        unchanged.len(),
+                        if unchanged.len() == 1 { "" } else { "s" }
+                    ),
+                    false,
+                );
+            }
+            return;
+        }
+        self.modal = Some(Modal::ConfirmConnectAll {
+            plans,
+            unchanged,
+            errors,
+            scroll: 0,
+        });
+    }
+
+    fn apply_confirmed_connect_all(&mut self, plans: &[ConnectPlan]) {
+        let mut ok_count = 0usize;
+        let mut backup_count = 0usize;
+        let mut errs: Vec<String> = Vec::new();
+        for plan in plans {
+            match harnesses::apply_connect_plan(&self.env, plan, &mut self.backups) {
                 Ok(outcome) => {
                     ok_count += 1;
+                    if outcome.backup_path.is_some() {
+                        backup_count += 1;
+                    }
                     self.record_change(outcome);
                 }
-                Err(e) => errs.push(format!("{}: {e}", id.display_name())),
+                Err(e) => errs.push(format!("{}: {e}", plan.name)),
             }
         }
         self.refresh();
         if errs.is_empty() {
+            let backup_note = if backup_count > 0 {
+                format!(
+                    " ({backup_count} backup{} saved)",
+                    if backup_count == 1 { "" } else { "s" }
+                )
+            } else {
+                String::new()
+            };
             self.set_toast(
                 format!(
-                    "✓ Connected {ok_count} detected agent{} — restart them to activate DonSeTch",
+                    "✓ Configured {ok_count} agent{}{backup_note} — restart them to activate DonSeTch",
                     if ok_count == 1 { "" } else { "s" }
                 ),
                 false,
             );
         } else {
             self.set_toast(
-                format!("Connected {ok_count}; error: {}", errs.join("; ")),
+                format!("Configured {ok_count}; error: {}", errs.join("; ")),
                 true,
             );
         }
@@ -227,6 +363,251 @@ impl SetupApp {
         self.changes.push(outcome);
     }
 
+    /// Process one key event. Returns `true` when the TUI should exit.
+    fn handle_key(&mut self, key: KeyEvent) -> bool {
+        if let Some(modal) = self.modal.take() {
+            match modal {
+                Modal::ConfirmConnect { plan, mut scroll } => match key {
+                    KeyEvent::Char('y') | KeyEvent::Char('Y') => {
+                        self.apply_confirmed_connect(&plan);
+                    }
+                    KeyEvent::Esc
+                    | KeyEvent::Char('n')
+                    | KeyEvent::Char('N')
+                    | KeyEvent::Char('q') => {
+                        self.set_toast("Cancelled — no files changed", false);
+                    }
+                    KeyEvent::Ctrl('c') => return true,
+                    KeyEvent::Up | KeyEvent::Char('k') => {
+                        scroll = scroll.saturating_sub(1);
+                        self.modal = Some(Modal::ConfirmConnect { plan, scroll });
+                    }
+                    KeyEvent::Down | KeyEvent::Char('j') => {
+                        scroll = scroll.saturating_add(1);
+                        self.modal = Some(Modal::ConfirmConnect { plan, scroll });
+                    }
+                    KeyEvent::PageUp => {
+                        scroll = scroll.saturating_sub(6);
+                        self.modal = Some(Modal::ConfirmConnect { plan, scroll });
+                    }
+                    KeyEvent::PageDown => {
+                        scroll = scroll.saturating_add(6);
+                        self.modal = Some(Modal::ConfirmConnect { plan, scroll });
+                    }
+                    // Enter, Space, and other keys deliberately do NOT confirm a write.
+                    _ => {
+                        self.modal = Some(Modal::ConfirmConnect { plan, scroll });
+                    }
+                },
+                Modal::ConfirmConnectAll {
+                    plans,
+                    unchanged,
+                    errors,
+                    mut scroll,
+                } => match key {
+                    KeyEvent::Char('y') | KeyEvent::Char('Y') => {
+                        self.apply_confirmed_connect_all(&plans);
+                    }
+                    KeyEvent::Esc
+                    | KeyEvent::Char('n')
+                    | KeyEvent::Char('N')
+                    | KeyEvent::Char('q') => {
+                        self.set_toast("Cancelled — no files changed", false);
+                    }
+                    KeyEvent::Ctrl('c') => return true,
+                    KeyEvent::Up | KeyEvent::Char('k') => {
+                        scroll = scroll.saturating_sub(1);
+                        self.modal = Some(Modal::ConfirmConnectAll {
+                            plans,
+                            unchanged,
+                            errors,
+                            scroll,
+                        });
+                    }
+                    KeyEvent::Down | KeyEvent::Char('j') => {
+                        scroll = scroll.saturating_add(1);
+                        self.modal = Some(Modal::ConfirmConnectAll {
+                            plans,
+                            unchanged,
+                            errors,
+                            scroll,
+                        });
+                    }
+                    KeyEvent::PageUp => {
+                        scroll = scroll.saturating_sub(6);
+                        self.modal = Some(Modal::ConfirmConnectAll {
+                            plans,
+                            unchanged,
+                            errors,
+                            scroll,
+                        });
+                    }
+                    KeyEvent::PageDown => {
+                        scroll = scroll.saturating_add(6);
+                        self.modal = Some(Modal::ConfirmConnectAll {
+                            plans,
+                            unchanged,
+                            errors,
+                            scroll,
+                        });
+                    }
+                    _ => {
+                        self.modal = Some(Modal::ConfirmConnectAll {
+                            plans,
+                            unchanged,
+                            errors,
+                            scroll,
+                        });
+                    }
+                },
+                Modal::ConfirmRemove { plan, mut scroll } => match key {
+                    KeyEvent::Char('y') | KeyEvent::Char('Y') => {
+                        self.apply_confirmed_remove(&plan);
+                    }
+                    KeyEvent::Esc
+                    | KeyEvent::Char('n')
+                    | KeyEvent::Char('N')
+                    | KeyEvent::Char('q') => {
+                        self.set_toast("Cancelled — no files changed", false);
+                    }
+                    KeyEvent::Ctrl('c') => return true,
+                    KeyEvent::Up | KeyEvent::Char('k') => {
+                        scroll = scroll.saturating_sub(1);
+                        self.modal = Some(Modal::ConfirmRemove { plan, scroll });
+                    }
+                    KeyEvent::Down | KeyEvent::Char('j') => {
+                        scroll = scroll.saturating_add(1);
+                        self.modal = Some(Modal::ConfirmRemove { plan, scroll });
+                    }
+                    KeyEvent::PageUp => {
+                        scroll = scroll.saturating_sub(6);
+                        self.modal = Some(Modal::ConfirmRemove { plan, scroll });
+                    }
+                    KeyEvent::PageDown => {
+                        scroll = scroll.saturating_add(6);
+                        self.modal = Some(Modal::ConfirmRemove { plan, scroll });
+                    }
+                    _ => {
+                        self.modal = Some(Modal::ConfirmRemove { plan, scroll });
+                    }
+                },
+                Modal::Snippet {
+                    title,
+                    path_line,
+                    lines,
+                    mut scroll,
+                } => match key {
+                    KeyEvent::Esc | KeyEvent::Enter | KeyEvent::Char('q') => {}
+                    KeyEvent::Ctrl('c') => return true,
+                    KeyEvent::Up | KeyEvent::Char('k') => {
+                        scroll = scroll.saturating_sub(1);
+                        self.modal = Some(Modal::Snippet {
+                            title,
+                            path_line,
+                            lines,
+                            scroll,
+                        });
+                    }
+                    KeyEvent::Down | KeyEvent::Char('j') => {
+                        scroll = scroll.saturating_add(1);
+                        self.modal = Some(Modal::Snippet {
+                            title,
+                            path_line,
+                            lines,
+                            scroll,
+                        });
+                    }
+                    _ => {
+                        self.modal = Some(Modal::Snippet {
+                            title,
+                            path_line,
+                            lines,
+                            scroll,
+                        });
+                    }
+                },
+                Modal::ManualGuide { mut scroll } => match key {
+                    KeyEvent::Esc | KeyEvent::Enter | KeyEvent::Char('q') => {}
+                    KeyEvent::Ctrl('c') => return true,
+                    KeyEvent::Up | KeyEvent::Char('k') => {
+                        scroll = scroll.saturating_sub(1);
+                        self.modal = Some(Modal::ManualGuide { scroll });
+                    }
+                    KeyEvent::Down | KeyEvent::Char('j') => {
+                        scroll = scroll.saturating_add(1);
+                        self.modal = Some(Modal::ManualGuide { scroll });
+                    }
+                    _ => {
+                        self.modal = Some(Modal::ManualGuide { scroll });
+                    }
+                },
+                Modal::Help => match key {
+                    KeyEvent::Esc | KeyEvent::Enter | KeyEvent::Char('q') | KeyEvent::Char('?') => {
+                    }
+                    KeyEvent::Ctrl('c') => return true,
+                    _ => {
+                        self.modal = Some(Modal::Help);
+                    }
+                },
+            }
+            return false;
+        }
+
+        match key {
+            KeyEvent::Char('q') | KeyEvent::Esc | KeyEvent::Ctrl('c') => return true,
+            KeyEvent::Up | KeyEvent::Char('k') => {
+                if self.selected > 0 {
+                    self.selected -= 1;
+                } else {
+                    self.selected = self.items.len().saturating_sub(1);
+                }
+            }
+            KeyEvent::Down | KeyEvent::Char('j') => {
+                if !self.items.is_empty() {
+                    self.selected = (self.selected + 1) % self.items.len();
+                }
+            }
+            KeyEvent::Home => self.selected = 0,
+            KeyEvent::End => self.selected = self.items.len().saturating_sub(1),
+            // Only Enter starts a connect (and always opens a confirmation modal first).
+            // Space deliberately does nothing on the agent list.
+            KeyEvent::Enter => self.request_connect_selected(),
+            KeyEvent::Char('x') | KeyEvent::Char('d') | KeyEvent::Delete => {
+                self.request_disconnect_selected();
+            }
+            KeyEvent::Char('a') => self.request_connect_all(),
+            KeyEvent::Char('v') => self.open_snippet_modal(),
+            KeyEvent::Char('m') => {
+                self.modal = Some(Modal::ManualGuide { scroll: 0 });
+            }
+            KeyEvent::Char('s') => {
+                self.scope = match self.scope {
+                    Scope::Global => Scope::Project,
+                    Scope::Project => Scope::Global,
+                };
+                self.refresh();
+                self.set_toast(
+                    format!("Switched config scope to {}", self.scope.label()),
+                    false,
+                );
+            }
+            KeyEvent::Char('c') => {
+                self.style = self.style.cycle_next();
+                self.set_toast(format!("Command style: {}", self.style.label()), false);
+            }
+            KeyEvent::Char('t') => self.run_self_test(),
+            KeyEvent::Char('r') => {
+                self.refresh();
+                self.set_toast("Refreshed agent detection", false);
+            }
+            KeyEvent::Char('?') | KeyEvent::Char('h') => {
+                self.modal = Some(Modal::Help);
+            }
+            _ => {}
+        }
+        false
+    }
+
     fn render(&mut self) -> Vec<String> {
         let (cols, rows) = term::term_size();
         let inner = cols.saturating_sub(4).max(56);
@@ -245,7 +626,7 @@ impl SetupApp {
             "  {} {} {}",
             term::fg_crimson("\u{25C6}"),
             term::fg_white_bold(&format!("{DISPLAY_NAME} v{}", env!("CARGO_PKG_VERSION"))),
-            term::fg_muted("\u{00B7} MCP Setup & Agent Connect")
+            term::fg_muted("\u{00B7} Agent Setup & Connect")
         );
         let right_scanner = format!(
             "{}  {}",
@@ -328,22 +709,38 @@ impl SetupApp {
             out.push(format!(
                 "  {}",
                 term::fg_dim(
-                    "Select your AI agent below and press Enter to configure DonSeTch automatically."
+                    "Select your AI agent and press Enter to review changes before writing (backups automatic)."
                 )
             ));
         }
 
         // ── Footer key hints ──
         out.push(format!("  {}", term::fg_muted(&"\u{2500}".repeat(inner))));
-        let footer = if self.modal.is_some() {
-            format!(
-                "  {} scroll  {} close  {} quit",
+        let footer = match &self.modal {
+            Some(modal) if modal.is_confirmation() => {
+                let confirm_label = match modal {
+                    Modal::ConfirmConnect { plan, .. }
+                        if matches!(plan.kind, PlanKind::Replace(_)) =>
+                    {
+                        "replace entry"
+                    }
+                    Modal::ConfirmRemove { .. } => "confirm remove",
+                    Modal::ConfirmConnectAll { .. } => "apply all",
+                    _ => "confirm & write",
+                };
+                format!(
+                    "  {} {confirm_label}  {} cancel  {} scroll",
+                    term::fg_crimson("[y]"),
+                    term::fg_cyan("[n/Esc]"),
+                    term::fg_cyan("[\u{2191}/\u{2193}]")
+                )
+            }
+            Some(_) => format!(
+                "  {} scroll  {} close",
                 term::fg_cyan("[\u{2191}/\u{2193}]"),
-                term::fg_cyan("[Esc/Enter]"),
-                term::fg_cyan("[q]")
-            )
-        } else {
-            format!(
+                term::fg_cyan("[Esc/Enter/q]")
+            ),
+            None => format!(
                 "  {} connect  {} remove  {} all detected  {} preview  {} manual  {} self-test  {} help  {} done",
                 term::fg_crimson("[Enter]"),
                 term::fg_cyan("[x]"),
@@ -353,7 +750,7 @@ impl SetupApp {
                 term::fg_cyan("[t]"),
                 term::fg_cyan("[?]"),
                 term::fg_cyan("[q]")
-            )
+            ),
         };
         out.push(footer);
         out
@@ -373,7 +770,7 @@ impl SetupApp {
         // Section label
         out.push(format!(
             "  {}",
-            term::fg_crimson("AI Agent Harnesses  (select one and press Enter)")
+            term::fg_crimson("AI Agent Harnesses  (press Enter to review & confirm)")
         ));
 
         let now = Instant::now();
@@ -481,10 +878,16 @@ impl SetupApp {
                     term::fg_emerald(&term::truncate_plain(&format!("Active: {cmd}"), inner))
                 ));
             } else {
-                let action_msg = if item.id == HarnessId::Pi {
-                    "Press [Enter] to install the native Pi extension (`pi install npm:donsetch`)."
-                } else {
-                    "Press [Enter] to register DonSeTch safely (existing settings & comments are preserved)."
+                let action_msg = match item.id {
+                    HarnessId::Pi => {
+                        "Press [Enter] to review and install the native Pi extension (`pi install npm:donsetch`)."
+                    }
+                    HarnessId::Hermes | HarnessId::Codex => {
+                        "Press [Enter] to review changes and register DonSeTch (preserves comments; backs up existing file)."
+                    }
+                    _ => {
+                        "Press [Enter] to review changes and register DonSeTch (backs up existing file before writing)."
+                    }
                 };
                 out.push(format!(
                     "  {}",
@@ -503,6 +906,30 @@ impl SetupApp {
 
     fn render_modal(&self, modal: &Modal, inner: usize, budget: usize, out: &mut Vec<String>) {
         match modal {
+            Modal::ConfirmConnect { plan, scroll } => {
+                let (title, styled_lines) = build_confirm_connect_lines(plan, inner);
+                out.push(format!("  {title}"));
+                out.push(format!("  {}", term::fg_muted(&"\u{2500}".repeat(inner))));
+                render_scrollable_lines(&styled_lines, *scroll, budget.saturating_sub(3), out);
+            }
+            Modal::ConfirmConnectAll {
+                plans,
+                unchanged,
+                errors,
+                scroll,
+            } => {
+                let (title, styled_lines) =
+                    build_confirm_all_lines(plans, unchanged, errors, inner);
+                out.push(format!("  {title}"));
+                out.push(format!("  {}", term::fg_muted(&"\u{2500}".repeat(inner))));
+                render_scrollable_lines(&styled_lines, *scroll, budget.saturating_sub(3), out);
+            }
+            Modal::ConfirmRemove { plan, scroll } => {
+                let (title, styled_lines) = build_confirm_remove_lines(plan, inner);
+                out.push(format!("  {title}"));
+                out.push(format!("  {}", term::fg_muted(&"\u{2500}".repeat(inner))));
+                render_scrollable_lines(&styled_lines, *scroll, budget.saturating_sub(3), out);
+            }
             Modal::Snippet {
                 title,
                 path_line,
@@ -546,19 +973,19 @@ impl SetupApp {
             Modal::Help => {
                 out.push(format!(
                     "  {}",
-                    term::fg_crimson("DonSeTch MCP Setup — Quick Guide")
+                    term::fg_crimson("DonSeTch Agent Setup — Quick Guide")
                 ));
                 out.push(format!("  {}", term::fg_muted(&"\u{2500}".repeat(inner))));
                 let help_lines = [
                     "  What this does:",
-                    "    Registers DonSeTch as an MCP server inside your AI agent's config file.",
-                    "    Your agent will then have 4 tools: web_fetch, web_search, web_crawl, web_screenshot.",
+                    "    Registers DonSeTch inside your AI agent's config file (4 tools: web_fetch, web_search, web_crawl, web_screenshot).",
+                    "    Every write asks for confirmation first, warns before replacing custom settings, and backs up existing files.",
                     "",
                     "  Shortcuts:",
                     "    ↑ / ↓  or  j / k   Move between harnesses",
-                    "    Enter  or  Space   Connect or update the selected harness",
-                    "    x      or  d       Disconnect (remove DonSeTch) from the selected harness",
-                    "    a                  Auto-connect EVERY detected harness on this machine",
+                    "    Enter              Review and confirm connecting the selected harness (Space does nothing)",
+                    "    x  or  d  or  Del  Review and confirm removing DonSeTch from the selected harness",
+                    "    a                  Review and confirm connecting all detected harnesses in one batch",
                     "    v                  Preview the exact manual config snippet for this harness",
                     "    m                  View manual setup for any MCP client, HTTP mode, or Docker",
                     "    s                  Toggle Global (user-wide) vs Project (current directory) scope",
@@ -568,8 +995,8 @@ impl SetupApp {
                     "    q      or  Esc     Exit",
                     "",
                     "  Scriptable CLI equivalents:",
-                    "    donsetch mcp connect hermes | opencode | omp | pi | claude-code | claude-desktop | codex",
-                    "    donsetch mcp status   ·   donsetch mcp test   ·   donsetch mcp snippet <agent>",
+                    "    donsetch setup connect <agent|all> [--replace] [--dry-run] [--json]",
+                    "    donsetch setup remove <agent>   ·   donsetch setup status   ·   donsetch setup test",
                 ];
                 for line in help_lines.iter().take(budget.saturating_sub(2)) {
                     out.push(format!(
@@ -580,6 +1007,311 @@ impl SetupApp {
             }
         }
     }
+}
+
+fn render_scrollable_lines(lines: &[String], scroll: usize, budget: usize, out: &mut Vec<String>) {
+    let view_rows = budget.max(4);
+    let max_start = lines.len().saturating_sub(view_rows);
+    let start = scroll.min(max_start);
+    for line in lines.iter().skip(start).take(view_rows) {
+        out.push(format!("  {line}"));
+    }
+    if lines.len() > view_rows {
+        let shown_end = (start + view_rows).min(lines.len());
+        out.push(format!(
+            "  {}",
+            term::fg_dim(&format!(
+                "(showing lines {}-{shown_end} of {} — use ↑/↓ or PgUp/PgDn to scroll)",
+                start + 1,
+                lines.len()
+            ))
+        ));
+    }
+}
+
+fn build_confirm_connect_lines(plan: &ConnectPlan, inner: usize) -> (String, Vec<String>) {
+    let mut lines: Vec<String> = Vec::new();
+    let title = match &plan.kind {
+        PlanKind::Replace(_) => term::fg_gold(&format!(
+            "Confirm Replace — {} (Existing `donsetch` Entry Differs)",
+            plan.name
+        )),
+        _ => term::fg_crimson(&format!("Confirm Connect — {}", plan.name)),
+    };
+
+    lines.push(format!(
+        "{} {}",
+        term::fg_dim("File:  "),
+        term::fg_white_bold(&term::truncate_plain(
+            &plan.config_path.display().to_string(),
+            inner.saturating_sub(8)
+        ))
+    ));
+
+    match &plan.kind {
+        PlanKind::Add => {
+            let verb = if plan.file_exists {
+                "ADD new `donsetch` entry to existing file"
+            } else {
+                "CREATE new config file with `donsetch` entry"
+            };
+            lines.push(format!(
+                "{} {}",
+                term::fg_dim("Action:"),
+                term::fg_cyan(verb)
+            ));
+        }
+        PlanKind::Replace(_) => {
+            lines.push(format!(
+                "{} {}",
+                term::fg_dim("Action:"),
+                term::fg_gold("REPLACE existing `donsetch` entry")
+            ));
+        }
+        PlanKind::Unchanged => {}
+    }
+
+    if plan.file_exists {
+        let fname = plan
+            .config_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "config".into());
+        lines.push(format!(
+            "{} {}",
+            term::fg_dim("Backup:"),
+            term::fg_emerald(&term::truncate_plain(
+                &format!(
+                    "existing file will be copied to {fname}.donsetch-backup-<timestamp> first"
+                ),
+                inner.saturating_sub(8)
+            ))
+        ));
+    }
+
+    if plan.has_jsonc_comments {
+        for wrapped in term::wrap_plain(
+            "Note: this JSONC file contains comments; saving reformats JSON (original comments are preserved in the backup).",
+            inner,
+        ) {
+            lines.push(term::fg_gold(&wrapped));
+        }
+    }
+
+    if let PlanKind::Replace(diff) = &plan.kind {
+        lines.push(String::new());
+        if let Some((old_bin, new_bin)) = &diff.binary_change {
+            let msg =
+                format!("⚠ This entry currently runs `{old_bin}`; replace it with `{new_bin}`?");
+            for wrapped in term::wrap_plain(&msg, inner) {
+                lines.push(term::fg_gold(&wrapped));
+            }
+        }
+        if !diff.dropped.is_empty() {
+            lines.push(term::fg_ember("Replacing will lose / change:"));
+            for item in &diff.dropped {
+                for wrapped in term::wrap_plain(&format!("  • {item}"), inner) {
+                    lines.push(term::fg_gold(&wrapped));
+                }
+            }
+        }
+        lines.push(String::new());
+        lines.push(term::fg_ember("--- Current `donsetch` entry ---"));
+        for l in diff.current_entry.lines() {
+            lines.push(format!(
+                "  {}",
+                term::fg_muted(&term::truncate_plain(l, inner.saturating_sub(2)))
+            ));
+        }
+        lines.push(String::new());
+        lines.push(term::fg_emerald("+++ New `donsetch` entry +++"));
+        for l in diff.new_entry.lines() {
+            lines.push(format!(
+                "  {}",
+                term::fg_white_bold(&term::truncate_plain(l, inner.saturating_sub(2)))
+            ));
+        }
+    } else {
+        lines.push(String::new());
+        lines.push(term::fg_emerald("Entry to write:"));
+        for l in plan.new_entry.lines() {
+            lines.push(format!(
+                "  {}",
+                term::fg_white_bold(&term::truncate_plain(l, inner.saturating_sub(2)))
+            ));
+        }
+    }
+
+    lines.push(String::new());
+    lines.push(format!(
+        "{} Confirm & write    {} Cancel",
+        term::pill_badge_crimson(" Y "),
+        term::pill_inactive_tab(" N / Esc ")
+    ));
+    (title, lines)
+}
+
+fn build_confirm_all_lines(
+    plans: &[ConnectPlan],
+    unchanged: &[String],
+    errors: &[String],
+    inner: usize,
+) -> (String, Vec<String>) {
+    let replace_n = plans
+        .iter()
+        .filter(|p| matches!(p.kind, PlanKind::Replace(_)))
+        .count();
+    let title = if replace_n > 0 {
+        term::fg_gold(&format!(
+            "Confirm Connect All — {} File(s) ({replace_n} Replacing Existing Entry)",
+            plans.len()
+        ))
+    } else {
+        term::fg_crimson(&format!(
+            "Confirm Connect All — {} Agent(s) Will Be Updated",
+            plans.len()
+        ))
+    };
+
+    let mut lines: Vec<String> = Vec::new();
+    lines.push(term::fg_emerald(
+        "Backup: every existing file will be backed up next to the original before writing.",
+    ));
+    lines.push(String::new());
+
+    for plan in plans {
+        let tag = match &plan.kind {
+            PlanKind::Add => term::fg_cyan("[ADD]    "),
+            PlanKind::Replace(_) => term::fg_gold("[REPLACE]"),
+            PlanKind::Unchanged => term::fg_dim("[KEEP]   "),
+        };
+        let path_str = plan.config_path.display().to_string();
+        lines.push(format!(
+            "{tag} {}  {}",
+            term::fg_white_bold(plan.name),
+            term::fg_dim(&term::truncate_plain(
+                &path_str,
+                inner.saturating_sub(plan.name.len() + 14).max(16)
+            ))
+        ));
+        if plan.has_jsonc_comments {
+            lines.push(format!(
+                "          {}",
+                term::fg_gold("Note: JSONC comments will be reformatted (saved in backup)")
+            ));
+        }
+        if let PlanKind::Replace(diff) = &plan.kind {
+            if let Some((old_bin, new_bin)) = &diff.binary_change {
+                for wrapped in term::wrap_plain(
+                    &format!("⚠ Runs `{old_bin}` -> `{new_bin}`"),
+                    inner.saturating_sub(10),
+                ) {
+                    lines.push(format!("          {}", term::fg_gold(&wrapped)));
+                }
+            }
+            for item in &diff.dropped {
+                for wrapped in term::wrap_plain(&format!("• {item}"), inner.saturating_sub(10)) {
+                    lines.push(format!("          {}", term::fg_ember(&wrapped)));
+                }
+            }
+        }
+    }
+
+    if !unchanged.is_empty() {
+        lines.push(String::new());
+        lines.push(term::fg_dim(&term::truncate_plain(
+            &format!("Already up to date (untouched): {}", unchanged.join(", ")),
+            inner,
+        )));
+    }
+    if !errors.is_empty() {
+        lines.push(String::new());
+        for err in errors {
+            lines.push(term::fg_ember(&term::truncate_plain(
+                &format!("Skipped (error): {err}"),
+                inner,
+            )));
+        }
+    }
+
+    lines.push(String::new());
+    lines.push(format!(
+        "{} Apply all {} change{}    {} Cancel",
+        term::pill_badge_crimson(" Y "),
+        plans.len(),
+        if plans.len() == 1 { "" } else { "s" },
+        term::pill_inactive_tab(" N / Esc ")
+    ));
+    (title, lines)
+}
+
+fn build_confirm_remove_lines(plan: &DisconnectPlan, inner: usize) -> (String, Vec<String>) {
+    let title = term::fg_crimson(&format!("Confirm Remove — {}", plan.name));
+    let mut lines: Vec<String> = Vec::new();
+    lines.push(format!(
+        "{} {}",
+        term::fg_dim("File:  "),
+        term::fg_white_bold(&term::truncate_plain(
+            &plan.config_path.display().to_string(),
+            inner.saturating_sub(8)
+        ))
+    ));
+    lines.push(format!(
+        "{} {}",
+        term::fg_dim("Action:"),
+        term::fg_ember("REMOVE `donsetch` entry (other servers and settings stay intact)")
+    ));
+    let fname = plan
+        .config_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "config".into());
+    lines.push(format!(
+        "{} {}",
+        term::fg_dim("Backup:"),
+        term::fg_emerald(&term::truncate_plain(
+            &format!("existing file will be copied to {fname}.donsetch-backup-<timestamp> first"),
+            inner.saturating_sub(8)
+        ))
+    ));
+    if plan.has_jsonc_comments {
+        for wrapped in term::wrap_plain(
+            "Note: this JSONC file contains comments; saving reformats JSON (original comments are preserved in the backup).",
+            inner,
+        ) {
+            lines.push(term::fg_gold(&wrapped));
+        }
+    }
+    if !plan.notes.is_empty() {
+        lines.push(String::new());
+        lines.push(term::fg_gold("Current entry details:"));
+        for n in &plan.notes {
+            lines.push(format!(
+                "  {}",
+                term::fg_gold(&term::truncate_plain(
+                    &format!("• {n}"),
+                    inner.saturating_sub(2)
+                ))
+            ));
+        }
+    }
+    if let Some(entry) = &plan.current_entry {
+        lines.push(String::new());
+        lines.push(term::fg_ember("Entry to remove:"));
+        for l in entry.lines() {
+            lines.push(format!(
+                "  {}",
+                term::fg_muted(&term::truncate_plain(l, inner.saturating_sub(2)))
+            ));
+        }
+    }
+    lines.push(String::new());
+    lines.push(format!(
+        "{} Confirm remove    {} Cancel",
+        term::pill_badge_crimson(" Y "),
+        term::pill_inactive_tab(" N / Esc ")
+    ));
+    (title, lines)
 }
 
 fn shorten_home(path: &std::path::Path, home: &std::path::Path) -> String {
@@ -613,83 +1345,10 @@ pub fn run_embedded(scope: Scope, style: CommandStyle) -> io::Result<Vec<ActionO
         let frame = app.render();
         term::flush_frame(&frame)?;
 
-        if let Some(key) = term::poll_key(90) {
-            if let Some(modal) = &mut app.modal {
-                match key {
-                    KeyEvent::Esc | KeyEvent::Enter | KeyEvent::Char(' ') => {
-                        app.modal = None;
-                    }
-                    KeyEvent::Char('q') | KeyEvent::Ctrl('c') => {
-                        app.modal = None;
-                        break;
-                    }
-                    KeyEvent::Up | KeyEvent::Char('k') => match modal {
-                        Modal::Snippet { scroll, .. } | Modal::ManualGuide { scroll } => {
-                            *scroll = scroll.saturating_sub(1);
-                        }
-                        Modal::Help => {}
-                    },
-                    KeyEvent::Down | KeyEvent::Char('j') => match modal {
-                        Modal::Snippet { scroll, .. } | Modal::ManualGuide { scroll } => {
-                            *scroll = scroll.saturating_add(1);
-                        }
-                        Modal::Help => {}
-                    },
-                    _ => {}
-                }
-                continue;
-            }
-
-            match key {
-                KeyEvent::Char('q') | KeyEvent::Esc | KeyEvent::Ctrl('c') => break,
-                KeyEvent::Up | KeyEvent::Char('k') => {
-                    if app.selected > 0 {
-                        app.selected -= 1;
-                    } else {
-                        app.selected = app.items.len().saturating_sub(1);
-                    }
-                }
-                KeyEvent::Down | KeyEvent::Char('j') => {
-                    if !app.items.is_empty() {
-                        app.selected = (app.selected + 1) % app.items.len();
-                    }
-                }
-                KeyEvent::Home => app.selected = 0,
-                KeyEvent::End => app.selected = app.items.len().saturating_sub(1),
-                KeyEvent::Enter | KeyEvent::Char(' ') => app.connect_selected(),
-                KeyEvent::Char('x') | KeyEvent::Char('d') | KeyEvent::Delete => {
-                    app.disconnect_selected();
-                }
-                KeyEvent::Char('a') => app.connect_all_detected(),
-                KeyEvent::Char('v') => app.open_snippet_modal(),
-                KeyEvent::Char('m') => {
-                    app.modal = Some(Modal::ManualGuide { scroll: 0 });
-                }
-                KeyEvent::Char('s') => {
-                    app.scope = match app.scope {
-                        Scope::Global => Scope::Project,
-                        Scope::Project => Scope::Global,
-                    };
-                    app.refresh();
-                    app.set_toast(
-                        format!("Switched config scope to {}", app.scope.label()),
-                        false,
-                    );
-                }
-                KeyEvent::Char('c') => {
-                    app.style = app.style.cycle_next();
-                    app.set_toast(format!("Command style: {}", app.style.label()), false);
-                }
-                KeyEvent::Char('t') => app.run_self_test(),
-                KeyEvent::Char('r') => {
-                    app.refresh();
-                    app.set_toast("Refreshed agent detection", false);
-                }
-                KeyEvent::Char('?') | KeyEvent::Char('h') => {
-                    app.modal = Some(Modal::Help);
-                }
-                _ => {}
-            }
+        if let Some(key) = term::poll_key(90)
+            && app.handle_key(key)
+        {
+            break;
         }
 
         app.tick = app.tick.wrapping_add(1);
@@ -699,4 +1358,191 @@ pub fn run_embedded(scope: Scope, style: CommandStyle) -> io::Result<Vec<ActionO
     }
 
     Ok(app.changes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::mcp_setup::harnesses::TargetOs;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn temp_env() -> (PathBuf, EnvPaths) {
+        let unique = format!(
+            "donsetch-setup-tui-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(unique);
+        let home = root.join("home");
+        let cwd = root.join("workspace");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&cwd).unwrap();
+        let env = EnvPaths {
+            xdg_config: home.join(".config"),
+            appdata: home.join("AppData").join("Roaming"),
+            local_appdata: home.join("AppData").join("Local"),
+            hermes_home: home.join(".hermes"),
+            codex_home: home.join(".codex"),
+            claude_config_dir: home.clone(),
+            omp_agent_dir: home.join(".omp").join("agent"),
+            pi_agent_dir: home.join(".pi").join("agent"),
+            home,
+            cwd,
+            os: TargetOs::Linux,
+        };
+        (root, env)
+    }
+
+    fn select_harness(app: &mut SetupApp, id: HarnessId) {
+        app.selected = app.items.iter().position(|h| h.id == id).unwrap();
+    }
+
+    #[test]
+    fn space_does_nothing_and_enter_confirms_before_writing() {
+        let (root, env) = temp_env();
+        let style = CommandStyle::Custom("/opt/donsetch".into());
+        let mut app = SetupApp::new(env.clone(), Scope::Global, style);
+        select_harness(&mut app, HarnessId::ClaudeCode);
+        let claude_path = env.config_path(HarnessId::ClaudeCode, Scope::Global);
+
+        // Space must NEVER open a modal or write anything.
+        assert!(!app.handle_key(KeyEvent::Char(' ')));
+        assert!(app.modal.is_none());
+        assert!(!claude_path.exists());
+
+        // Enter opens ConfirmConnect modal WITHOUT writing yet.
+        assert!(!app.handle_key(KeyEvent::Enter));
+        assert!(matches!(app.modal, Some(Modal::ConfirmConnect { .. })));
+        assert!(!claude_path.exists());
+
+        // Second Enter or Space inside confirmation modal must NOT confirm.
+        assert!(!app.handle_key(KeyEvent::Enter));
+        assert!(matches!(app.modal, Some(Modal::ConfirmConnect { .. })));
+        assert!(!claude_path.exists());
+        assert!(!app.handle_key(KeyEvent::Char(' ')));
+        assert!(matches!(app.modal, Some(Modal::ConfirmConnect { .. })));
+        assert!(!claude_path.exists());
+
+        // `n` cancels cleanly with zero writes.
+        assert!(!app.handle_key(KeyEvent::Char('n')));
+        assert!(app.modal.is_none());
+        assert!(!claude_path.exists());
+
+        // Enter then `y` confirms and writes.
+        assert!(!app.handle_key(KeyEvent::Enter));
+        assert!(!app.handle_key(KeyEvent::Char('y')));
+        assert!(app.modal.is_none());
+        assert!(claude_path.exists());
+        assert_eq!(app.changes.len(), 1);
+
+        // Re-pressing Enter when already identical is a no-op: no modal, no write.
+        assert!(!app.handle_key(KeyEvent::Enter));
+        assert!(app.modal.is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn replace_modal_warns_on_customized_entry_and_creates_single_session_backup() {
+        let (root, env) = temp_env();
+        let claude_path = env.config_path(HarnessId::ClaudeCode, Scope::Global);
+        let original = r#"{
+  "mcpServers": {
+    "donsetch": {
+      "type": "stdio",
+      "command": "/stable/donsetch",
+      "args": ["mcp", "--supervised"],
+      "env": {
+        "DONSETCH_CACHE_DIR": "/var/donsetch-stable"
+      }
+    }
+  }
+}
+"#;
+        fs::write(&claude_path, original).unwrap();
+
+        let style = CommandStyle::Custom("/new/donsetch5".into());
+        let mut app = SetupApp::new(env.clone(), Scope::Global, style);
+        select_harness(&mut app, HarnessId::ClaudeCode);
+
+        // Enter opens Replace confirmation modal with binary_change + dropped env.
+        app.handle_key(KeyEvent::Enter);
+        match &app.modal {
+            Some(Modal::ConfirmConnect { plan, .. }) => match &plan.kind {
+                PlanKind::Replace(diff) => {
+                    assert_eq!(
+                        diff.binary_change,
+                        Some(("/stable/donsetch".into(), "/new/donsetch5".into()))
+                    );
+                    assert!(
+                        diff.dropped
+                            .iter()
+                            .any(|d| d.contains("DONSETCH_CACHE_DIR")),
+                        "dropped: {:?}",
+                        diff.dropped
+                    );
+                }
+                other => panic!("expected Replace plan, got {other:?}"),
+            },
+            other => panic!("expected ConfirmConnect modal, got {other:?}"),
+        }
+
+        // Confirm replace with `y`: writes new config and creates one backup.
+        app.handle_key(KeyEvent::Char('y'));
+        let backup1 = app.changes[0]
+            .backup_path
+            .clone()
+            .expect("existing file must be backed up");
+        assert_eq!(fs::read_to_string(&backup1).unwrap(), original);
+
+        // Press `x` to remove -> must open ConfirmRemove modal first!
+        app.handle_key(KeyEvent::Char('x'));
+        assert!(matches!(app.modal, Some(Modal::ConfirmRemove { .. })));
+        // Confirm removal -> reuses the SAME session backup (never overwrites original backup).
+        app.handle_key(KeyEvent::Char('y'));
+        assert_eq!(app.changes[0].action, "removed");
+        assert_eq!(app.changes[0].backup_path.as_ref(), Some(&backup1));
+        assert_eq!(fs::read_to_string(&backup1).unwrap(), original);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn connect_all_asks_once_for_batch_and_skips_unchanged() {
+        let (root, env) = temp_env();
+        let claude_path = env.config_path(HarnessId::ClaudeCode, Scope::Global);
+        let codex_path = env.config_path(HarnessId::Codex, Scope::Global);
+        fs::create_dir_all(codex_path.parent().unwrap()).unwrap();
+        fs::write(&claude_path, "{}\n").unwrap();
+        fs::write(
+            &codex_path,
+            "[mcp_servers.donsetch]\ncommand = \"/opt/donsetch\"\nargs = [\"mcp\", \"--supervised\"]\n",
+        )
+        .unwrap();
+
+        let style = CommandStyle::Custom("/opt/donsetch".into());
+        let mut app = SetupApp::new(env.clone(), Scope::Global, style);
+        // Only Claude Code needs a change; Codex is already identical.
+        app.handle_key(KeyEvent::Char('a'));
+        match &app.modal {
+            Some(Modal::ConfirmConnectAll {
+                plans, unchanged, ..
+            }) => {
+                assert!(plans.iter().any(|p| p.harness == HarnessId::ClaudeCode));
+                assert!(!plans.iter().any(|p| p.harness == HarnessId::Codex));
+                assert!(unchanged.iter().any(|u| u.contains("Codex")));
+            }
+            other => panic!("expected ConfirmConnectAll modal, got {other:?}"),
+        }
+
+        // Cancel leaves Claude Code untouched.
+        app.handle_key(KeyEvent::Esc);
+        assert_eq!(fs::read_to_string(&claude_path).unwrap(), "{}\n");
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

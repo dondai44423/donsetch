@@ -814,7 +814,7 @@ pub fn print_top_help() {
     cli::print_section("Quick Start");
     for (cmd_ex, note) in [
         (
-            "donsetch mcp",
+            "donsetch setup",
             "# connect your AI agent (interactive setup UI)",
         ),
         (
@@ -871,12 +871,12 @@ pub fn print_top_help() {
             "Interactive Control Center TUI & editor (`settings [tab]`: browser, search, keys, proxies, rules)",
         ),
         (
-            "mcp",
-            "Connect an AI agent interactively (`donsetch mcp`) or run MCP daemon",
+            "setup",
+            "Connect AI agents safely (interactive UI, connect, remove, status, snippet, test)",
         ),
         (
-            "setup",
-            "Alias for `donsetch mcp` interactive agent setup & one-command connect",
+            "mcp",
+            "Start the MCP server daemon (stdio, --supervised, or --http)",
         ),
         (
             "config",

@@ -6,10 +6,10 @@ Install DonSeTch, connect an agent, and configure the local process. [Back to th
 
 ```bash
 npm install -g donsetch
-donsetch mcp
+donsetch setup
 ```
 
-The npm package has no install lifecycle scripts, so npm, pnpm and bun need no script approval. The first command (`donsetch mcp` above) downloads the matching release asset (which bundles `donsetch`, its native [Bladebro](https://github.com/dondai44423/bladebro) tier-2 companion, and platform runtime libraries), verifies its SHA256, and opens the interactive MCP agent setup UI. The tools run in the Rust binary. Pi prepares the same bundle at session start.
+The npm package has no install lifecycle scripts, so npm, pnpm and bun need no script approval. The first command (`donsetch setup` above) downloads the matching release asset (which bundles `donsetch`, its native [Bladebro](https://github.com/dondai44423/bladebro) tier-2 companion, and platform runtime libraries), verifies its SHA256, and opens the interactive agent setup UI. The tools run in the Rust binary. Pi prepares the same bundle at session start.
 
 The binary normally lives inside the package. If a system-wide package is read-only, it uses a versioned directory under your user cache instead (`donsetch/npm/<version>/<platform>`). `DONSETCH_CACHE_DIR` relocates that cache; `DONSETCH_BINARY` selects an existing executable for both CLI and Pi. No sudo is needed for the first-run download.
 
@@ -46,33 +46,38 @@ Homebrew and the [dsh plugin](https://github.com/dondai44423/donsetch-dsh) track
 
 ### Automatic setup (interactive or one command)
 
-Run `donsetch mcp` (or `donsetch setup`) in a terminal to open the interactive setup UI, or run a single command:
+Run `donsetch setup` in a terminal to open the interactive setup UI, or run a single command:
 
 ```bash
-donsetch mcp connect hermes          # Hermes Agent (~/.hermes/config.yaml)
-donsetch mcp connect opencode        # OpenCode (~/.config/opencode/opencode.json[c])
-donsetch mcp connect omp             # Oh My Pi (~/.omp/agent/mcp.json)
-donsetch mcp connect pi              # Pi (native extension: pi install npm:donsetch)
-donsetch mcp connect claude-code     # Claude Code CLI (~/.claude.json)
-donsetch mcp connect claude-desktop  # Claude Desktop app (macOS, Linux, Windows incl. MSIX)
-donsetch mcp connect codex           # Codex CLI & Desktop app (~/.codex/config.toml)
-donsetch mcp connect cursor          # Cursor (~/.cursor/mcp.json)
-donsetch mcp connect mcp-json        # Workspace ./.mcp.json
-donsetch mcp connect all             # Every detected agent on this machine
+donsetch setup connect hermes          # Hermes Agent (~/.hermes/config.yaml)
+donsetch setup connect opencode        # OpenCode (~/.config/opencode/opencode.json[c])
+donsetch setup connect omp             # Oh My Pi (~/.omp/agent/mcp.json)
+donsetch setup connect pi              # Pi (native extension: pi install npm:donsetch)
+donsetch setup connect claude-code     # Claude Code CLI (~/.claude.json)
+donsetch setup connect claude-desktop  # Claude Desktop app (macOS, Linux, Windows incl. MSIX)
+donsetch setup connect codex           # Codex CLI & Desktop app (~/.codex/config.toml)
+donsetch setup connect cursor          # Cursor (~/.cursor/mcp.json)
+donsetch setup connect mcp-json        # Workspace ./.mcp.json
+donsetch setup connect all             # Every detected agent on this machine
 ```
 
-All config edits preserve existing keys, comments, and other MCP servers, strip UTF-8 BOMs and JSONC comments safely, validate syntax before atomic writes, and pin the verified absolute binary path (stripping Windows `\\?\` verbatim prefixes and resolving Homebrew symlinks) so desktop apps never hit `PATH` errors.
+Safety guarantees across every harness:
+
+- **Confirm every write in the UI:** `Enter` opens a confirmation modal naming the config path, whether `donsetch` is being added or replaced, and the exact entry to write (`Space` does nothing; `y` confirms, `n`/`Esc` cancels). `a` lists every file in one batch prompt, and `x`/`d`/`Delete` confirms before removing.
+- **Protect customized entries:** identical entries are a no-op (no prompt, no write). When an existing `donsetch` entry differs (for example custom `env` like `DONSETCH_CACHE_DIR`, extra `args`, a different binary path, or Codex `[mcp_servers.donsetch.env]`), the UI shows the old/new entries and names everything that would be lost, while non-interactive `donsetch setup connect` leaves the file untouched, prints the diff, and exits non-zero unless `--replace` (or `--force`) is passed.
+- **Automatic per-session backups:** before the first write to any existing config file, DonSeTch copies it to `<name>.donsetch-backup-<timestamp>` next to the original (preserving `0600` permissions on sensitive configs and keeping dotfiles symlinks intact) and prints the backup path. YAML (Hermes) and TOML (Codex) preserve comments in place; JSON/JSONC files are re-serialized with pretty-printing and warn when JSONC comments exist (the backup keeps the original file verbatim).
+- **Clean separation from `donsetch mcp`:** `donsetch mcp` always starts the MCP server (printing a one-line stderr hint pointing to `donsetch setup` when run in a terminal). Legacy `donsetch mcp connect|remove|status|snippet|test|setup` commands remain as working aliases with a stderr deprecation notice.
 
 | Command | Purpose |
 |---|---|
-| `donsetch mcp` | Open interactive Crimson-Noir setup TUI (piped stdio starts MCP server directly) |
-| `donsetch mcp connect <agent> [--project] [--npx] [--dry-run]` | Configure one harness (or `all` detected) |
-| `donsetch mcp remove <agent> [--project]` | Remove DonSeTch cleanly from that harness |
-| `donsetch mcp status [--project] [--json]` | Inspect detected and connected harnesses |
-| `donsetch mcp snippet [agent] [--http]` | Print manual copy-paste config with your exact binary path |
-| `donsetch mcp test [--json]` | Run a live JSON-RPC `initialize` + `tools/list` handshake self-test |
+| `donsetch setup [--project]` | Open interactive Crimson-Noir setup TUI (every write confirms first) |
+| `donsetch setup connect <agent\|all> [--replace] [--project] [--npx] [--dry-run] [--json]` | Configure one harness (or `all` detected); refuses differing entries without `--replace`/`--force` |
+| `donsetch setup remove <agent> [--project] [--dry-run] [--json]` | Remove DonSeTch cleanly from that harness (backs up original first) |
+| `donsetch setup status [--project] [--json]` | Inspect detected and connected harnesses |
+| `donsetch setup snippet [agent] [--http]` | Print manual copy-paste config with your exact binary path |
+| `donsetch setup test [--json]` | Run a live JSON-RPC `initialize` + `tools/list` handshake self-test |
 
-The same interactive wizard is also available inside `donsetch settings` → **Server** → **Connect AI Agents**.
+The same interactive wizard is also available inside `donsetch settings` → **Server** → **Connect AI Agents** (`donsetch settings server`).
 
 ### Manual setup (any MCP client)
 
@@ -98,7 +103,7 @@ mcp_servers:
     args: ["mcp", "--supervised"]
 ```
 
-OpenCode (`~/.config/opencode/opencode.json` — v2 uses `mcp.servers.donsetch`, v1 uses `mcp.donsetch`; `donsetch mcp connect opencode` detects the right layout automatically):
+OpenCode (`~/.config/opencode/opencode.json` — v2 uses `mcp.servers.donsetch`, v1 uses `mcp.donsetch`; `donsetch setup connect opencode` detects the right layout automatically):
 
 ```json
 {
@@ -121,7 +126,7 @@ command = "donsetch"
 args = ["mcp", "--supervised"]
 ```
 
-Restart the client after editing its configuration. The supervised daemon (`--supervised`) restarts after a crash. Use `--stdio` if you ever want to run the raw stdio JSON-RPC server interactively in a terminal. Without a global install, an npm launcher entry can use `"command": "npx"` and `"args": ["-y", "donsetch", "mcp", "--supervised"]` (or pass `--npx` to `donsetch mcp connect`).
+Restart the client after editing its configuration. The supervised daemon (`--supervised`) restarts after a crash. `donsetch mcp` always starts the MCP server directly (use `--stdio` if you want to override `[transport] kind = "http"` in `donsetch.toml`). Without a global install, an npm launcher entry can use `"command": "npx"` and `"args": ["-y", "donsetch", "mcp", "--supervised"]` (or pass `--npx` to `donsetch setup connect`).
 
 ## HTTP transport
 

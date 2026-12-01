@@ -39,6 +39,12 @@ pub(crate) struct ProbeResult {
 
 pub async fn run(args: &[String]) {
     cli::init();
+    // Asking for help on any subcommand (e.g. `proxy clear --help`) MUST print
+    // help and return — never execute a destructive action.
+    if args.iter().skip(2).any(|a| a == "-h" || a == "--help") {
+        help();
+        return;
+    }
     let sub = args.get(2).map(|s| s.as_str()).unwrap_or("help");
 
     // Each subcommand declares its own flags; an unknown one is refused

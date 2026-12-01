@@ -94,7 +94,7 @@ pub fn unknown_command(cmd: &str, known: &[&str]) -> ! {
         crate::diag!("  tip: a similar command exists: '{tip}' (try `donsetch {tip} --help`)");
     } else {
         crate::diag!(
-            "  tip: run `donsetch mcp` to connect an AI agent, `donsetch settings` to configure, or `donsetch --help` for all commands."
+            "  tip: run `donsetch setup` to connect an AI agent, `donsetch settings` to configure, or `donsetch --help` for all commands."
         );
     }
     crate::diag!("");

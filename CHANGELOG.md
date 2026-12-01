@@ -1,5 +1,28 @@
 # Changelog
 
+## [5.7.6] - 2026-12-02
+
+### Changed
+
+- **Separated `donsetch mcp` (server only) from `donsetch setup` (#497):**
+  - `donsetch mcp` now always starts the MCP server daemon (stdio or Streamable HTTP) — never opening the config editor on a terminal. When started in stdio mode on a terminal, it prints a single stderr hint (`serving MCP on stdio; press Ctrl-C to stop. To connect an AI agent, run \`donsetch setup\`.`) and keeps serving.
+  - `donsetch setup` is now the primary command for interactive agent setup and `connect` / `remove` / `status` / `snippet` / `test`, with separate, focused `donsetch mcp --help` and `donsetch setup --help` screens. Existing `donsetch mcp connect|remove|status|snippet|test|setup` commands remain as working aliases with a stderr deprecation notice (keeping `--json` stdout pure).
+
+### Added
+
+- **Safe, confirmed writes, customized-entry diff protection, and automatic backups in `donsetch setup` (#497):**
+  - **Every write in the setup TUI confirms first:** `Space` no longer writes on the agent list; `Enter` opens a scrollable confirmation modal naming the config path, whether `donsetch` is being added or replaced, and the exact entry to write (`y` confirms, `n`/`Esc` cancels; `Enter`/`Space` cannot confirm). `a` previews every affected agent and file in one batch confirmation modal, and `x`/`d`/`Delete` confirms before removing.
+  - **Customized-entry protection & true no-ops:** identical existing entries are a no-op (no prompt, no backup, no write; empty `"env": {}` objects matching identical command/args are treated as unchanged). When an existing `donsetch` entry differs across any of the 9 harnesses (JSON, OpenCode v1/v2 `environment`, Oh My Pi `disabledServers`, Hermes YAML, Codex TOML `[mcp_servers.donsetch.env]`/subtables, or Pi `settings.json`), the TUI shows the old vs new entry, flags binary changes (`This entry currently runs X; replace it with Y?`), and lists every dropped env var, extra arg, key, or subtable. Non-interactive `donsetch setup connect` leaves differing entries untouched, prints the full diff, and exits non-zero unless `--replace` (or `--force`) is passed.
+  - **Automatic per-session backups & symlink preservation:** before the first write to any existing config file in a session, DonSeTch copies it to a sibling `<name>.donsetch-backup-<YYYYMMDD-HHMMSS>` file (preserving `0600` permissions on sensitive configs, keeping dotfiles symlinks intact, flagging JSONC comment reformatting before write, and printing the backup path in CLI output, `--json`, TUI toasts, and post-TUI exit summary).
+
+### Fixed
+
+- **CLI safety & edge-case fixes across management commands:**
+  - `--help` / `-h` on any subcommand (`donsetch keys clear --help`, `donsetch proxy clear --help`, `donsetch settings reset --help`, `donsetch setup connect --help`, `donsetch mcp --http --help`) now prints help safely instead of executing destructive actions, starting the server, or failing on missing positionals.
+  - `donsetch mcp --stdio` and `--supervised` now override `[transport] kind = "http"` in `donsetch.toml` / `DONSETCH_TRANSPORT__KIND=http` (fixing `donsetch setup test` when HTTP transport is configured), and `donsetch setup test` now surfaces child stderr startup errors when a handshake fails.
+  - `donsetch setup --project` / `--npx` / `--use-path` / `--command` now pass flags to interactive setup instead of failing with `unknown subcommand`, `donsetch setup <agent>` shorthand validates flags through `cli::args::Spec`, and `donsetch setup connect all --json` always emits one valid JSON document even on partial conflicts/errors.
+  - Fixed Hermes YAML block editing swallowing trailing sibling/footer comments and Codex TOML stripping swallowing trailing `[[array_of_tables]]` sections or missing single-quoted `[mcp_servers.'donsetch'.*]` subtables.
+
 ## [5.7.5] - 2026-12-01
 
 ### Added

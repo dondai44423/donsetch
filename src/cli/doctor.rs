@@ -2312,21 +2312,24 @@ fn print_mcp_section() {
             any_found = true;
             cli::check_dim(
                 &format!("{} (detected)", st.name),
-                &format!("not connected yet — run `donsetch mcp connect {}`", st.slug),
+                &format!(
+                    "not connected yet — run `donsetch setup connect {}`",
+                    st.slug
+                ),
             );
         }
     }
     if !any_found {
         cli::check_dim(
             "MCP clients",
-            "none auto-detected — run `donsetch mcp` to set up any agent interactively",
+            "none auto-detected — run `donsetch setup` to set up any agent interactively",
         );
     }
     println!();
     println!(
-        "      {} Run {} for interactive one-click setup (Hermes, OpenCode, Oh My Pi, Pi, Claude, Codex).",
+        "      {} Run {} for interactive agent setup (Hermes, OpenCode, Oh My Pi, Pi, Claude, Codex).",
         cli::cyan("Tip:"),
-        cli::bold("donsetch mcp")
+        cli::bold("donsetch setup")
     );
     let generic = format!(
         "{{\"mcpServers\": {{\"donsetch\": {{\"command\": {}, \
@@ -2349,7 +2352,7 @@ fn print_mcp_section() {
     }
     if npm_install {
         println!(
-            "      Without a global PATH entry, use `donsetch mcp --npx` or `npx -y donsetch mcp --supervised`."
+            "      Without a global PATH entry, use `donsetch setup --npx` or `npx -y donsetch mcp --supervised`."
         );
     }
     println!("      Supervised mode restarts donsetch if it is ever killed,");

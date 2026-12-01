@@ -980,9 +980,18 @@ impl App {
                     crate::cli::mcp_setup::harnesses::CommandStyle::Absolute,
                 ) {
                     Ok(changes) if !changes.is_empty() => {
+                        let backups = changes.iter().filter(|c| c.backup_path.is_some()).count();
+                        let bnote = if backups > 0 {
+                            format!(
+                                " ({backups} backup{} saved)",
+                                if backups == 1 { "" } else { "s" }
+                            )
+                        } else {
+                            String::new()
+                        };
                         self.set_toast(
                             format!(
-                                "Updated {} MCP agent config{}",
+                                "Updated {} MCP agent config{}{bnote}",
                                 changes.len(),
                                 if changes.len() == 1 { "" } else { "s" }
                             ),
@@ -3116,17 +3125,17 @@ impl App {
             Row::McpSetup => {
                 out.push(term::fg_white_bold("Interactive MCP Agent Setup"));
                 out.push(term::fg_crimson(
-                    "donsetch mcp  ·  donsetch mcp connect <agent>",
+                    "donsetch setup  ·  donsetch setup connect <agent>",
                 ));
                 out.push(String::new());
                 for line in term::wrap_plain(
-                    "Auto-detect and configure DonSeTch inside Hermes Agent, OpenCode, Oh My Pi, Pi, Claude Code, Claude Desktop, Codex (CLI & Desktop), Cursor, or .mcp.json — preserving all existing settings and comments.",
+                    "Auto-detect and configure DonSeTch inside Hermes Agent, OpenCode, Oh My Pi, Pi, Claude Code, Claude Desktop, Codex (CLI & Desktop), Cursor, or .mcp.json. Every write confirms first, warns before replacing custom entries, and backs up existing files.",
                     width,
                 ) {
                     out.push(term::fg_soft(&line));
                 }
                 out.push(String::new());
-                out.push(term::fg_cyan("Enter      Launch MCP Setup wizard"));
+                out.push(term::fg_cyan("Enter      Launch Agent Setup wizard"));
             }
             Row::Preset(preset) => {
                 out.push(term::fg_white_bold(preset.name));

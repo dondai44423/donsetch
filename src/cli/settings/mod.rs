@@ -17,6 +17,12 @@ use schema::{PRESETS, SETTINGS, TabId};
 
 pub async fn run(args: &[String]) {
     cli::init();
+    // Asking for help on any subcommand (e.g. `settings reset --help`) MUST
+    // print help cleanly rather than executing or rejecting.
+    if args.iter().skip(2).any(|a| a == "-h" || a == "--help") {
+        help();
+        return;
+    }
     let sub = args.get(2).map(String::as_str);
 
     match sub {
