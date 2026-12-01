@@ -1246,7 +1246,7 @@ dependencies = [
 
 [[package]]
 name = "donsetch"
-version = "5.7.3"
+version = "5.7.4"
 dependencies = [
  "axum",
  "base64 0.23.1",
