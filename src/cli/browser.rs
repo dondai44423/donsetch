@@ -11,7 +11,9 @@ use crate::DISPLAY_NAME;
 use crate::cli;
 use crate::fetch::browser;
 
-const SUBS: &[&str] = &["on", "off", "harvest", "install", "status", "warm", "reset"];
+const SUBS: &[&str] = &[
+    "on", "off", "harvest", "install", "status", "warm", "reset", "manage", "ui",
+];
 
 pub async fn run(args: &[String]) {
     let rest = args.get(2..).unwrap_or(&[]);
@@ -88,10 +90,26 @@ pub async fn run(args: &[String]) {
             cli::args::Spec::new("browser warm", "donsetch browser warm", &[]).reject(flag_args);
             warm().await;
         }
-        "reset" | "wipe" => {
-            let usage = "donsetch browser reset [host] [--keep-cookies] [--contracts]";
-            cli::args::Spec::new("browser reset", usage, &["--keep-cookies", "--contracts"])
+        "manage" | "ui" | "tui" => {
+            cli::args::Spec::new("browser manage", "donsetch browser manage", &[])
                 .reject(flag_args);
+            crate::cli::settings::open_tab(crate::cli::settings::schema::TabId::Browser).await;
+        }
+        "reset" | "wipe" => {
+            let usage = "donsetch browser reset [host] [--keep-cookies] [--contracts] [--yes|-y] [--interactive|-i]";
+            cli::args::Spec::new(
+                "browser reset",
+                usage,
+                &[
+                    "--keep-cookies",
+                    "--contracts",
+                    "--yes",
+                    "-y",
+                    "--interactive",
+                    "-i",
+                ],
+            )
+            .reject(flag_args);
             match parse_reset_args(flag_args) {
                 Ok(opts) => reset(opts).await,
                 Err(msg) => {
@@ -118,16 +136,19 @@ pub async fn run(args: &[String]) {
 pub fn help() {
     println!(
         "donsetch browser — tier 2: the owned browser that renders a walled page\n\n\
-USAGE\n  donsetch browser [status|on|off|harvest [on|off]|install [--force]|warm|reset [host] [--keep-cookies] [--contracts]]\n\n\
+USAGE\n  donsetch browser [status|manage|on|off|harvest [on|off]|install [--force]|warm|reset [host] [--keep-cookies] [--contracts] [--yes] [--interactive]]\n\n\
   status              the switch, harvest mode, installed Bladebro, lanes, and\n                      what renders have learned per host (default)\n\
+  manage              open the interactive Browser Settings TUI (lanes, learned hosts,\n                      cookies, replay contracts, selective & full reset)\n\
   on                  allow tier 2 (the default): a wall or a shell is rendered once\n\
   off                 never start a browser for a fetch; the local engine is the whole system\n\
   harvest [on|off]    enable or disable harvesting clearance cookies & API contracts\n                      from renders (off = ~0.7-2.4s faster renders matching raw\n                      Bladebro speed; on = later pages drop to sub-second plain HTTP)\n\
   install [--force]   download & SHA-256-verify the native Bladebro companion binary\n                      (bundled automatically in releases and auto-installed when missing)\n\
   warm                start one lane now, so the next escalation is milliseconds, not seconds\n\
-  reset [host]        stop lanes and clear browser data, learned ledger, and harvested\n                      cookies/contracts (or pass a host to reset only that host)\n\
-                      --keep-cookies  keep harvested/session cookies in v5/state.json\n\
-                      --contracts     clear only mined replay contracts (keeps cookies, renders & warm lanes)\n\n\
+  reset [host]        stop lanes and clear browser data, learned ledger, and harvested\n                      cookies/contracts (or pass a host to reset only that host;\n                      prompts safely on a TTY when cookies would be deleted)\n\
+                      --keep-cookies   keep harvested/session cookies in v5/state.json\n\
+                      --contracts      clear only mined replay contracts (keeps cookies, renders & warm lanes)\n\
+                      --yes, -y        skip interactive confirmation prompt (for scripts/automation)\n\
+                      --interactive,-i open the interactive Browser Settings TUI\n\n\
 The browser navigates and reads: donsetch never clicks, types, injects a solver\n\
 or signs in, and a rendered challenge page is still reported as a wall. The lane\n\
 is a real browser with its own stealth, so a check it clears by itself is its\n\
@@ -339,6 +360,8 @@ struct ResetOpts {
     host: Option<String>,
     keep_cookies: bool,
     contracts_only: bool,
+    yes: bool,
+    interactive: bool,
 }
 
 fn parse_reset_args(args: &[String]) -> Result<ResetOpts, String> {
@@ -347,6 +370,8 @@ fn parse_reset_args(args: &[String]) -> Result<ResetOpts, String> {
         match arg.as_str() {
             "--keep-cookies" => opts.keep_cookies = true,
             "--contracts" => opts.contracts_only = true,
+            "--yes" | "-y" => opts.yes = true,
+            "--interactive" | "-i" => opts.interactive = true,
             other if other.starts_with('-') => {
                 return Err(format!("unexpected argument '{other}' found"));
             }
@@ -364,14 +389,105 @@ fn parse_reset_args(args: &[String]) -> Result<ResetOpts, String> {
     Ok(opts)
 }
 
-async fn reset(opts: ResetOpts) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InteractiveChoice {
+    ContractsOnly,
+    KeepCookies,
+    FullReset,
+    OpenTui,
+    Cancel,
+}
+
+fn parse_interactive_choice(input: &str) -> InteractiveChoice {
+    match input.trim().to_ascii_lowercase().as_str() {
+        "1" | "c" | "contracts" => InteractiveChoice::ContractsOnly,
+        "" | "2" | "k" | "keep" => InteractiveChoice::KeepCookies,
+        "3" | "f" | "full" | "all" => InteractiveChoice::FullReset,
+        "4" | "t" | "tui" | "ui" | "settings" => InteractiveChoice::OpenTui,
+        _ => InteractiveChoice::Cancel,
+    }
+}
+
+fn prompt_host_reset_choice(
+    target: &str,
+    cookies: usize,
+    contracts: usize,
+    renders: usize,
+) -> InteractiveChoice {
+    use std::io::Write as _;
+    cli::print_kv(
+        "found",
+        &format!(
+            "{cookies} cookie(s) · {contracts} replay contract(s) · {renders} cached render(s) for {target}"
+        ),
+    );
+    println!();
+    println!("  Choose what to reset for {target}:");
+    println!("    [1] Clear replay contracts only (keeps cookies, renders & warm lanes)");
+    println!(
+        "    [2] Reset host, keep cookies (recommended — clears renders, backoff & contracts)"
+    );
+    println!("    [3] Full reset (also deletes {cookies} cookie(s))");
+    println!("    [4] Open interactive Browser Settings TUI (`donsetch settings browser`)");
+    println!("    [q] Cancel");
+    print!("\n  Choice [2]: ");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    if std::io::stdin().read_line(&mut line).is_err() {
+        return InteractiveChoice::Cancel;
+    }
+    parse_interactive_choice(&line)
+}
+
+async fn reset(mut opts: ResetOpts) {
+    if opts.interactive {
+        crate::cli::settings::open_tab(crate::cli::settings::schema::TabId::Browser).await;
+        return;
+    }
     cli::print_title(&format!("{DISPLAY_NAME} Browser tier"));
     println!();
-    if let Some(raw_host) = opts.host.as_deref() {
-        let target = normalize_reset_host(raw_host);
+    if let Some(raw_host) = opts.host.clone() {
+        let target = normalize_reset_host(&raw_host);
         if target.is_empty() {
             crate::diag!("{} invalid host '{raw_host}'", cli::icon_fail());
             std::process::exit(1);
+        }
+        // When a human invokes `donsetch browser reset <host>` on a TTY with no
+        // explicit mode flags and the host has stored cookies, offer a safe
+        // interactive menu instead of silently dropping session cookies (#496).
+        let interactive_tty = {
+            use std::io::IsTerminal as _;
+            std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+        };
+        if interactive_tty && !opts.keep_cookies && !opts.contracts_only && !opts.yes {
+            let (cookies, contracts) = crate::fetch::layer::persisted_host_counts(&target);
+            if cookies > 0 {
+                let renders = browser::store::host_render_counts()
+                    .get(&target)
+                    .copied()
+                    .unwrap_or(0);
+                match prompt_host_reset_choice(&target, cookies, contracts, renders) {
+                    InteractiveChoice::ContractsOnly => {
+                        opts.contracts_only = true;
+                        opts.keep_cookies = true;
+                    }
+                    InteractiveChoice::KeepCookies => {
+                        opts.keep_cookies = true;
+                    }
+                    InteractiveChoice::FullReset => {}
+                    InteractiveChoice::OpenTui => {
+                        crate::cli::settings::open_tab(
+                            crate::cli::settings::schema::TabId::Browser,
+                        )
+                        .await;
+                        return;
+                    }
+                    InteractiveChoice::Cancel => {
+                        cli::print_kv("reset", "cancelled (nothing changed)");
+                        return;
+                    }
+                }
+            }
         }
         if opts.contracts_only {
             let mut ghost = crate::state::GhostState::load();
@@ -661,20 +777,13 @@ mod tests {
 
     #[test]
     fn parse_reset_args_accepts_host_and_flags_in_any_order() {
-        assert_eq!(
-            parse_reset_args(&[]).unwrap(),
-            ResetOpts {
-                host: None,
-                keep_cookies: false,
-                contracts_only: false,
-            }
-        );
+        assert_eq!(parse_reset_args(&[]).unwrap(), ResetOpts::default());
         assert_eq!(
             parse_reset_args(&s(&["www.reddit.com", "--keep-cookies"])).unwrap(),
             ResetOpts {
                 host: Some("www.reddit.com".into()),
                 keep_cookies: true,
-                contracts_only: false,
+                ..ResetOpts::default()
             }
         );
         assert_eq!(
@@ -682,7 +791,7 @@ mod tests {
             ResetOpts {
                 host: Some("www.reddit.com".into()),
                 keep_cookies: true,
-                contracts_only: false,
+                ..ResetOpts::default()
             }
         );
         // --contracts implies keep_cookies.
@@ -692,16 +801,45 @@ mod tests {
                 host: Some("www.reddit.com".into()),
                 keep_cookies: true,
                 contracts_only: true,
+                ..ResetOpts::default()
             }
         );
         assert_eq!(
             parse_reset_args(&s(&["--contracts"])).unwrap(),
             ResetOpts {
-                host: None,
                 keep_cookies: true,
                 contracts_only: true,
+                ..ResetOpts::default()
             }
         );
+        assert_eq!(
+            parse_reset_args(&s(&["www.reddit.com", "-y"])).unwrap(),
+            ResetOpts {
+                host: Some("www.reddit.com".into()),
+                yes: true,
+                ..ResetOpts::default()
+            }
+        );
+        assert_eq!(
+            parse_reset_args(&s(&["-i"])).unwrap(),
+            ResetOpts {
+                interactive: true,
+                ..ResetOpts::default()
+            }
+        );
+        // Safe interactive prompt parser defaults to KeepCookies on bare Enter.
+        assert_eq!(parse_interactive_choice(""), InteractiveChoice::KeepCookies);
+        assert_eq!(
+            parse_interactive_choice("1"),
+            InteractiveChoice::ContractsOnly
+        );
+        assert_eq!(
+            parse_interactive_choice("2"),
+            InteractiveChoice::KeepCookies
+        );
+        assert_eq!(parse_interactive_choice("3"), InteractiveChoice::FullReset);
+        assert_eq!(parse_interactive_choice("4"), InteractiveChoice::OpenTui);
+        assert_eq!(parse_interactive_choice("q"), InteractiveChoice::Cancel);
         // Negative: two positional hosts or unknown flag are rejected.
         assert!(parse_reset_args(&s(&["a.test", "b.test"])).is_err());
         assert!(parse_reset_args(&s(&["--unknown"])).is_err());
@@ -756,6 +894,7 @@ mod tests {
             host: Some("www.reddit.com".into()),
             keep_cookies: true,
             contracts_only: true,
+            ..ResetOpts::default()
         })
         .await;
         let check1 = donsetch_fetch::Session::at(&state_path);
@@ -775,6 +914,7 @@ mod tests {
             host: Some("www.reddit.com".into()),
             keep_cookies: true,
             contracts_only: false,
+            ..ResetOpts::default()
         })
         .await;
         let check2 = donsetch_fetch::Session::at(&state_path);
@@ -793,6 +933,8 @@ mod tests {
             host: Some("www.reddit.com".into()),
             keep_cookies: false,
             contracts_only: false,
+            yes: true,
+            ..ResetOpts::default()
         })
         .await;
         let check3 = donsetch_fetch::Session::at(&state_path);

@@ -340,6 +340,33 @@ pub fn clear_host(host: &str) -> usize {
     removed
 }
 
+/// Count cached render snapshots per host (lowercased) in `<cache>/browser/renders`.
+pub fn host_render_counts() -> std::collections::BTreeMap<String, usize> {
+    let mut counts = std::collections::BTreeMap::new();
+    let Ok(entries) = std::fs::read_dir(root()) else {
+        return counts;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        if let Some(host) = std::fs::read(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+            .and_then(|v| {
+                v.get("url")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|u| url::Url::parse(u).ok())
+                    .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+            })
+        {
+            *counts.entry(host).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

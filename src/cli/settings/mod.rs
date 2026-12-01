@@ -20,7 +20,44 @@ pub async fn run(args: &[String]) {
     let sub = args.get(2).map(String::as_str);
 
     match sub {
-        None => run_interactive_or_summary().await,
+        None => run_interactive_or_summary(TabId::Search).await,
+        Some("--tab") => {
+            let Some(name) = args.get(3).map(String::as_str) else {
+                crate::diag!(
+                    "donsetch settings --tab requires a tab name (search|fetch|providers|proxies|browser|server|rules|presets)"
+                );
+                std::process::exit(1);
+            };
+            let Some(tab) = TabId::from_name(name) else {
+                crate::diag!(
+                    "donsetch settings: unknown tab '{name}' (expected search|fetch|providers|proxies|browser|server|rules|presets)"
+                );
+                std::process::exit(1);
+            };
+            cli::args::Spec::new(
+                "settings --tab",
+                "donsetch settings --tab <search|fetch|providers|proxies|browser|server|rules|presets>",
+                &[],
+            )
+            .reject(&args[4..]);
+            run_interactive_or_summary(tab).await;
+        }
+        Some(tab_arg) if tab_arg.starts_with("--tab=") => {
+            let name = tab_arg.trim_start_matches("--tab=");
+            let Some(tab) = TabId::from_name(name) else {
+                crate::diag!(
+                    "donsetch settings: unknown tab '{name}' (expected search|fetch|providers|proxies|browser|server|rules|presets)"
+                );
+                std::process::exit(1);
+            };
+            cli::args::Spec::new(
+                "settings --tab",
+                "donsetch settings --tab <search|fetch|providers|proxies|browser|server|rules|presets>",
+                &[],
+            )
+            .reject(&args[3..]);
+            run_interactive_or_summary(tab).await;
+        }
         Some("help" | "-h" | "--help") => help(),
         Some("path") => {
             cli::args::Spec::new("settings path", "donsetch settings path", &[]).reject(&args[3..]);
@@ -78,16 +115,42 @@ pub async fn run(args: &[String]) {
             .reject(&args[3..]);
             cmd_preset(&args[3..]);
         }
+        Some(other) if TabId::from_name(other).is_some() => {
+            let tab = TabId::from_name(other).expect("checked");
+            cli::args::Spec::new(
+                "settings",
+                "donsetch settings [tab|list|get|set|reset|preset|path]",
+                &[],
+            )
+            .reject(&args[3..]);
+            run_interactive_or_summary(tab).await;
+        }
         Some(other) if other.starts_with('-') => {
             cli::args::Spec::new(
                 "settings",
-                "donsetch settings [list|get|set|reset|preset|path]",
+                "donsetch settings [--tab TAB|list|get|set|reset|preset|path]",
                 &[],
             )
+            .with_valued(&["--tab"])
             .reject(&args[2..]);
         }
         Some(other) => {
-            const SUBS: &[&str] = &["list", "get", "set", "reset", "preset", "path"];
+            const SUBS: &[&str] = &[
+                "list",
+                "get",
+                "set",
+                "reset",
+                "preset",
+                "path",
+                "search",
+                "fetch",
+                "providers",
+                "proxies",
+                "browser",
+                "server",
+                "rules",
+                "presets",
+            ];
             crate::diag!("donsetch settings: unknown subcommand '{other}'");
             if let Some(tip) = cli::args::suggest(other, SUBS) {
                 crate::diag!("  tip: a similar subcommand exists: '{tip}'");
@@ -112,10 +175,18 @@ fn load_or_exit() -> Loaded {
     }
 }
 
-async fn run_interactive_or_summary() {
+/// Open the interactive `donsetch settings` Control Center directly on `tab`
+/// (used by `donsetch settings <tab>`, `donsetch settings --tab <tab>`, and
+/// `donsetch browser manage` / `donsetch browser reset --interactive`).
+pub async fn open_tab(tab: TabId) {
+    cli::init();
+    run_interactive_or_summary(tab).await;
+}
+
+async fn run_interactive_or_summary(initial_tab: TabId) {
     let loaded = load_or_exit();
     if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-        match tui::run(loaded).await {
+        match tui::run_on_tab(loaded, initial_tab).await {
             Ok(Some(summary)) => {
                 println!("  {} {summary}", cli::icon_pass());
                 println!(
@@ -505,7 +576,11 @@ pub fn help() {
     cli::print_section("Interactive Control Center");
     cli::print_opt(
         "(no arguments)",
-        "Open the interactive TUI (toggles, sliders, BYOK keys, proxies, rules, presets)",
+        "Open the interactive TUI (search, fetch, providers, proxies, browser hosts, MCP, rules, presets)",
+    );
+    cli::print_opt(
+        "<tab> | --tab <tab>",
+        "Jump straight to a tab (search|fetch|providers|proxies|browser|server|rules|presets)",
     );
 
     cli::print_section("Scriptable Subcommands (Agents & Automation)");

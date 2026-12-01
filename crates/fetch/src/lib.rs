@@ -510,6 +510,16 @@ impl Session {
         lock(&self.state).count_contracts_for_host(host)
     }
 
+    /// Count cookies currently stored for `host` (including covering parent domains).
+    pub fn cookie_count_for_host(&self, host: &str) -> usize {
+        lock(&self.state).count_cookies_for_host(host)
+    }
+
+    /// Inventory of `(cookies, contracts)` per host currently stored in this session.
+    pub fn host_inventory(&self) -> std::collections::BTreeMap<String, (usize, usize)> {
+        lock(&self.state).host_inventory()
+    }
+
     /// Prove candidate cookies in complete isolation (cloned worker state; never
     /// mutates the live shared jar). Returns a [`CookieProof`] checked against
     /// the generic content contract (`Class::Content`).

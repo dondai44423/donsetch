@@ -1,5 +1,16 @@
 # Changelog
 
+## [5.7.5] - 2026-12-01
+
+### Added
+
+- **Interactive Browser, Search, Fetch, and Proxy controls in `donsetch settings` TUI:**
+  - **Browser tab (`donsetch settings browser` / `donsetch browser manage`):** added live **Browser Controls & Lanes** (warm lane, stop lanes, install/update Bladebro, clear all replay contracts, reset all keeping cookies, full reset with safety confirmation modal) and an interactive **Learned Hosts** browser showing live per-host cookies, replay contracts, cached renders, and backoff status with a 3-choice reset modal (`Enter`), quick hotkeys (`c` clear contracts only, `x`/`K` reset host keeping cookies, `d` full reset confirmation, `r` refresh), and live `/` search.
+  - **Direct tab jumping:** `donsetch settings <tab>` and `donsetch settings --tab <tab>` jump straight to any tab (`search`, `fetch`, `providers`, `proxies`, `browser`, `server`, `rules`, `presets`, plus aliases like `keys`).
+  - **Interactive operational resets across remaining tabs:** added **Reset Search Engine Health & Backoff** on the Search tab, **Clear Fetch Page Cache (Keep Cookies)** on the Fetch tab, and **Reset Burned Proxy & Direct Health** on the Proxies tab, all also discoverable via `/` search.
+  - **Beginner-friendly `donsetch browser reset` TTY prompt & flags:** running `donsetch browser reset <host>` in an interactive terminal when `<host>` has harvested cookies now prompts with exact cookie/contract/render counts and a safe default (`[2] Reset host, keep cookies`), plus `[1]` contracts only, `[3]` full reset, `[4]` open Browser Settings TUI, and `[q]` cancel. Added `--interactive`/`-i` and `--yes`/`-y`; non-TTY scripts and explicit flags (`--contracts`, `--keep-cookies`, `--yes`) never prompt.
+- **Hard dual-surface TUI parity rule in `AGENTS.md`:** codified that every new config knob, CLI management flag, or operational action must ship both scriptable CLI flags and a beginner-friendly interactive control inside `donsetch settings`.
+
 ## [5.7.4] - 2026-12-01
 
 ### Added

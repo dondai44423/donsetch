@@ -779,6 +779,50 @@ pub fn sibling_contract_count(host: &str) -> Option<(String, usize)> {
     (count > 0).then_some((sibling, count))
 }
 
+/// Persisted `(cookies, contracts)` counts for `host` in `v5/state.json`.
+pub fn persisted_host_counts(host: &str) -> (usize, usize) {
+    if crate::config::cfg().state.no_disk_state {
+        return (0, 0);
+    }
+    let path = state_path();
+    if !path.is_file() {
+        return (0, 0);
+    }
+    let session = donsetch_fetch::Session::at(path);
+    (
+        session.cookie_count_for_host(host),
+        session.contract_count_for_host(host),
+    )
+}
+
+/// Inventory of `(cookies, contracts)` for every persisted host in `v5/state.json`.
+pub fn persisted_host_inventory() -> std::collections::BTreeMap<String, (usize, usize)> {
+    if crate::config::cfg().state.no_disk_state {
+        return std::collections::BTreeMap::new();
+    }
+    let path = state_path();
+    if !path.is_file() {
+        return std::collections::BTreeMap::new();
+    }
+    donsetch_fetch::Session::at(path).host_inventory()
+}
+
+/// Clear only the HTTP page cache (`<cache>/v5/pages`), keeping learned cookies,
+/// identities, and mined contracts untouched. Returns how many cached files were removed.
+pub fn clear_persisted_page_cache() -> usize {
+    let dir = crate::paths::cache_dir().join("v5").join("pages");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        if entry.path().is_file() && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// The blocking session call on a blocking thread, never on a runtime worker,
 /// so peers on the same runtime (in-process servers, the robots gate) keep
 /// being polled while it runs.

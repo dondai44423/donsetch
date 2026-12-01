@@ -874,6 +874,31 @@ impl State {
             .unwrap_or(0)
     }
 
+    /// Return `(cookies_count, contracts_count)` for every host that currently
+    /// holds cookies or mined replay contracts in this state.
+    pub fn host_inventory(&self) -> BTreeMap<String, (usize, usize)> {
+        let mut hosts: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for (host, origin) in &self.origins {
+            if !origin.contracts.is_empty() {
+                hosts.insert(host.clone());
+            }
+        }
+        for (host, per_id) in &self.cookies {
+            if per_id.values().any(|list| !list.is_empty()) {
+                hosts.insert(host.clone());
+            }
+        }
+        let mut out = BTreeMap::new();
+        for host in hosts {
+            let cookies = self.count_cookies_for_host(&host);
+            let contracts = self.count_contracts_for_host(&host);
+            if cookies > 0 || contracts > 0 {
+                out.insert(host, (cookies, contracts));
+            }
+        }
+        out
+    }
+
     /// Drop all cookies across every identity for `host` (and covering same-site
     /// parent-domain cookies), returning how many cookies were removed. Used by
     /// `donsetch browser reset [host]`.

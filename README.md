@@ -334,16 +334,17 @@ Run **`donsetch settings`** (alias `donsetch setting`) to configure every part o
 - Every write validates against the full config schema before atomically updating `donsetch.toml` (preserving your comments) with `0600` permissions.
 
 ```bash
-donsetch settings                            # Open the interactive terminal Settings UI.
+donsetch settings [tab]                       # Open the interactive terminal Settings TUI (e.g. `donsetch settings browser`).
 donsetch settings preset slow-network        # One-command slow-link preset (sequential + 15s timeout).
 donsetch settings set search.sequential true # Scriptable update for agents & automation.
 donsetch settings list --modified            # Inspect non-default settings (--json supported).
 donsetch browser status                      # Tier 2: the switch, the lanes, and what renders learned.
+donsetch browser manage                      # Open the interactive Browser TUI (lanes, hosts, cookies, selective reset).
 donsetch browser install                     # Install or refresh the native Bladebro companion (--force).
 donsetch browser off                         # Never start a browser for a fetch (on by default).
 donsetch browser harvest off                 # Speed-only mode: skip background state harvest (auto by default).
 donsetch browser warm                        # Start a lane now, so the next escalation is fast.
-donsetch browser reset [host]                 # Clear browser data, learned state & harvested cookies (--keep-cookies, --contracts).
+donsetch browser reset [host]                # Clear browser data, learned state & cookies (--keep-cookies, --contracts, -i).
 donsetch config show                         # Values and where each layer came from.
 donsetch doctor --deep                       # Live network, browser, and provider checks.
 donsetch status                              # Version, keys, proxies, and cache.

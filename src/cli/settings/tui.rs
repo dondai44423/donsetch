@@ -25,6 +25,85 @@ use crate::search::byok::store::{ByokConfig, KeyState, PROVIDERS, is_fetch_side}
 use super::schema::{self, ControlKind, PRESETS, Preset, SETTINGS, SettingSpec, TabId};
 use super::term::{self, KeyEvent, TerminalGuard};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BrowserAction {
+    WarmLane,
+    StopLanes,
+    InstallBladebro,
+    ClearAllContracts,
+    ResetAllKeepCookies,
+    ResetAllFull,
+}
+
+impl BrowserAction {
+    const ALL: [Self; 6] = [
+        Self::WarmLane,
+        Self::StopLanes,
+        Self::InstallBladebro,
+        Self::ClearAllContracts,
+        Self::ResetAllKeepCookies,
+        Self::ResetAllFull,
+    ];
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::WarmLane => "Warm Browser Lane",
+            Self::StopLanes => "Stop Running Browser Lanes",
+            Self::InstallBladebro => "Install / Refresh Bladebro",
+            Self::ClearAllContracts => "Clear All Replay Contracts (Keep Cookies)",
+            Self::ResetAllKeepCookies => "Reset Browser Data & Renders (Keep Cookies)",
+            Self::ResetAllFull => "Full Browser Reset (Wipe Everything + Cookies)",
+        }
+    }
+
+    fn cli_hint(self) -> &'static str {
+        match self {
+            Self::WarmLane => "donsetch browser warm",
+            Self::StopLanes => "donsetch stop",
+            Self::InstallBladebro => "donsetch browser install --force",
+            Self::ClearAllContracts => "donsetch browser reset --contracts",
+            Self::ResetAllKeepCookies => "donsetch browser reset --keep-cookies",
+            Self::ResetAllFull => "donsetch browser reset",
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::WarmLane => {
+                "Pre-start one owned browser lane now so the next walled page escalates in milliseconds instead of waiting for a cold Chrome launch."
+            }
+            Self::StopLanes => {
+                "Shut down running warm Chrome lanes to free memory without deleting learned browser routing, cookies, or contracts."
+            }
+            Self::InstallBladebro => {
+                "Download and SHA-256-verify the native Bladebro companion binary used by Tier 2."
+            }
+            Self::ClearAllContracts => {
+                "Clear all mined API replay contracts across every host while keeping all session cookies, cached renders, browser ledger, and warm lanes intact."
+            }
+            Self::ResetAllKeepCookies => {
+                "Stop all lanes and clear browser profiles, cached renders, learned ledger, and replay contracts while keeping all harvested/session cookies in v5/state.json."
+            }
+            Self::ResetAllFull => {
+                "Stop all lanes and wipe browser profiles, cached renders, learned ledger, replay contracts, and harvested cookies for affected hosts."
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct BrowserHostInfo {
+    host: String,
+    cookies: usize,
+    contracts: usize,
+    renders: usize,
+    attempts: u32,
+    ok: u32,
+    wall_vendor: Option<String>,
+    harvest_rung: Option<String>,
+    in_backoff: bool,
+}
+
 #[derive(Debug, Clone)]
 enum Row {
     Header(String),
@@ -35,10 +114,15 @@ enum Row {
     Plugin(String),
     AddProxy,
     ProxyItem(usize),
+    ResetEgressHealth,
     AddRule,
     TestRule,
     RuleItem(String),
     McpSetup,
+    ClearSearchHealth,
+    ClearFetchCache,
+    BrowserAction(BrowserAction),
+    BrowserHost(String),
     Preset(&'static Preset),
 }
 
@@ -96,6 +180,22 @@ enum Modal {
         buffer: String,
         result: Option<String>,
     },
+    /// Interactive beginner-friendly reset menu for one learned host (#496).
+    /// `choice`: 0 = contracts only, 1 = reset host keeping cookies, 2 = full reset.
+    BrowserHostReset {
+        host: String,
+        cookies: usize,
+        contracts: usize,
+        renders: usize,
+        choice: u8,
+    },
+    /// Confirmation modal before running an all-hosts browser reset/clear action.
+    ConfirmBrowserBulk {
+        action: BrowserAction,
+        hosts: usize,
+        cookies: usize,
+        contracts: usize,
+    },
     ConfirmQuit,
     Help,
 }
@@ -103,6 +203,11 @@ enum Modal {
 struct PendingProbe {
     proxy_id: String,
     handle: tokio::task::JoinHandle<crate::cli::proxy::ProbeResult>,
+}
+
+struct PendingJob {
+    label: String,
+    handle: tokio::task::JoinHandle<Result<String, String>>,
 }
 
 struct App {
@@ -115,6 +220,10 @@ struct App {
     proxies: Vec<Proxy>,
     proxy_probes: HashMap<String, (bool, String)>,
     pending_probe: Option<PendingProbe>,
+    pending_job: Option<PendingJob>,
+    browser_hosts: Vec<BrowserHostInfo>,
+    browser_bladebro_label: String,
+    browser_lanes_label: String,
     active_tab: TabId,
     selected: usize,
     scroll: usize,
@@ -131,7 +240,12 @@ struct App {
 }
 
 impl App {
+    #[cfg(test)]
     fn new(loaded: Loaded) -> Self {
+        Self::new_on_tab(loaded, TabId::Search)
+    }
+
+    fn new_on_tab(loaded: Loaded, initial_tab: TabId) -> Self {
         let saved_cfg = loaded.config.clone();
         let draft_cfg = saved_cfg.clone();
         let byok_cfg = ByokConfig::load();
@@ -147,7 +261,11 @@ impl App {
             proxies,
             proxy_probes: HashMap::new(),
             pending_probe: None,
-            active_tab: TabId::Search,
+            pending_job: None,
+            browser_hosts: Vec::new(),
+            browser_bladebro_label: String::new(),
+            browser_lanes_label: String::new(),
+            active_tab: initial_tab,
             selected: 0,
             scroll: 0,
             search_mode: false,
@@ -161,8 +279,112 @@ impl App {
             should_quit: false,
             saved_summary: None,
         };
+        app.refresh_browser_state();
         app.snap_selection_to_selectable();
         app
+    }
+
+    /// Load live browser companion status, lane warmth, and per-host inventory
+    /// (cookies, replay contracts, cached renders, browser ledger).
+    fn refresh_browser_state(&mut self) {
+        self.browser_bladebro_label = match crate::fetch::browser::find_installed_binary() {
+            Some(path) => path
+                .file_name()
+                .map(|n| format!("installed ({})", n.to_string_lossy()))
+                .unwrap_or_else(|| "installed".into()),
+            None => "not installed yet (auto-installs on first walled fetch)".into(),
+        };
+        self.browser_lanes_label = match crate::fetch::browser::tier() {
+            Some(tier) => (0..tier.lanes())
+                .map(|id| {
+                    let s = if tier.lane_in_use(id) {
+                        "in use"
+                    } else {
+                        match tier.lane_warmth(id) {
+                            crate::fetch::browser::LaneWarmth::Warm => "warm",
+                            crate::fetch::browser::LaneWarmth::Idle => "idle",
+                            crate::fetch::browser::LaneWarmth::Cold => "cold",
+                        }
+                    };
+                    format!("lane{id}: {s}")
+                })
+                .collect::<Vec<_>>()
+                .join(" · "),
+            None => {
+                if self.draft_cfg.browser.tier == crate::config::BrowserTier::Off {
+                    "tier 2 off".into()
+                } else {
+                    "not started".into()
+                }
+            }
+        };
+
+        let ghost = crate::state::GhostState::load();
+        let v5_inv = crate::fetch::layer::persisted_host_inventory();
+        let render_counts = crate::fetch::browser::store::host_render_counts();
+        let now_s = crate::state::now();
+
+        let mut all_hosts: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for (h, p) in &ghost.profiles {
+            if p.browser.attempts > 0
+                || p.browser.harvest_rung.is_some()
+                || p.browser.harvest_proven > 0
+                || p.browser.tightened_until > 0
+            {
+                all_hosts.insert(h.to_ascii_lowercase());
+            }
+        }
+        for h in v5_inv.keys() {
+            all_hosts.insert(h.to_ascii_lowercase());
+        }
+        for h in render_counts.keys() {
+            all_hosts.insert(h.to_ascii_lowercase());
+        }
+
+        let mut rows: Vec<BrowserHostInfo> = all_hosts
+            .into_iter()
+            .map(|host| {
+                let (cookies, contracts) = v5_inv.get(&host).copied().unwrap_or((0, 0));
+                let renders = render_counts.get(&host).copied().unwrap_or(0);
+                let mem = ghost.profiles.get(&host).map(|p| &p.browser);
+                BrowserHostInfo {
+                    host,
+                    cookies,
+                    contracts,
+                    renders,
+                    attempts: mem.map(|m| m.attempts).unwrap_or(0),
+                    ok: mem.map(|m| m.ok).unwrap_or(0),
+                    wall_vendor: mem.and_then(|m| m.wall_vendor.clone()),
+                    harvest_rung: mem.and_then(|m| m.harvest_rung.clone()),
+                    in_backoff: mem
+                        .is_some_and(|m| m.ip_cooldown(now_s).is_some() || m.exhausted(now_s)),
+                }
+            })
+            .filter(|info| {
+                info.cookies > 0 || info.contracts > 0 || info.renders > 0 || info.attempts > 0
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            let weight = |x: &BrowserHostInfo| {
+                (
+                    x.contracts > 0 || x.cookies > 0,
+                    x.contracts + x.cookies + x.renders + x.attempts as usize,
+                )
+            };
+            weight(b).cmp(&weight(a)).then_with(|| a.host.cmp(&b.host))
+        });
+        self.browser_hosts = rows;
+    }
+
+    fn browser_totals(&self) -> (usize, usize, usize) {
+        let hosts = self.browser_hosts.len();
+        let cookies: usize = self.browser_hosts.iter().map(|h| h.cookies).sum();
+        let contracts: usize = self.browser_hosts.iter().map(|h| h.contracts).sum();
+        (hosts, cookies, contracts)
+    }
+
+    fn browser_host(&self, host: &str) -> Option<&BrowserHostInfo> {
+        self.browser_hosts.iter().find(|h| h.host == host)
     }
 
     fn reload_disk_config(&mut self) {
@@ -228,12 +450,67 @@ impl App {
                     out.push(Row::Preset(preset));
                 }
             }
+            for action in BrowserAction::ALL {
+                let hay = format!(
+                    "{} {} {}",
+                    action.title(),
+                    action.cli_hint(),
+                    action.description()
+                )
+                .to_ascii_lowercase();
+                if hay.contains(&needle) {
+                    out.push(Row::BrowserAction(action));
+                }
+            }
+            for host in &self.browser_hosts {
+                if host.host.contains(&needle)
+                    || "cookies contracts browser host reset".contains(&needle)
+                {
+                    out.push(Row::BrowserHost(host.host.clone()));
+                }
+            }
+            if "search health backoff ledger reset burned".contains(&needle) {
+                out.push(Row::ClearSearchHealth);
+            }
+            if "fetch page cache clear v5".contains(&needle) {
+                out.push(Row::ClearFetchCache);
+            }
+            if "proxy egress health burned reset".contains(&needle) {
+                out.push(Row::ResetEgressHealth);
+            }
             return out;
         }
 
         match self.active_tab {
-            TabId::Search | TabId::Fetch | TabId::Browser => {
-                self.push_tab_settings(&mut out, self.active_tab);
+            TabId::Search => {
+                self.push_tab_settings(&mut out, TabId::Search);
+                out.push(Row::Header(
+                    "Search Health & Backoff (Enter: reset rested/burned engines)".into(),
+                ));
+                out.push(Row::ClearSearchHealth);
+            }
+            TabId::Fetch => {
+                self.push_tab_settings(&mut out, TabId::Fetch);
+                out.push(Row::Header(
+                    "Fetch Cache (Enter: clear cached pages, keep cookies)".into(),
+                ));
+                out.push(Row::ClearFetchCache);
+            }
+            TabId::Browser => {
+                out.push(Row::Header(
+                    "Browser Controls & Lanes (Enter: run action · r: refresh)".into(),
+                ));
+                for action in BrowserAction::ALL {
+                    out.push(Row::BrowserAction(action));
+                }
+                let (hosts, cookies, contracts) = self.browser_totals();
+                out.push(Row::Header(format!(
+                    "Learned Hosts ({hosts} · {cookies} cookies · {contracts} contracts · Enter: menu · c: contracts · x: keep cookies · d: full)"
+                )));
+                for info in &self.browser_hosts {
+                    out.push(Row::BrowserHost(info.host.clone()));
+                }
+                self.push_tab_settings(&mut out, TabId::Browser);
             }
             TabId::Server => {
                 out.push(Row::Header(
@@ -267,6 +544,7 @@ impl App {
                     self.proxies.len()
                 )));
                 out.push(Row::AddProxy);
+                out.push(Row::ResetEgressHealth);
                 for i in 0..self.proxies.len() {
                     out.push(Row::ProxyItem(i));
                 }
@@ -663,6 +941,21 @@ impl App {
             Row::ProxyItem(idx) => {
                 self.start_proxy_probe(idx);
             }
+            Row::ResetEgressHealth => {
+                self.clear_egress_health_only();
+            }
+            Row::ClearSearchHealth => {
+                self.clear_search_health();
+            }
+            Row::ClearFetchCache => {
+                self.clear_fetch_page_cache();
+            }
+            Row::BrowserAction(action) => {
+                self.activate_browser_action(action);
+            }
+            Row::BrowserHost(host) => {
+                self.open_browser_host_modal(&host, 0);
+            }
             Row::AddRule => {
                 self.modal = Some(Modal::AddRule {
                     step: 0,
@@ -723,6 +1016,7 @@ impl App {
     }
 
     fn poll_pending_probe(&mut self) {
+        self.poll_pending_job();
         let finished = self
             .pending_probe
             .as_ref()
@@ -759,6 +1053,293 @@ impl App {
                 }
             }
         }
+    }
+
+    fn poll_pending_job(&mut self) {
+        let finished = self
+            .pending_job
+            .as_ref()
+            .is_some_and(|j| j.handle.is_finished());
+        if !finished {
+            return;
+        }
+        let Some(job) = self.pending_job.take() else {
+            return;
+        };
+        if let Some(res) = futures_util::FutureExt::now_or_never(job.handle) {
+            match res {
+                Ok(Ok(msg)) => {
+                    self.refresh_browser_state();
+                    self.snap_selection_to_selectable();
+                    self.set_toast(msg, false);
+                }
+                Ok(Err(err)) => {
+                    self.refresh_browser_state();
+                    self.set_toast(format!("{} failed: {err}", job.label), true);
+                }
+                Err(_) => {
+                    self.set_toast(format!("{} cancelled", job.label), true);
+                }
+            }
+        }
+    }
+
+    fn open_browser_host_modal(&mut self, host: &str, default_choice: u8) {
+        let (cookies, contracts, renders) = self
+            .browser_host(host)
+            .map(|h| (h.cookies, h.contracts, h.renders))
+            .unwrap_or((0, 0, 0));
+        self.modal = Some(Modal::BrowserHostReset {
+            host: host.to_string(),
+            cookies,
+            contracts,
+            renders,
+            choice: default_choice.min(2),
+        });
+    }
+
+    fn run_browser_host_reset(&mut self, host: &str, mode: u8) {
+        match mode {
+            // 0: contracts only (keeps cookies, cached renders & warm lanes)
+            0 => {
+                let mut ghost = crate::state::GhostState::load();
+                ghost.clear_contract_harvest_host(host);
+                let counts =
+                    crate::fetch::layer::reset_persisted_hosts_opts(&[host.to_string()], true);
+                self.refresh_browser_state();
+                self.snap_selection_to_selectable();
+                self.trigger_flash(self.selected);
+                self.set_toast(
+                    format!(
+                        "Cleared {} contract(s) for {host} (kept {} cookie(s))",
+                        counts.contracts_removed, counts.cookies_kept
+                    ),
+                    false,
+                );
+            }
+            // 1: reset host, keep cookies
+            1 => {
+                let renders = crate::fetch::browser::store::clear_host(host);
+                let mut ghost = crate::state::GhostState::load();
+                ghost.reset_browser_host(host);
+                let counts =
+                    crate::fetch::layer::reset_persisted_hosts_opts(&[host.to_string()], true);
+                self.refresh_browser_state();
+                self.snap_selection_to_selectable();
+                self.trigger_flash(self.selected);
+                self.set_toast(
+                    format!(
+                        "Reset {host}: {} contract(s), {renders} render(s) cleared (kept {} cookie(s))",
+                        counts.contracts_removed, counts.cookies_kept
+                    ),
+                    false,
+                );
+            }
+            // 2: full host reset (also deletes cookies)
+            _ => {
+                let renders = crate::fetch::browser::store::clear_host(host);
+                let mut ghost = crate::state::GhostState::load();
+                ghost.reset_browser_host(host);
+                let counts =
+                    crate::fetch::layer::reset_persisted_hosts_opts(&[host.to_string()], false);
+                self.refresh_browser_state();
+                self.snap_selection_to_selectable();
+                self.trigger_flash(self.selected);
+                self.set_toast(
+                    format!(
+                        "Full reset {host}: {} cookie(s), {} contract(s), {renders} render(s) cleared",
+                        counts.cookies_removed, counts.contracts_removed
+                    ),
+                    false,
+                );
+            }
+        }
+    }
+
+    fn activate_browser_action(&mut self, action: BrowserAction) {
+        match action {
+            BrowserAction::ClearAllContracts
+            | BrowserAction::ResetAllKeepCookies
+            | BrowserAction::ResetAllFull => {
+                let (hosts, cookies, contracts) = self.browser_totals();
+                self.modal = Some(Modal::ConfirmBrowserBulk {
+                    action,
+                    hosts,
+                    cookies,
+                    contracts,
+                });
+            }
+            BrowserAction::WarmLane | BrowserAction::StopLanes | BrowserAction::InstallBladebro => {
+                self.start_browser_job(action);
+            }
+        }
+    }
+
+    fn start_browser_job(&mut self, action: BrowserAction) {
+        if self.pending_job.is_some() {
+            self.set_toast("A browser action is already running...", false);
+            return;
+        }
+        match action {
+            BrowserAction::ClearAllContracts => {
+                let mut ghost = crate::state::GhostState::load();
+                let ledger_hosts = ghost.clear_contract_harvest_all();
+                let counts = crate::fetch::layer::reset_all_persisted_contracts();
+                self.refresh_browser_state();
+                self.snap_selection_to_selectable();
+                self.trigger_flash(self.selected);
+                self.set_toast(
+                    format!(
+                        "Cleared {} replay contract(s) ({ledger_hosts} host hint(s)); kept {} cookie(s)",
+                        counts.contracts_removed, counts.cookies_kept
+                    ),
+                    false,
+                );
+            }
+            BrowserAction::WarmLane => {
+                self.set_toast("Warming browser lane...", false);
+                let handle = tokio::spawn(async {
+                    let started = Instant::now();
+                    let Some(tier) = crate::fetch::browser::ensure_tier().await else {
+                        return Err("Tier 2 is off or Bladebro is unavailable".into());
+                    };
+                    tier.warm().await?;
+                    Ok(format!(
+                        "Browser lane warm in {:.1}s",
+                        started.elapsed().as_secs_f64()
+                    ))
+                });
+                self.pending_job = Some(PendingJob {
+                    label: "Warm Lane".into(),
+                    handle,
+                });
+            }
+            BrowserAction::StopLanes => {
+                self.set_toast("Stopping running browser lanes...", false);
+                let handle = tokio::spawn(async {
+                    crate::fetch::browser::stop_all().await;
+                    let stopped =
+                        tokio::task::spawn_blocking(crate::fetch::browser::stop_lanes_blocking)
+                            .await
+                            .unwrap_or(0);
+                    Ok(format!(
+                        "Stopped browser lanes ({stopped} stopped; learned state kept)"
+                    ))
+                });
+                self.pending_job = Some(PendingJob {
+                    label: "Stop Lanes".into(),
+                    handle,
+                });
+            }
+            BrowserAction::InstallBladebro => {
+                self.set_toast("Installing / refreshing Bladebro...", false);
+                let handle = tokio::spawn(async {
+                    match crate::fetch::browser::install::install_native(true, false).await {
+                        Ok(crate::fetch::browser::install::InstallOutcome::Installed {
+                            tag,
+                            ..
+                        }) => Ok(format!("Installed native Bladebro {tag}")),
+                        Ok(crate::fetch::browser::install::InstallOutcome::AlreadyInstalled {
+                            ..
+                        }) => Ok("Bladebro is already up to date".into()),
+                        Err(e) => Err(e),
+                    }
+                });
+                self.pending_job = Some(PendingJob {
+                    label: "Install Bladebro".into(),
+                    handle,
+                });
+            }
+            BrowserAction::ResetAllKeepCookies => {
+                self.set_toast("Resetting browser data (keeping cookies)...", false);
+                let handle = tokio::spawn(async {
+                    crate::fetch::browser::reset().await;
+                    let mut ghost = crate::state::GhostState::load();
+                    let affected = ghost.reset_browser_all();
+                    let counts = crate::fetch::layer::reset_all_persisted_contracts();
+                    Ok(format!(
+                        "Reset browser profiles, renders, {} host(s), and {} contract(s) (kept {} cookie(s))",
+                        affected.len(),
+                        counts.contracts_removed,
+                        counts.cookies_kept
+                    ))
+                });
+                self.pending_job = Some(PendingJob {
+                    label: "Reset (Keep Cookies)".into(),
+                    handle,
+                });
+            }
+            BrowserAction::ResetAllFull => {
+                self.set_toast("Running full browser reset...", false);
+                let handle = tokio::spawn(async {
+                    crate::fetch::browser::reset().await;
+                    let mut ghost = crate::state::GhostState::load();
+                    let affected = ghost.reset_browser_all();
+                    let counts = crate::fetch::layer::reset_persisted_hosts_opts(&affected, false);
+                    Ok(format!(
+                        "Full reset: stopped lanes and cleared {} cookie(s), {} contract(s) across {} host(s)",
+                        counts.cookies_removed,
+                        counts.contracts_removed,
+                        affected.len()
+                    ))
+                });
+                self.pending_job = Some(PendingJob {
+                    label: "Full Browser Reset".into(),
+                    handle,
+                });
+            }
+        }
+    }
+
+    fn clear_search_health(&mut self) {
+        let dir = crate::paths::cache_dir();
+        let mut removed = 0usize;
+        for name in [
+            "search-ledger.json",
+            "search-health.json",
+            "egress-health.json",
+        ] {
+            let p = dir.join(name);
+            if p.is_file() && std::fs::remove_file(&p).is_ok() {
+                removed += 1;
+            }
+        }
+        self.trigger_flash(self.selected);
+        self.set_toast(
+            if removed > 0 {
+                format!("Reset search engine health & backoff ({removed} state file(s) cleared)")
+            } else {
+                "Search engine health is already clean (no rested/burned entries)".into()
+            },
+            false,
+        );
+    }
+
+    fn clear_egress_health_only(&mut self) {
+        let p = crate::paths::cache_dir().join("egress-health.json");
+        let cleared = p.is_file() && std::fs::remove_file(&p).is_ok();
+        self.trigger_flash(self.selected);
+        self.set_toast(
+            if cleared {
+                "Reset burned proxy & direct egress health cooldowns"
+            } else {
+                "Egress health is already clean"
+            },
+            false,
+        );
+    }
+
+    fn clear_fetch_page_cache(&mut self) {
+        let removed = crate::fetch::layer::clear_persisted_page_cache();
+        self.trigger_flash(self.selected);
+        self.set_toast(
+            if removed > 0 {
+                format!("Cleared {removed} cached page(s) (cookies & learned state kept)")
+            } else {
+                "Fetch page cache is already empty".into()
+            },
+            false,
+        );
     }
 
     fn handle_key(&mut self, key: KeyEvent) {
@@ -953,6 +1534,11 @@ impl App {
                         self.trigger_flash(self.selected);
                         self.set_toast(format!("Reset plugin `{name}` state to active"), false);
                     }
+                    _ if self.active_tab == TabId::Browser => {
+                        self.refresh_browser_state();
+                        self.snap_selection_to_selectable();
+                        self.set_toast("Refreshed live browser lanes & learned hosts", false);
+                    }
                     _ => {}
                 }
             }
@@ -969,16 +1555,28 @@ impl App {
                     _ => {}
                 }
             }
-            KeyEvent::Char('c')
-                if self.active_tab == TabId::Proxies && !self.proxies.is_empty() =>
-            {
-                self.modal = Some(Modal::ConfirmClearProxies {
-                    count: self.proxies.len(),
-                });
+            KeyEvent::Char('c') => {
+                let rows = self.rows();
+                if let Some(Row::BrowserHost(host)) = rows.get(self.selected).cloned() {
+                    self.run_browser_host_reset(&host, 0);
+                } else if self.active_tab == TabId::Proxies && !self.proxies.is_empty() {
+                    self.modal = Some(Modal::ConfirmClearProxies {
+                        count: self.proxies.len(),
+                    });
+                }
+            }
+            KeyEvent::Char('x') | KeyEvent::Char('K') => {
+                let rows = self.rows();
+                if let Some(Row::BrowserHost(host)) = rows.get(self.selected).cloned() {
+                    self.run_browser_host_reset(&host, 1);
+                }
             }
             KeyEvent::Char('d') | KeyEvent::Delete => {
                 let rows = self.rows();
                 match rows.get(self.selected).cloned() {
+                    Some(Row::BrowserHost(host)) => {
+                        self.open_browser_host_modal(&host, 2);
+                    }
                     Some(Row::Provider(provider)) => {
                         let count = self
                             .byok_cfg
@@ -1463,6 +2061,49 @@ impl App {
                 }
                 self.modal = Some(modal);
             }
+            Modal::BrowserHostReset { host, choice, .. } => {
+                match key {
+                    KeyEvent::Esc | KeyEvent::Char('q') => return,
+                    KeyEvent::Up | KeyEvent::Char('k') => {
+                        *choice = if *choice == 0 { 2 } else { *choice - 1 };
+                    }
+                    KeyEvent::Down | KeyEvent::Char('j') | KeyEvent::Tab => {
+                        *choice = (*choice + 1) % 3;
+                    }
+                    KeyEvent::Char('1') => {
+                        let h = host.clone();
+                        self.run_browser_host_reset(&h, 0);
+                        return;
+                    }
+                    KeyEvent::Char('2') => {
+                        let h = host.clone();
+                        self.run_browser_host_reset(&h, 1);
+                        return;
+                    }
+                    KeyEvent::Char('3') => {
+                        let h = host.clone();
+                        self.run_browser_host_reset(&h, 2);
+                        return;
+                    }
+                    KeyEvent::Enter => {
+                        let h = host.clone();
+                        let mode = *choice;
+                        self.run_browser_host_reset(&h, mode);
+                        return;
+                    }
+                    _ => {}
+                }
+                self.modal = Some(modal);
+            }
+            Modal::ConfirmBrowserBulk { action, .. } => match key {
+                KeyEvent::Esc | KeyEvent::Char('n') | KeyEvent::Char('N') => {}
+                KeyEvent::Enter | KeyEvent::Char('y') | KeyEvent::Char('Y') => {
+                    self.start_browser_job(*action);
+                }
+                _ => {
+                    self.modal = Some(modal);
+                }
+            },
         }
     }
 
@@ -1480,6 +2121,8 @@ impl App {
         );
         let status_pill = if let Some(probe) = &self.pending_probe {
             term::pill_badge_warn(&format!(" PROBING {} ", probe.proxy_id))
+        } else if let Some(job) = &self.pending_job {
+            term::pill_badge_warn(&format!(" {}... ", job.label.to_uppercase()))
         } else if !self.staged.is_empty() {
             let pulse = (self.tick / 8).is_multiple_of(2);
             let txt = format!(" \u{25CF} {} UNSAVED (s to save) ", self.staged.len());
@@ -1990,6 +2633,147 @@ impl App {
                     line
                 }
             }
+            Row::ClearSearchHealth | Row::ClearFetchCache | Row::ResetEgressHealth => {
+                let marker = if selected {
+                    term::fg_crimson_bold("\u{25B8} ")
+                } else {
+                    "  ".to_string()
+                };
+                let (glyph, title) = match row {
+                    Row::ClearSearchHealth => ("\u{21BB}", "Reset Search Engine Health & Backoff"),
+                    Row::ClearFetchCache => ("\u{2728}", "Clear Fetch Page Cache (Keep Cookies)"),
+                    Row::ResetEgressHealth => ("\u{21BB}", "Reset Burned Proxy & Direct Health"),
+                    _ => unreachable!(),
+                };
+                let left = format!(
+                    "{marker}{} {}",
+                    term::fg_gold(glyph),
+                    if selected {
+                        term::fg_white_bold(title)
+                    } else {
+                        term::fg_soft(title)
+                    }
+                );
+                let right = if flash {
+                    term::pill_badge_ok(" DONE ")
+                } else {
+                    term::fg_cyan("[Enter: run]")
+                };
+                let gap = width
+                    .saturating_sub(term::visible_len(&left) + term::visible_len(&right))
+                    .max(1);
+                let line = format!("{left}{}{right}", " ".repeat(gap));
+                if selected {
+                    term::bg_row_selected(&term::pad_right_styled(&line, width))
+                } else {
+                    line
+                }
+            }
+            Row::BrowserAction(action) => {
+                let marker = if selected {
+                    term::fg_crimson_bold("\u{25B8} ")
+                } else {
+                    "  ".to_string()
+                };
+                let glyph = match action {
+                    BrowserAction::WarmLane => term::fg_gold("\u{26A1}"),
+                    BrowserAction::StopLanes => term::fg_soft("\u{25A0}"),
+                    BrowserAction::InstallBladebro => term::fg_cyan("\u{2B07}"),
+                    BrowserAction::ClearAllContracts => term::fg_cyan("\u{21BB}"),
+                    BrowserAction::ResetAllKeepCookies => term::fg_gold("\u{21BB}"),
+                    BrowserAction::ResetAllFull => term::fg_crimson("\u{2716}"),
+                };
+                let right = if flash {
+                    term::pill_badge_ok(" DONE ")
+                } else {
+                    match action {
+                        BrowserAction::WarmLane => {
+                            term::fg_dim(&term::truncate_plain(&self.browser_lanes_label, 24))
+                        }
+                        BrowserAction::InstallBladebro => {
+                            term::fg_dim(&term::truncate_plain(&self.browser_bladebro_label, 24))
+                        }
+                        BrowserAction::ResetAllFull => term::fg_crimson("[Enter: wipe]"),
+                        _ => term::fg_cyan("[Enter: run]"),
+                    }
+                };
+                let label_budget = width.saturating_sub(term::visible_len(&right) + 6).max(16);
+                let title = term::truncate_plain(action.title(), label_budget);
+                let left = format!(
+                    "{marker}{glyph} {}",
+                    if selected {
+                        term::fg_white_bold(&title)
+                    } else {
+                        term::fg_soft(&title)
+                    }
+                );
+                let gap = width
+                    .saturating_sub(term::visible_len(&left) + term::visible_len(&right))
+                    .max(1);
+                let line = format!("{left}{}{right}", " ".repeat(gap));
+                if selected {
+                    term::bg_row_selected(&term::pad_right_styled(&line, width))
+                } else {
+                    line
+                }
+            }
+            Row::BrowserHost(host) => {
+                let marker = if selected {
+                    term::fg_crimson_bold("\u{25B8} ")
+                } else {
+                    "  ".to_string()
+                };
+                let right = if let Some(info) = self.browser_host(host) {
+                    let mut parts = Vec::new();
+                    if info.cookies > 0 {
+                        parts.push(format!("{}c", info.cookies));
+                    }
+                    if info.contracts > 0 {
+                        parts.push(format!("{}k", info.contracts));
+                    }
+                    if info.renders > 0 {
+                        parts.push(format!("{}r", info.renders));
+                    }
+                    if info.in_backoff {
+                        parts.push("backoff".into());
+                    }
+                    let summary = if parts.is_empty() {
+                        format!("{}/{} ok", info.ok, info.attempts)
+                    } else {
+                        parts.join(" · ")
+                    };
+                    if flash {
+                        term::pill_badge_ok(" UPDATED ")
+                    } else if info.in_backoff {
+                        term::fg_crimson(&summary)
+                    } else if info.cookies > 0 || info.contracts > 0 {
+                        term::fg_cyan(&summary)
+                    } else {
+                        term::fg_dim(&summary)
+                    }
+                } else {
+                    term::fg_dim("cleared")
+                };
+                let label_budget = width.saturating_sub(term::visible_len(&right) + 5).max(14);
+                let h = term::truncate_plain(host, label_budget);
+                let left = format!(
+                    "{marker}{}",
+                    if selected {
+                        term::fg_white_bold(&h)
+                    } else {
+                        term::fg_soft(&h)
+                    }
+                );
+                let gap = width
+                    .saturating_sub(term::visible_len(&left) + term::visible_len(&right))
+                    .max(1);
+                let line = format!("{left}{}{right}", " ".repeat(gap));
+                if selected {
+                    term::bg_row_selected(&term::pad_right_styled(&line, width))
+                } else {
+                    line
+                }
+            }
         }
     }
 
@@ -2366,6 +3150,135 @@ impl App {
                     preset.id
                 )));
             }
+            Row::ClearSearchHealth => {
+                out.push(term::fg_white_bold("Reset Search Engine Health & Backoff"));
+                out.push(term::fg_crimson(
+                    "Clears search-ledger, search-health & egress-health",
+                ));
+                out.push(String::new());
+                for line in term::wrap_plain(
+                    "Clears all rested/throttled engine backoff windows, quarantined engine streaks, and burned direct/proxy egress cooldowns so every search engine starts fresh on the next query.",
+                    width,
+                ) {
+                    out.push(term::fg_soft(&line));
+                }
+                out.push(String::new());
+                out.push(term::fg_cyan("Enter      Reset search & egress health now"));
+            }
+            Row::ClearFetchCache => {
+                out.push(term::fg_white_bold("Clear Fetch Page Cache"));
+                out.push(term::fg_crimson("Clears <cache>/v5/pages only"));
+                out.push(String::new());
+                for line in term::wrap_plain(
+                    "Deletes cached HTTP page responses so the next fetch reads live from the origin, while preserving all learned cookies, identities, and replay contracts in v5/state.json.",
+                    width,
+                ) {
+                    out.push(term::fg_soft(&line));
+                }
+                out.push(String::new());
+                out.push(term::fg_cyan("Enter      Clear cached pages now"));
+            }
+            Row::ResetEgressHealth => {
+                out.push(term::fg_white_bold("Reset Burned Proxy & Direct Health"));
+                out.push(term::fg_crimson("Clears egress-health.json"));
+                out.push(String::new());
+                for line in term::wrap_plain(
+                    "Removes all burned/dead proxy and direct route cooldowns without removing any configured proxy from your pool.",
+                    width,
+                ) {
+                    out.push(term::fg_soft(&line));
+                }
+                out.push(String::new());
+                out.push(term::fg_cyan("Enter      Reset egress health now"));
+            }
+            Row::BrowserAction(action) => {
+                out.push(term::fg_white_bold(action.title()));
+                out.push(term::fg_crimson(action.cli_hint()));
+                out.push(String::new());
+                for line in term::wrap_plain(action.description(), width) {
+                    out.push(term::fg_soft(&line));
+                }
+                out.push(String::new());
+                out.push(format!(
+                    "{} {}",
+                    term::fg_dim("Bladebro: "),
+                    term::fg_soft(&self.browser_bladebro_label)
+                ));
+                out.push(format!(
+                    "{} {}",
+                    term::fg_dim("Lanes:    "),
+                    term::fg_soft(&self.browser_lanes_label)
+                ));
+                let (hosts, cookies, contracts) = self.browser_totals();
+                out.push(format!(
+                    "{} {hosts} host(s) · {cookies} cookie(s) · {contracts} contract(s)",
+                    term::fg_dim("Learned:  ")
+                ));
+                out.push(String::new());
+                out.push(term::fg_cyan("Enter      Run this action"));
+                out.push(term::fg_cyan("r          Refresh live status"));
+            }
+            Row::BrowserHost(host) => {
+                out.push(term::fg_white_bold(host));
+                if let Some(info) = self.browser_host(host) {
+                    out.push(format!(
+                        "{} {}",
+                        term::fg_dim("Cookies:   "),
+                        if info.cookies > 0 {
+                            term::fg_cyan(&format!("{} stored (c)", info.cookies))
+                        } else {
+                            term::fg_dim("0")
+                        }
+                    ));
+                    out.push(format!(
+                        "{} {}",
+                        term::fg_dim("Contracts: "),
+                        if info.contracts > 0 {
+                            term::fg_gold(&format!("{} replay contract(s) (k)", info.contracts))
+                        } else {
+                            term::fg_dim("0")
+                        }
+                    ));
+                    out.push(format!(
+                        "{} {} cached render(s) (r)",
+                        term::fg_dim("Renders:   "),
+                        info.renders
+                    ));
+                    if info.attempts > 0 {
+                        out.push(format!(
+                            "{} {}/{} ok{}",
+                            term::fg_dim("Browser:   "),
+                            info.ok,
+                            info.attempts,
+                            info.wall_vendor
+                                .as_deref()
+                                .map(|w| format!(" · wall: {w}"))
+                                .unwrap_or_default()
+                        ));
+                    }
+                    if let Some(rung) = &info.harvest_rung {
+                        out.push(format!("{} {rung}", term::fg_dim("Harvest:   ")));
+                    }
+                    if info.in_backoff {
+                        out.push(format!(
+                            "{} {}",
+                            term::fg_dim("Status:    "),
+                            term::fg_crimson("in cooldown / backoff")
+                        ));
+                    }
+                }
+                out.push(String::new());
+                out.push(term::fg_cyan("Enter  Open 3-choice reset menu"));
+                out.push(term::fg_cyan(
+                    "c      Clear replay contracts only (keep cookies)",
+                ));
+                out.push(term::fg_cyan("x      Reset host, keep cookies"));
+                out.push(term::fg_crimson("d      Full host reset (deletes cookies)"));
+                out.push(String::new());
+                out.push(term::fg_dim(&format!(
+                    "CLI: donsetch browser reset {host} --contracts | --keep-cookies"
+                )));
+            }
             Row::Header(_) => {}
         }
         out.truncate(max_lines);
@@ -2624,6 +3537,101 @@ impl App {
                     "Enter test URL · Esc close".into(),
                 )
             }
+            Modal::BrowserHostReset {
+                host,
+                cookies,
+                contracts,
+                renders,
+                choice,
+            } => {
+                body.push(term::fg_soft(&format!(
+                    "Host: {}   ({cookies} cookie(s) · {contracts} contract(s) · {renders} render(s))",
+                    host
+                )));
+                body.push(String::new());
+                let options = [
+                    (
+                        "1",
+                        "Clear replay contracts only",
+                        "Fixes bad API replays; keeps cookies, renders & warm lanes.",
+                        false,
+                    ),
+                    (
+                        "2",
+                        "Reset host, keep cookies (recommended)",
+                        "Clears renders, backoff & contracts; keeps session cookies.",
+                        false,
+                    ),
+                    (
+                        "3",
+                        "Full host reset (deletes cookies)",
+                        "Removes renders, backoff, contracts & all cookies for this host.",
+                        true,
+                    ),
+                ];
+                for (idx, (num, label, desc, danger)) in options.iter().enumerate() {
+                    let active = *choice as usize == idx;
+                    let prefix = if active {
+                        term::fg_crimson_bold("\u{25B8} ")
+                    } else {
+                        "  ".to_string()
+                    };
+                    let styled_label = if active && *danger {
+                        term::fg_crimson(&format!("[{num}] {label}"))
+                    } else if active {
+                        term::fg_white_bold(&format!("[{num}] {label}"))
+                    } else if *danger {
+                        term::fg_crimson(&format!("[{num}] {label}"))
+                    } else {
+                        term::fg_soft(&format!("[{num}] {label}"))
+                    };
+                    body.push(format!("{prefix}{styled_label}"));
+                    body.push(format!(
+                        "      {}",
+                        term::fg_dim(&term::truncate_plain(desc, inner.saturating_sub(6)))
+                    ));
+                }
+                (
+                    format!("Reset Learned State — {host}"),
+                    "↑↓ or 1/2/3 choose · Enter confirm · Esc cancel".into(),
+                )
+            }
+            Modal::ConfirmBrowserBulk {
+                action,
+                hosts,
+                cookies,
+                contracts,
+            } => {
+                for l in term::wrap_plain(action.description(), inner) {
+                    body.push(term::fg_soft(&l));
+                }
+                body.push(String::new());
+                body.push(term::fg_dim(&format!(
+                    "Current learned state: {hosts} host(s) · {cookies} cookie(s) · {contracts} replay contract(s)"
+                )));
+                if *action == BrowserAction::ResetAllFull && *cookies > 0 {
+                    for l in term::wrap_plain(
+                        "Warning: this removes harvested cookies across affected hosts (use Keep Cookies to preserve them).",
+                        inner,
+                    ) {
+                        body.push(term::fg_crimson(&l));
+                    }
+                }
+                body.push(String::new());
+                body.push(format!(
+                    "  {} Confirm    {} Cancel",
+                    if *action == BrowserAction::ResetAllFull {
+                        term::pill_badge_crimson(" Y / Enter ")
+                    } else {
+                        term::pill_badge_ok(" Y / Enter ")
+                    },
+                    term::pill_inactive_tab(" N / Esc ")
+                ));
+                (
+                    action.title().into(),
+                    "Y / Enter confirm · N / Esc cancel".into(),
+                )
+            }
             Modal::ConfirmQuit => {
                 body.push(term::fg_soft(&format!(
                     "You have {} unsaved change(s) staged for donsetch.toml.",
@@ -2656,7 +3664,11 @@ impl App {
                     ("u", "Stage reset to compiled default for selected setting"),
                     (
                         "a / r / t / d",
-                        "Add key/proxy/rule · Reset · Probe proxy · Delete",
+                        "Add key/proxy/rule · Reset/Refresh · Probe · Delete",
+                    ),
+                    (
+                        "c / x (Browser)",
+                        "Clear host contracts only · Reset host keeping cookies",
                     ),
                     ("q / Esc", "Quit (prompts if unsaved changes exist)"),
                 ] {
@@ -2731,9 +3743,15 @@ impl App {
 
 /// Launch the interactive full-screen `donsetch settings` Control Center.
 pub async fn run(loaded: Loaded) -> Result<Option<String>, String> {
+    run_on_tab(loaded, TabId::Search).await
+}
+
+/// Launch the interactive full-screen `donsetch settings` Control Center opened
+/// directly on `initial_tab` (e.g. `donsetch settings browser` or `donsetch browser manage`).
+pub async fn run_on_tab(loaded: Loaded, initial_tab: TabId) -> Result<Option<String>, String> {
     let mut guard =
         TerminalGuard::enter().map_err(|e| format!("cannot initialize terminal UI: {e}"))?;
-    let mut app = App::new(loaded);
+    let mut app = App::new_on_tab(loaded, initial_tab);
     let mut last_tick = Instant::now();
 
     loop {
@@ -2851,5 +3869,151 @@ mod tests {
         app.handle_key(KeyEvent::Char('d'));
         assert!(app.should_quit);
         assert!(app.staged.is_empty());
+    }
+
+    #[test]
+    fn tui_browser_tab_manages_learned_hosts_contracts_cookies_and_health_interactively() {
+        let dir = std::env::temp_dir().join(format!("dst-tui-browser-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        unsafe { std::env::set_var("DONSETCH_CACHE_DIR", &dir) };
+
+        let state_path = crate::fetch::layer::state_path();
+        let session = donsetch_fetch::Session::at(&state_path);
+        session.learn_cookies(
+            "www.reddit.com",
+            "chrome-local",
+            vec![donsetch_fetch::state::StoredCookie {
+                name: "reddit_session".into(),
+                value: "keep".into(),
+                domain: Some(".reddit.com".into()),
+                path: Some("/".into()),
+                expires_unix: None,
+                secure: true,
+                http_only: true,
+            }],
+        );
+        let mk_contract = || donsetch_fetch::MinedContract {
+            host: "www.reddit.com".into(),
+            identity: "chrome-local".into(),
+            shape: "/r/*/comments/*".into(),
+            kind: donsetch_fetch::BlueprintKind::Collection,
+            method: "GET".into(),
+            url: "https://www.reddit.com/svc/shreddit/comments/{{1}}".into(),
+            item_keys: vec!["body".into()],
+            sample: vec!["hi".into()],
+            mined_unix: donsetch_fetch::state::now_unix(),
+            last_ok_unix: donsetch_fetch::state::now_unix(),
+            ..Default::default()
+        };
+        session.learn_contract(mk_contract());
+        crate::fetch::browser::store::put(
+            "https://www.reddit.com/r/rust/comments/1/x",
+            None,
+            "<html>cached</html>",
+            Some(5),
+            900,
+        );
+        std::fs::write(dir.join("search-ledger.json"), b"{}").unwrap();
+        std::fs::write(dir.join("egress-health.json"), b"{}").unwrap();
+
+        // Open directly on Browser tab (as `donsetch settings browser` / `browser manage` does).
+        let mut app = App::new_on_tab(test_loaded(), TabId::Browser);
+        assert_eq!(app.active_tab, TabId::Browser);
+        let rows = app.rows();
+        let host_idx = rows
+            .iter()
+            .position(|r| matches!(r, Row::BrowserHost(h) if h == "www.reddit.com"))
+            .expect("www.reddit.com must appear in Browser tab Learned Hosts");
+        app.selected = host_idx;
+
+        // Pressing Enter opens the 3-choice Host Reset modal and renders cleanly.
+        app.handle_key(KeyEvent::Enter);
+        assert!(matches!(app.modal, Some(Modal::BrowserHostReset { .. })));
+        let modal_frame = app.render(110, 32);
+        assert!(
+            modal_frame
+                .iter()
+                .any(|l| l.contains("Clear replay contracts only")),
+            "modal must offer clear contracts only"
+        );
+        // Press '1' -> clears ONLY contracts; preserves cookies AND cached render!
+        app.handle_key(KeyEvent::Char('1'));
+        assert!(app.modal.is_none());
+        let s1 = donsetch_fetch::Session::at(&state_path);
+        assert_eq!(s1.contract_count_for_host("www.reddit.com"), 0);
+        assert_eq!(
+            s1.cookie_names("www.reddit.com", "chrome-local"),
+            vec!["reddit_session"]
+        );
+        assert!(
+            crate::fetch::browser::store::fresh("https://www.reddit.com/r/rust/comments/1/x", 900)
+                .is_some()
+        );
+
+        // Re-add contract, select host, press 'x' -> reset host keeping cookies!
+        s1.learn_contract(mk_contract());
+        app.refresh_browser_state();
+        let host_idx2 = app
+            .rows()
+            .iter()
+            .position(|r| matches!(r, Row::BrowserHost(h) if h == "www.reddit.com"))
+            .unwrap();
+        app.selected = host_idx2;
+        app.handle_key(KeyEvent::Char('x'));
+        let s2 = donsetch_fetch::Session::at(&state_path);
+        assert_eq!(s2.contract_count_for_host("www.reddit.com"), 0);
+        assert_eq!(
+            s2.cookie_names("www.reddit.com", "chrome-local"),
+            vec!["reddit_session"]
+        );
+        assert!(
+            crate::fetch::browser::store::fresh("https://www.reddit.com/r/rust/comments/1/x", 900)
+                .is_none()
+        );
+
+        // After keeping cookies on www.reddit.com, the parent cookie bucket (`reddit.com`)
+        // remains listed in Learned Hosts so the user can wipe it too.
+        // Press 'd' -> opens modal pre-selected on Full Reset (choice 2), Enter confirms.
+        let host_idx3 = app
+            .rows()
+            .iter()
+            .position(|r| matches!(r, Row::BrowserHost(h) if h == "reddit.com"))
+            .expect("reddit.com cookie bucket must stay visible after keep-cookies reset");
+        app.selected = host_idx3;
+        app.handle_key(KeyEvent::Char('d'));
+        assert!(matches!(
+            app.modal,
+            Some(Modal::BrowserHostReset { choice: 2, .. })
+        ));
+        app.handle_key(KeyEvent::Enter);
+        let s3 = donsetch_fetch::Session::at(&state_path);
+        assert!(s3.cookie_names("www.reddit.com", "chrome-local").is_empty());
+
+        // Search tab interactive Reset Search Health clears ledger & egress files.
+        app.switch_tab(TabId::Search);
+        let health_idx = app
+            .rows()
+            .iter()
+            .position(|r| matches!(r, Row::ClearSearchHealth))
+            .expect("Search tab must expose ClearSearchHealth");
+        app.selected = health_idx;
+        app.handle_key(KeyEvent::Enter);
+        assert!(!dir.join("search-ledger.json").exists());
+        assert!(!dir.join("egress-health.json").exists());
+
+        // Live search (`/contracts`) surfaces browser contract reset controls.
+        app.handle_key(KeyEvent::Char('/'));
+        for ch in "contracts".chars() {
+            app.handle_key(KeyEvent::Char(ch));
+        }
+        app.handle_key(KeyEvent::Enter);
+        assert!(
+            app.rows()
+                .iter()
+                .any(|r| matches!(r, Row::BrowserAction(BrowserAction::ClearAllContracts)))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -55,10 +55,24 @@ impl TabId {
             Self::Fetch => "Fetching, PDF limits, PP-OCR threads, crawl & DNS",
             Self::Providers => "BYOK search keys, default provider, SearXNG & plugins",
             Self::Proxies => "SOCKS5/HTTP proxy pool, routing switches & live probes",
-            Self::Browser => "Screenshots, external CDP, Unlocker bypass, TLS & persona",
+            Self::Browser => "Tier-2 browser lanes, learned hosts, cookies, contracts & TLS",
             Self::Server => "MCP transport, HTTP server auth, state & CLI colors",
             Self::Rules => "Per-host deny/allow rules and live URL tester",
             Self::Presets => "One-click network/daemon presets & debug diagnostics",
+        }
+    }
+
+    pub fn from_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "search" => Some(Self::Search),
+            "fetch" | "crawl" | "pdf" | "ocr" => Some(Self::Fetch),
+            "providers" | "provider" | "keys" | "byok" => Some(Self::Providers),
+            "proxies" | "proxy" => Some(Self::Proxies),
+            "browser" | "tier2" | "bladebro" => Some(Self::Browser),
+            "server" | "mcp" | "http" => Some(Self::Server),
+            "rules" | "rule" => Some(Self::Rules),
+            "presets" | "preset" | "debug" => Some(Self::Presets),
+            _ => None,
         }
     }
 
