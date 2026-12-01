@@ -39,7 +39,12 @@ fn failed_initial_count(outcomes: &[(String, EngineResult)]) -> usize {
                     *engine_lane
                         && !matches!(
                             status.split(':').next().unwrap_or(status),
-                            "not-asked" | "rested" | "budget-skipped" | "pacing-timeout"
+                            "not-asked"
+                                | "rested"
+                                | "paced"
+                                | "budget-skipped"
+                                | "pacing-timeout"
+                                | "skipped"
                         )
                 }
             }

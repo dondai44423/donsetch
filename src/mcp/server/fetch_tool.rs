@@ -3148,12 +3148,13 @@ async fn finish_render(
     // gets, until its learned host window lapses: the browser pays once per page,
     // not once per read.
     if judged.cacheable {
-        crate::fetch::browser::store::put(
+        crate::fetch::browser::store::put_verified(
             url,
             Some(&judge_url),
             &rendered.html,
             judged.text_hash,
             effective_ttl,
+            rendered.verified_redirect,
         );
     }
     // Harvest: what the render proved, kept only where a local read proves it

@@ -702,7 +702,12 @@ impl Wire {
     /// `socks5://` URL, credentials in the userinfo), or direct when `None`: the proxy variables of
     /// the environment are not read.
     pub fn via(identity: &Identity, proxy: Option<&str>) -> Result<Self, String> {
-        Self::build(identity, None, proxy, false)
+        Self::build(identity, None, proxy, false, false)
+    }
+
+    /// Like [`Wire::via`], forcing HTTP/1.1 ALPN (no HTTP/2 negotiation).
+    pub fn via_http1(identity: &Identity, proxy: Option<&str>) -> Result<Self, String> {
+        Self::build(identity, None, proxy, false, true)
     }
 
     /// The document client: every resolved address is validated against
@@ -713,7 +718,16 @@ impl Wire {
         guard: &Arc<Guard>,
         proxy: Option<&str>,
     ) -> Result<Self, String> {
-        Self::build(identity, Some(guard), proxy, false)
+        Self::build(identity, Some(guard), proxy, false, false)
+    }
+
+    /// Like [`Wire::resolved`], forcing HTTP/1.1 ALPN (no HTTP/2 negotiation).
+    pub fn resolved_http1(
+        identity: &Identity,
+        guard: &Arc<Guard>,
+        proxy: Option<&str>,
+    ) -> Result<Self, String> {
+        Self::build(identity, Some(guard), proxy, false, true)
     }
 
     /// The same client for a page program's own requests: every redirect hop and
@@ -725,7 +739,7 @@ impl Wire {
         guard: &Arc<Guard>,
         proxy: Option<&str>,
     ) -> Result<Self, String> {
-        Self::build(identity, Some(guard), proxy, true)
+        Self::build(identity, Some(guard), proxy, true, false)
     }
 
     fn build(
@@ -733,6 +747,7 @@ impl Wire {
         guard: Option<&Arc<Guard>>,
         proxy: Option<&str>,
         guard_redirects: bool,
+        http1_only: bool,
     ) -> Result<Self, String> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -801,11 +816,22 @@ impl Wire {
             // JA3 is one fixed hash — a stable fingerprint no real Chrome has.
             // Firefox and Safari send a fixed order, so permuting them would be
             // its own lie.
-            if identity.name.starts_with("chrome") {
+            if identity.name.starts_with("chrome") || http1_only {
                 let mut options = builder_options(identity);
-                options.permute_extensions = Some(true);
+                if identity.name.starts_with("chrome") {
+                    options.permute_extensions = Some(true);
+                }
+                if http1_only {
+                    options.alpn_protocols = Some(std::borrow::Cow::Borrowed(&[
+                        wreq::tls::AlpnProtocol::HTTP1,
+                    ]));
+                    options.alps_protocols = None;
+                }
                 builder = builder.tls_options(options);
             }
+        }
+        if http1_only {
+            builder = builder.http1_only();
         }
         let client = builder
             .build()

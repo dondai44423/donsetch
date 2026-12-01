@@ -843,16 +843,54 @@ impl State {
         }
     }
 
-    /// Drop all cookies across every identity for `host` (and covering same-site
-    /// parent-domain cookies). Used by `donsetch browser reset [host]`.
-    pub fn forget_all_cookies_for_host(&mut self, host: &str) {
+    /// Count stored cookies across every identity for `host` (including
+    /// covering same-site parent-domain cookies).
+    pub fn count_cookies_for_host(&self, host: &str) -> usize {
         let host = host.to_ascii_lowercase();
-        self.cookies.remove(&host);
+        let mut count = self
+            .cookies
+            .get(&host)
+            .map(|per_id| per_id.values().map(Vec::len).sum::<usize>())
+            .unwrap_or(0);
+        for parent in parent_domains_same_site(&host) {
+            if let Some(per_identity) = self.cookies.get(&parent) {
+                for cookies in per_identity.values() {
+                    count += cookies
+                        .iter()
+                        .filter(|c| cookie_domain_matches(c.domain.as_deref(), &parent, &host))
+                        .count();
+                }
+            }
+        }
+        count
+    }
+
+    /// Count mined replay contracts stored for `host`.
+    pub fn count_contracts_for_host(&self, host: &str) -> usize {
+        let host = host.to_ascii_lowercase();
+        self.origins
+            .get(&host)
+            .map(|origin| origin.contracts.len())
+            .unwrap_or(0)
+    }
+
+    /// Drop all cookies across every identity for `host` (and covering same-site
+    /// parent-domain cookies), returning how many cookies were removed. Used by
+    /// `donsetch browser reset [host]`.
+    pub fn forget_all_cookies_for_host(&mut self, host: &str) -> usize {
+        let host = host.to_ascii_lowercase();
+        let mut removed = self
+            .cookies
+            .remove(&host)
+            .map(|per_id| per_id.values().map(Vec::len).sum::<usize>())
+            .unwrap_or(0);
         for parent in parent_domains_same_site(&host) {
             if let Some(per_identity) = self.cookies.get_mut(&parent) {
                 let map = Arc::make_mut(per_identity);
                 for cookies in map.values_mut() {
+                    let before = cookies.len();
                     cookies.retain(|c| !cookie_domain_matches(c.domain.as_deref(), &parent, &host));
+                    removed += before.saturating_sub(cookies.len());
                 }
                 map.retain(|_, list| !list.is_empty());
                 if map.is_empty() {
@@ -860,17 +898,39 @@ impl State {
                 }
             }
         }
+        removed
     }
 
-    /// Drop every mined replay contract for `host` and clear `route = "replay"`.
-    pub fn forget_contracts_for_host(&mut self, host: &str) {
+    /// Drop every mined replay contract for `host` and clear `route = "replay"`,
+    /// returning how many contracts were removed. Leaves cookies untouched (#496).
+    pub fn forget_contracts_for_host(&mut self, host: &str) -> usize {
         let host = host.to_ascii_lowercase();
         if let Some(origin) = self.origin_get_mut(&host) {
+            let removed = origin.contracts.len();
             origin.contracts.clear();
             if origin.route.as_deref() == Some("replay") {
                 origin.route = None;
             }
+            removed
+        } else {
+            0
         }
+    }
+
+    /// Drop every mined replay contract across all origins and clear
+    /// `route = "replay"`, leaving every host's cookies untouched (#496).
+    pub fn forget_all_contracts(&mut self) -> usize {
+        let hosts: Vec<String> = self
+            .origins
+            .iter()
+            .filter(|(_, o)| !o.contracts.is_empty() || o.route.as_deref() == Some("replay"))
+            .map(|(h, _)| h.clone())
+            .collect();
+        let mut removed = 0;
+        for host in hosts {
+            removed += self.forget_contracts_for_host(&host);
+        }
+        removed
     }
 
     /// Cookies this identity may spend on this host right now, including
@@ -1931,10 +1991,74 @@ mod tests {
         );
 
         // Resetting www.reuters.com clears both host-only and covering .reuters.com cookies.
-        state.forget_all_cookies_for_host("www.reuters.com");
+        assert!(state.forget_all_cookies_for_host("www.reuters.com") >= 1);
         assert_eq!(
             state.cookie_header_for("https://api.reuters.com/", "chrome-local"),
             None
         );
+    }
+
+    #[test]
+    fn selective_contract_reset_keeps_host_cookies_intact() {
+        let dir = std::env::temp_dir().join(format!("dst-reset-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        let session = crate::Session::at(&path);
+        session.learn_cookies(
+            "www.reddit.com",
+            "chrome-local",
+            vec![StoredCookie {
+                name: "reddit_session".into(),
+                value: "val123".into(),
+                domain: Some(".reddit.com".into()),
+                path: Some("/".into()),
+                expires_unix: None,
+                secure: true,
+                http_only: true,
+            }],
+        );
+        let contract = crate::MinedContract {
+            host: "www.reddit.com".into(),
+            identity: "chrome-local".into(),
+            shape: "/r/*/comments/*".into(),
+            kind: crate::BlueprintKind::Collection,
+            method: "GET".into(),
+            url: "https://www.reddit.com/svc/shreddit/comments/{{1}}".into(),
+            item_keys: vec!["body".into()],
+            sample: vec!["Hello".into()],
+            mined_unix: now_unix(),
+            last_ok_unix: now_unix(),
+            ..Default::default()
+        };
+        session.learn_contract(contract);
+        assert_eq!(session.contract_count_for_host("www.reddit.com"), 1);
+
+        // --keep-cookies / --contracts removes the contract and preserves cookies (#496).
+        let counts = session.reset_host_opts("www.reddit.com", true);
+        assert_eq!(counts.contracts_removed, 1);
+        assert_eq!(counts.cookies_removed, 0);
+        assert_eq!(counts.cookies_kept, 1);
+        assert_eq!(session.contract_count_for_host("www.reddit.com"), 0);
+        assert_eq!(
+            session.cookie_names("www.reddit.com", "chrome-local"),
+            vec!["reddit_session"]
+        );
+
+        // Reloading from disk confirms persistence across processes.
+        let reloaded = crate::Session::at(&path);
+        assert_eq!(reloaded.contract_count_for_host("www.reddit.com"), 0);
+        assert_eq!(
+            reloaded.cookie_names("www.reddit.com", "chrome-local"),
+            vec!["reddit_session"]
+        );
+
+        // Negative: default reset (`keep_cookies = false`) still removes cookies.
+        let full = reloaded.reset_host_opts("www.reddit.com", false);
+        assert_eq!(full.cookies_removed, 1);
+        assert!(reloaded
+            .cookie_names("www.reddit.com", "chrome-local")
+            .is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

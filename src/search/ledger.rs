@@ -175,11 +175,12 @@ pub fn classify(status: &str) -> Option<Outcome> {
         }
         "rate-limited" | "throttled" | "429" => Some(Outcome::Throttled),
         "http-status" | "blocked" | "captcha" | "forbidden" | "auth-fail" => Some(Outcome::Blocked),
-        // The scheduler cut the lane, or the plan never asked it: neither is
-        // evidence about the source. `paced:N` is the plan skipping a lane
-        // whose token bucket said wait; the request never left.
+        // The scheduler cut the lane, or the plan never asked it, or local
+        // proxy/config failed before reaching the source: none is evidence
+        // about the source itself. `paced:N` is the plan skipping a lane whose
+        // token bucket said wait; the request never left.
         "rested" | "not-asked" | "paced" | "pacing-timeout" | "budget-skipped" | "skipped"
-        | "late" => None,
+        | "late" | "dead-proxy" | "invalid-config" => None,
         _ => Some(Outcome::Failed),
     }
 }
@@ -830,6 +831,16 @@ mod tests {
             classify("paced:2"),
             None,
             "a paced skip never left the host"
+        );
+        assert_eq!(
+            classify("dead-proxy"),
+            None,
+            "a dead proxy is not evidence about the search engine"
+        );
+        assert_eq!(
+            classify("invalid-config: excluded"),
+            None,
+            "local config/rule denial is not evidence about the search engine"
         );
         assert_eq!(retry_after("rate-limited:3600"), Some(3600));
         assert_eq!(retry_after("rate-limited:3600s"), Some(3600));

@@ -59,6 +59,12 @@ const STAMP: &str = ".donsetch-last-run";
 /// The last URL the lane's warm tab navigated to (so repeat live reads of the
 /// exact same URL reset via `about:blank`, while distinct URLs skip it).
 const LAST_URL: &str = ".donsetch-last-url";
+/// Cross-process advisory lock file per lane (`File::try_lock`): guarantees two
+/// separate DonSeTch processes (e.g. an MCP daemon and a CLI `donsetch fetch`)
+/// never drive the same Bladebro daemon/tab concurrently (#493).
+const LANE_LOCK: &str = ".donsetch-lane.lock";
+/// Poll interval while waiting for another process to release a lane lock.
+const CROSS_PROC_POLL: Duration = Duration::from_millis(50);
 
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
@@ -89,12 +95,50 @@ pub(crate) struct Pool {
     sem: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
-/// One lease on a lane. Dropping it returns the lane to the pool, whatever the
-/// command did.
+/// One lease on a lane. Dropping it releases both the cross-process OS file
+/// lock and the in-process pool slot, whatever the command did.
 pub(crate) struct Lease<'a> {
     pool: &'a Pool,
     id: usize,
     _permit: tokio::sync::OwnedSemaphorePermit,
+    _file_lock: Option<std::fs::File>,
+}
+
+/// Try to acquire an exclusive, non-blocking OS file lock for `lane{id}`.
+/// Returns `Ok(Some(file))` when acquired, `Ok(None)` when another process
+/// currently holds the lane, or `Err` on unexpected I/O failure.
+fn try_lock_lane(root: &Path, id: usize) -> Result<Option<std::fs::File>, std::io::Error> {
+    let home = root.join(format!("lane{id}"));
+    if !home.is_dir() {
+        create_private_dir(&home).map_err(std::io::Error::other)?;
+    }
+    let lock_path = home.join(LANE_LOCK);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&lock_path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(err)) => Err(err),
+    }
+}
+
+/// True when another process currently holds `lane{id}`'s OS file lock.
+fn lane_locked_elsewhere(root: &Path, id: usize) -> bool {
+    let lock_path = root.join(format!("lane{id}")).join(LANE_LOCK);
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+    else {
+        return false;
+    };
+    matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
 }
 
 impl Pool {
@@ -109,20 +153,19 @@ impl Pool {
     }
 
     pub(crate) fn last_url(&self, id: usize) -> Option<String> {
-        let in_mem = self
-            .last_urls
+        // Prefer the on-disk stamp so cross-process renders on the same lane
+        // never read a stale in-memory URL from an earlier turn (#493).
+        let path = self.cfg.root.join(format!("lane{id}")).join(LAST_URL);
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            let trimmed = raw.trim();
+            return (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+        self.last_urls
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(id)
             .cloned()
-            .flatten();
-        if in_mem.is_some() {
-            return in_mem;
-        }
-        let path = self.cfg.root.join(format!("lane{id}")).join(LAST_URL);
-        let raw = std::fs::read_to_string(path).ok()?;
-        let trimmed = raw.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_string())
+            .flatten()
     }
 
     pub(crate) fn set_last_url(&self, id: usize, url: Option<String>) {
@@ -156,34 +199,101 @@ impl Pool {
         &self.cfg.binary
     }
 
-    /// Snapshot of lane ids not currently leased: lets deadline checks estimate
-    /// the real launch cost of the next lane a concurrent caller will receive.
+    /// True when another process currently holds `lane{id}`'s OS file lock.
+    pub(crate) fn is_locked_elsewhere(&self, id: usize) -> bool {
+        lane_locked_elsewhere(&self.cfg.root, id)
+    }
+
+    /// Snapshot of lane ids not currently leased (in this process or another):
+    /// lets deadline checks estimate the real launch cost of the next lane a
+    /// concurrent caller will receive.
     pub(crate) fn free_lane_ids(&self) -> Vec<usize> {
         self.free
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .iter()
+            .copied()
+            .filter(|&id| !lane_locked_elsewhere(&self.cfg.root, id))
+            .collect()
     }
 
-    /// Lease a lane, waiting for a free one.
-    pub(crate) async fn lease(&self) -> Lease<'_> {
-        let permit = self
-            .sem
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("the lane semaphore is never closed");
-        let id = self
-            .free
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pop()
-            .expect("a permit means a free lane id");
-        Lease {
-            pool: self,
-            id,
-            _permit: permit,
+    /// Lease a lane, waiting up to `budget` for one that is free both in this
+    /// process and across all other DonSeTch processes sharing `root`.
+    ///
+    /// If another process holds `lane0`, this immediately skips to `lane1` (when
+    /// configured) instead of colliding on the same Bladebro tab. When every
+    /// lane is held by other processes, it polls cleanly until a lane frees or
+    /// `budget` expires.
+    pub(crate) async fn lease_within(&self, budget: Duration) -> Result<Lease<'_>, String> {
+        let deadline = tokio::time::Instant::now() + budget;
+        let permit = match tokio::time::timeout_at(deadline, self.sem.clone().acquire_owned()).await
+        {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_)) => return Err("the browser lane pool is closed".into()),
+            Err(_) => {
+                return Err("caller deadline exhausted waiting for a free browser lane".into());
+            }
+        };
+        loop {
+            let picked = {
+                let mut free = self
+                    .free
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut chosen: Option<(usize, Option<std::fs::File>)> = None;
+                // Walk from the back (prefers lane0 when uncontended, matching
+                // the previous pop order) and skip any lane locked by another
+                // process so cross-process callers automatically fan across lanes.
+                for idx in (0..free.len()).rev() {
+                    let id = free[idx];
+                    match try_lock_lane(&self.cfg.root, id) {
+                        Ok(Some(file)) => {
+                            free.remove(idx);
+                            chosen = Some((id, Some(file)));
+                            break;
+                        }
+                        Ok(None) => continue,
+                        // If the lock file cannot be created (e.g. read-only test
+                        // root), fall back to in-process exclusion for this slot.
+                        Err(_) => {
+                            free.remove(idx);
+                            chosen = Some((id, None));
+                            break;
+                        }
+                    }
+                }
+                chosen
+            };
+            if let Some((id, file_lock)) = picked {
+                return Ok(Lease {
+                    pool: self,
+                    id,
+                    _permit: permit,
+                    _file_lock: file_lock,
+                });
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(
+                    "caller deadline exhausted waiting for a free browser lane (all lanes busy in another process)"
+                        .into(),
+                );
+            }
+            tokio::time::sleep(CROSS_PROC_POLL.min(deadline - now)).await;
         }
+    }
+
+    /// Lease a lane in unit tests, waiting up to 60 s for a free one.
+    #[cfg(test)]
+    pub(crate) async fn lease(&self) -> Lease<'_> {
+        self.lease_within(Duration::from_secs(60))
+            .await
+            .unwrap_or_else(|_| {
+                // Only reached if all lanes are held externally for >60 s;
+                // preserve infallible signature for unit tests by falling back
+                // to waiting for the semaphore directly.
+                panic!("timed out waiting for a free browser lane")
+            })
     }
 
     /// When this lane last answered a command (unix seconds), or `None` when it
@@ -384,6 +494,9 @@ impl Pool {
 
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
+        // Release the OS file lock BEFORE returning the lane id to the pool so
+        // the next waiter (in-process or another process) immediately acquires it.
+        drop(self._file_lock.take());
         self.pool
             .free
             .lock()
@@ -579,5 +692,55 @@ mod tests {
             let third = pool.lease().await;
             assert_eq!(third.id, 0, "a released lane is the next lease");
         });
+    }
+
+    #[test]
+    fn two_pools_on_one_root_never_lease_the_same_lane_concurrently() {
+        let root = std::env::temp_dir().join(format!("dst-lane-xproc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mk = || {
+            Pool::new(LaneConfig {
+                binary: PathBuf::from("/bin/true"),
+                root: root.clone(),
+                idle_secs: 1,
+                seed: SeedMode::Fresh,
+                lanes: 2,
+            })
+        };
+        let proc_a = mk();
+        let proc_b = mk();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            // Process A leases lane0.
+            let lease_a = proc_a.lease_within(Duration::from_secs(2)).await.unwrap();
+            assert_eq!(lease_a.id(), 0);
+            // Process B shares the same cache root: lane0 is OS-locked, so it
+            // immediately skips to lane1 instead of colliding on lane0 (#493).
+            let lease_b = proc_b.lease_within(Duration::from_secs(2)).await.unwrap();
+            assert_eq!(
+                lease_b.id(),
+                1,
+                "second process must skip OS-locked lane0 and take lane1"
+            );
+            // While both lanes are locked across processes, a third lease times
+            // out cleanly instead of stealing an active tab.
+            let proc_c = mk();
+            let err = proc_c
+                .lease_within(Duration::from_millis(120))
+                .await
+                .err()
+                .expect("third caller must wait/timeout when all lanes are held");
+            assert!(err.contains("free browser lane"), "{err}");
+            // Dropping Process A's lease releases lane0's OS lock so Process C takes it.
+            drop(lease_a);
+            let lease_c = proc_c.lease_within(Duration::from_secs(2)).await.unwrap();
+            assert_eq!(lease_c.id(), 0);
+            drop(lease_b);
+            drop(lease_c);
+        });
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

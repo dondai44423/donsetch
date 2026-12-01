@@ -344,7 +344,9 @@ mod tests {
         let rendered = Rendered {
             url: "https://a.test/x".into(),
             html: "<html><body><p>hi</p></body></html>".into(),
+            nav_url: Some("https://a.test/x".into()),
             final_url: Some("https://a.test/x".into()),
+            verified_redirect: false,
             walled: None,
             http_status: None,
             read_chars: 2,
@@ -374,7 +376,9 @@ mod tests {
             html: "<html><body><ul><li><a href=\"/p/1\">Ceramic Mug</a></li>\
                    <li><a href=\"/p/2\">Blue Mug</a></li></ul></body></html>"
                 .into(),
+            nav_url: Some("https://a.test/search?q=mug".into()),
             final_url: Some("https://a.test/search?q=mug".into()),
+            verified_redirect: false,
             walled: None,
             http_status: None,
             read_chars: 22,

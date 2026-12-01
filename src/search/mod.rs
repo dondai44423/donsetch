@@ -859,7 +859,16 @@ impl Searcher {
         source: &str,
         skipped: &mut Vec<(String, EngineResult)>,
     ) -> Option<Duration> {
-        let key = ledger::key(lane_source(source), lane_of(source));
+        self.plan_lane_route(source, false, skipped)
+    }
+
+    fn plan_lane_route(
+        &self,
+        source: &str,
+        via_proxy: bool,
+        skipped: &mut Vec<(String, EngineResult)>,
+    ) -> Option<Duration> {
+        let key = ledger::key(lane_source(source), ledger_lane_of(source, via_proxy));
         let state = self
             .ledger
             .lock()
@@ -891,11 +900,15 @@ impl Searcher {
 
     /// Tell the ledger what a lane's request amounted to.
     fn record_lane(&self, source: &str, status: &str) {
+        self.record_lane_route(source, false, status);
+    }
+
+    fn record_lane_route(&self, source: &str, via_proxy: bool, status: &str) {
         let Some(outcome) = ledger::classify(status) else {
             return;
         };
         let retry = ledger::retry_after(status);
-        let key = ledger::key(lane_source(source), lane_of(source));
+        let key = ledger::key(lane_source(source), ledger_lane_of(source, via_proxy));
         self.ledger
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1746,10 +1759,21 @@ impl Searcher {
         let mut used_egresses: Vec<String> = Vec::new();
         // Engines get the original query; the recall variant
         // goes only to the first two engines (top trust).
+        // When an engine was burned/quarantined on the direct route but has an
+        // unburned configured proxy lane (`proxy.pool` or `proxy.all`), keep it
+        // eligible so search tries the proxy before leaving it out (#494).
+        let has_proxy_rescue = |e: &str| {
+            let k = engine_health_key(e);
+            self.pool.is_direct_burned(k) && self.pool.has_unburned_proxy(k)
+        };
         let benched = |e: &str| {
-            self.quarantined(engine_health_key(e))
-                || self.resting(engine_health_key(e))
-                || (e == keenable::SOURCE && keenable::is_cooling())
+            if e == keenable::SOURCE && keenable::is_cooling() {
+                return true;
+            }
+            if has_proxy_rescue(e) {
+                return false;
+            }
+            self.quarantined(engine_health_key(e)) || self.resting(engine_health_key(e))
         };
         let mut live: Vec<&str> = engines.iter().filter(|e| !benched(e)).copied().collect();
         // Every source resting at once means the roster, not the sources, is
@@ -1891,10 +1915,11 @@ impl Searcher {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .contains(&name, &q, intent, &effective_lang_tag);
+            let via_proxy = eg.proxy.is_some();
             let pace = if cached {
                 Some(Duration::ZERO)
             } else {
-                self.plan_lane(&name, &mut skipped)
+                self.plan_lane_route(&name, via_proxy, &mut skipped)
             };
             let Some(pace) = pace else {
                 continue;
@@ -2238,8 +2263,9 @@ impl Searcher {
             match outcome {
                 Ok(answer) => {
                     let base = engine_health_key(&engine);
+                    let via_proxy = answer.engine_lane && answer.egress != "direct";
                     if answer.cache_age.is_none() {
-                        self.record_lane(&engine, "ok");
+                        self.record_lane_route(&engine, via_proxy, "ok");
                     }
                     if answer.class.credits() && answer.cache_age.is_none() {
                         // A real answer: the only branch that earns the source,
@@ -2287,7 +2313,8 @@ impl Searcher {
                 }
                 Err((status, egress_id, was_engine)) => {
                     let base = engine_health_key(&engine);
-                    self.record_lane(&engine, &status);
+                    let via_proxy = was_engine && egress_id != "direct";
+                    self.record_lane_route(&engine, via_proxy, &status);
                     // Dead proxies and auth failures are egress/BYOK
                     // problems, not engine failures : don't quarantine
                     // or distrust the engine over them.
@@ -2312,7 +2339,12 @@ impl Searcher {
                     // back; a lane the plan never asked spent none.
                     let asked = !matches!(
                         status.split(':').next().unwrap_or(&status),
-                        "rested" | "not-asked" | "pacing-timeout" | "budget-skipped"
+                        "rested"
+                            | "not-asked"
+                            | "paced"
+                            | "pacing-timeout"
+                            | "budget-skipped"
+                            | "skipped"
                     );
                     report.push(EngineReport {
                         cache_age_ms: None,
@@ -2771,12 +2803,25 @@ fn assign_egresses(
     let mut selected = Vec::new();
     let has_proxies = pool.has_proxies();
     for (engine, query) in assignments {
-        let Some(egress) = pool.pick(&engine, used, true) else {
+        let mut egress = pool.pick(&engine, used, true);
+        // If `direct` is burned for this engine and a configured proxy is still
+        // healthy for it (e.g. a single `proxy.all` or 1-proxy pool already used
+        // by another engine in this wave), share that unburned proxy instead of
+        // falling back to the burned direct lane (#494).
+        if has_proxies
+            && pool.is_direct_burned(&engine)
+            && pool.has_unburned_proxy(&engine)
+            && egress.as_ref().is_none_or(|e| e.proxy.is_none())
+            && let Some(proxy_egress) = pool.pick(&engine, &[], false)
+        {
+            egress = Some(proxy_egress);
+        }
+        let Some(egress) = egress else {
             // Unavailable for this engine does not mean unavailable for peers.
             continue;
         };
         // Spread configured proxies; direct remains shared with pacing.
-        if has_proxies && egress.proxy.is_some() {
+        if has_proxies && egress.proxy.is_some() && !used.contains(&egress.id) {
             used.push(egress.id.clone());
         }
         selected.push((engine, query, egress));
@@ -2797,6 +2842,18 @@ fn lane_of(source: &str) -> &'static str {
         "gdelt" | "registry" | "crates" | "npm" | "pypi" | "wikipedia" | "hn" | "arxiv"
         | "openalex" | "europepmc" | "stackexchange" | "github" | "mdn" | "docs" => "api",
         _ => "serp",
+    }
+}
+
+/// Route-aware ledger lane: keeps direct SERP backoff separate from proxy SERP
+/// traffic so burning an engine on direct never prevents trying it through a
+/// healthy proxy (#494).
+fn ledger_lane_of(source: &str, via_proxy: bool) -> &'static str {
+    let base = lane_of(source);
+    if via_proxy && base == "serp" {
+        "serp-proxy"
+    } else {
+        base
     }
 }
 
@@ -5049,5 +5106,52 @@ mod tests {
             report("ddg", "no-results"),
         ]));
         assert!(answered(&[report("bing", "off-query")]));
+    }
+
+    #[test]
+    fn burned_direct_engine_rescues_through_configured_proxy_until_proxy_also_burns() {
+        let proxy = crate::egress::proxy::Proxy::parse("http://127.0.0.1:28080").unwrap();
+        let pid = proxy.id();
+        let pool = EgressPool::new(vec![proxy]);
+
+        // Burn Yahoo on direct (two reports transition Unknown/Suspect -> Burned).
+        pool.report_blocked("yahoo", "direct");
+        pool.report_blocked("yahoo", "direct");
+        assert!(pool.is_direct_burned("yahoo"));
+        assert!(pool.has_unburned_proxy("yahoo"));
+
+        // Even when another engine (bing) already claimed the only proxy in this
+        // wave, assign_egresses routes direct-burned Yahoo through the unburned
+        // proxy rather than dropping it or falling back to burned direct (#494).
+        let mut used = Vec::new();
+        let assigned = assign_egresses(
+            &pool,
+            vec![
+                ("bing".into(), "rust tokio".into()),
+                ("yahoo".into(), "rust tokio".into()),
+            ],
+            &mut used,
+        );
+        let yahoo_egress = assigned
+            .iter()
+            .find(|(e, _, _)| e == "yahoo")
+            .map(|(_, _, eg)| eg.id.clone());
+        assert_eq!(
+            yahoo_egress.as_deref(),
+            Some(pid.as_str()),
+            "direct-burned Yahoo must be routed through the unburned proxy"
+        );
+
+        // Route-scoped ledger lanes keep direct SERP backoff from blocking proxy SERP.
+        assert_eq!(ledger_lane_of("yahoo", false), "serp");
+        assert_eq!(ledger_lane_of("yahoo", true), "serp-proxy");
+
+        // Negative: once the proxy ALSO burns for Yahoo, proxy rescue stops.
+        pool.report_blocked("yahoo", &pid);
+        pool.report_blocked("yahoo", &pid);
+        assert!(
+            !pool.has_unburned_proxy("yahoo"),
+            "burning the proxy must stop proxy rescue"
+        );
     }
 }

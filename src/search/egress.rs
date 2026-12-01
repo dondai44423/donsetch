@@ -212,7 +212,17 @@ impl EgressPool {
     }
 
     pub fn from_env() -> Self {
-        Self::new(crate::egress::proxy::load_all())
+        let mut proxies = crate::egress::proxy::load_all();
+        // Also register any configured default proxy (`proxy.all`, `proxy.https`,
+        // or `ALL_PROXY`/`HTTPS_PROXY`) as a distinct proxy lane in the search
+        // egress pool so direct burns can cleanly fail over to it (#494).
+        if let Ok(Some(configured)) =
+            crate::egress::proxy::from_env_for("https://search.yahoo.com/")
+            && !proxies.iter().any(|p| p.id() == configured.id())
+        {
+            proxies.push(configured);
+        }
+        Self::new(proxies)
     }
 
     /// Load persisted (engine,egress) health and dead-lane benches so a
@@ -337,10 +347,7 @@ impl EgressPool {
         if std::fs::create_dir_all(crate::paths::cache_dir()).is_err() {
             return;
         }
-        let tmp = path.with_extension("json.tmp");
-        if crate::config::write_private(&tmp, json.as_bytes()).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
+        let _ = crate::config::write_private_atomic(&path, json.as_bytes());
     }
 
     fn mark_dirty(&self) {
@@ -561,6 +568,21 @@ impl EgressPool {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(egress_id)
             .is_some_and(|&t| t > Instant::now())
+    }
+
+    /// True when `(engine, "direct")` is currently burned and cooling down.
+    pub fn is_direct_burned(&self, engine: &str) -> bool {
+        self.pair_burned(health_key(engine), "direct")
+    }
+
+    /// True when at least one configured proxy lane is alive globally and not
+    /// currently burned for `engine`. Used to rescue engines whose direct route
+    /// burned when `proxy.pool` or `proxy.all` is available (#494).
+    pub fn has_unburned_proxy(&self, engine: &str) -> bool {
+        let scope = health_key(engine);
+        self.egresses
+            .iter()
+            .any(|e| e.proxy.is_some() && !self.is_dead(&e.id) && !self.pair_burned(scope, &e.id))
     }
 
     /// True when (scope, lane) is burned and still cooling.

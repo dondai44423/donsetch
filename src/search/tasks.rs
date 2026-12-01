@@ -156,6 +156,169 @@ fn may_retry_challenge(status: u16, verdict: &Verdict, body: &[u8]) -> bool {
             || engines::serp_challenge(&String::from_utf8_lossy(body)))
 }
 
+/// True when `url` is Yahoo's `/_bv/v.gif` verification beacon endpoint (#494).
+fn is_yahoo_beacon_url(raw: &str) -> bool {
+    url::Url::parse(raw)
+        .ok()
+        .is_some_and(|u| u.path() == "/_bv/v.gif" || u.path().starts_with("/_bv/"))
+}
+
+/// Extract a `/_bv/v.gif` redirect target when Yahoo returned a 3xx that was
+/// not already followed automatically.
+fn yahoo_beacon_redirect_target(out: &crate::fetch::client::FetchOutcome) -> Option<String> {
+    if !matches!(out.status, 301 | 302 | 303 | 307 | 308) {
+        return None;
+    }
+    let loc = out
+        .headers
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case("location"))
+        .map(|(_, v)| v.trim())?;
+    let resolved = url::Url::parse(&out.url).ok()?.join(loc).ok()?;
+    let resolved_str = resolved.to_string();
+    is_yahoo_beacon_url(&resolved_str).then_some(resolved_str)
+}
+
+/// Target search URL to reissue after a `/_bv/v.gif?orig=<path>&_bvc=<tok>`
+/// beacon sets verification cookies. Prefers the `orig` path when it points to
+/// the same origin's `/search`, otherwise falls back to the original request URL.
+fn yahoo_beacon_orig_url(beacon_url: &str, original_url: &str) -> String {
+    if let Ok(parsed) = url::Url::parse(beacon_url)
+        && let Some((_, orig)) = parsed.query_pairs().find(|(k, _)| k == "orig")
+        && orig.starts_with("/search")
+        && let Ok(joined) = parsed.join(&orig)
+        && joined.origin() == parsed.origin()
+    {
+        return joined.to_string();
+    }
+    original_url.to_string()
+}
+
+/// Merge `(name, value)` cookies plus any `Set-Cookie` response headers into
+/// `jar` (last value wins per cookie name, skipping deleted/max-age=0 cookies).
+fn merge_beacon_cookies(
+    jar: &mut Vec<(String, String)>,
+    hop_cookies: &[(String, String)],
+    headers: &[(String, String)],
+) {
+    for (name, value) in hop_cookies {
+        jar.retain(|(n, _)| n != name);
+        if !value.is_empty() {
+            jar.push((name.clone(), value.clone()));
+        }
+    }
+    for (hname, hval) in headers {
+        if !hname.eq_ignore_ascii_case("set-cookie") {
+            continue;
+        }
+        let mut parts = hval.split(';');
+        let Some(first) = parts.next() else { continue };
+        let Some((name, value)) = first.trim().split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let expired = parts.any(|attr| {
+            let low = attr.trim().to_ascii_lowercase();
+            low == "max-age=0" || low.starts_with("max-age=-")
+        });
+        jar.retain(|(n, _)| n != name);
+        if !expired && !value.is_empty() {
+            jar.push((name.to_string(), value.to_string()));
+        }
+    }
+}
+
+fn format_cookie_header(jar: &[(String, String)]) -> Option<String> {
+    (!jar.is_empty()).then(|| {
+        jar.iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    })
+}
+
+/// Complete Yahoo's `/_bv/v.gif` verification beacon flow when the initial
+/// request either:
+/// 1. returned an unfollowed 307/302 pointing to `/_bv/v.gif?orig=...&_bvc=...`, or
+/// 2. auto-followed the 307 to `/_bv/v.gif` which answered with a 200/204 pixel
+///    and `Set-Cookie` instead of redirecting back to `/search`.
+///
+/// Reissues the search request over HTTP/1.1 on the same egress lane carrying
+/// the beacon's cookies (request-local only; never persisted across lanes).
+#[allow(clippy::too_many_arguments)]
+async fn resolve_yahoo_beacon(
+    fetcher: &crate::fetch::client::Fetcher,
+    original_url: &str,
+    extra_headers: &[(String, String)],
+    lane: Option<&crate::egress::proxy::Proxy>,
+    deadline: tokio::time::Instant,
+    allowance: &RequestAllowance,
+    request_count: &mut usize,
+    mut out: crate::fetch::client::FetchOutcome,
+    hop_cookies: &[(String, String)],
+) -> Result<crate::fetch::client::FetchOutcome, String> {
+    let mut jar: Vec<(String, String)> = Vec::new();
+    merge_beacon_cookies(&mut jar, hop_cookies, &out.headers);
+
+    // Case A: unfollowed 3xx pointing to `/_bv/v.gif` -> GET the beacon URL first.
+    if let Some(beacon_url) = yahoo_beacon_redirect_target(&out) {
+        if !allowance.take("yahoo") {
+            return Err("budget-skipped".into());
+        }
+        *request_count += 1;
+        let mut headers = extra_headers.to_vec();
+        if let Some(cookie) = format_cookie_header(&jar) {
+            headers.push(("cookie".to_string(), cookie));
+        }
+        let (beacon_out, beacon_cookies) = match tokio::time::timeout_at(
+            deadline,
+            fetcher.fetch_once_via_http1(&beacon_url, &headers, lane, false, Some(original_url)),
+        )
+        .await
+        {
+            Err(_) => return Err("timeout".into()),
+            Ok(Err(e)) => return Err(engine_fetch_status(&e)),
+            Ok(Ok(pair)) => pair,
+        };
+        merge_beacon_cookies(&mut jar, &beacon_cookies, &beacon_out.headers);
+        out = beacon_out;
+        if !is_yahoo_beacon_url(&out.url) {
+            // Beacon itself redirected back to the search results.
+            return Ok(out);
+        }
+    }
+
+    // Case B: landed on `/_bv/v.gif` (200/204 GIF + Set-Cookie) -> reissue original search.
+    if is_yahoo_beacon_url(&out.url)
+        && let Some(cookie) = format_cookie_header(&jar)
+    {
+        if !allowance.take("yahoo") {
+            return Err("budget-skipped".into());
+        }
+        *request_count += 1;
+        let target = yahoo_beacon_orig_url(&out.url, original_url);
+        let mut headers = extra_headers.to_vec();
+        headers.push(("cookie".to_string(), cookie));
+        let (reissued, _) = match tokio::time::timeout_at(
+            deadline,
+            fetcher.fetch_once_via_http1(&target, &headers, lane, false, Some(&out.url)),
+        )
+        .await
+        {
+            Err(_) => return Err("timeout".into()),
+            Ok(Err(e)) => return Err(engine_fetch_status(&e)),
+            Ok(Ok(pair)) => pair,
+        };
+        out = reissued;
+    }
+
+    Ok(out)
+}
+
 /// One admission and HTTP attempt under a single deadline, including pacing.
 pub(super) async fn engine_task_with_budget(
     engine: String,
@@ -231,6 +394,12 @@ pub(super) async fn engine_task_with_budget(
         None
     };
     let lane = proxy.as_ref().or(env_proxy.as_ref());
+    // Attribute health and reports to the actual proxy route when `proxy.all` /
+    // `HTTPS_PROXY` carried the request instead of misreporting it as `"direct"` (#494).
+    let egress_id = match (&proxy, &env_proxy) {
+        (None, Some(ep)) if egress_id == "direct" => ep.id(),
+        _ => egress_id,
+    };
     if !allowance.take(&engine) {
         return (label, Err(("budget-skipped".into(), egress_id, true)));
     }
@@ -239,22 +408,52 @@ pub(super) async fn engine_task_with_budget(
         .and_then(|l| crate::fetch::layer::format_accept_language(&l.tag()))
         .map(|al| vec![("accept-language".to_string(), al)])
         .unwrap_or_default();
+    let is_yahoo = engine == "yahoo";
     let mut request_count = 1;
-    let mut out = match tokio::time::timeout_at(deadline, async {
+    let (mut out, hop_cookies) = match tokio::time::timeout_at(deadline, async {
         if let Some(ua) = google_ua {
-            fetcher.fetch_once_via_user_agent(&url, lane, ua).await
+            fetcher
+                .fetch_once_via_user_agent(&url, lane, ua)
+                .await
+                .map(|o| (o, Vec::new()))
+        } else if is_yahoo {
+            // Yahoo Search closes HTTP/2 connections with protocol errors / empty
+            // 500s on slow or proxied routes: force HTTP/1.1 and capture redirect
+            // hop cookies for its `/_bv/v.gif` verification beacon (#494).
+            fetcher
+                .fetch_once_via_http1(&url, &extra_headers, lane, false, None)
+                .await
         } else {
             fetcher
                 .fetch_once_via(&url, &extra_headers, lane, false, None)
                 .await
+                .map(|o| (o, Vec::new()))
         }
     })
     .await
     {
         Err(_) => return (label, Err(("timeout".into(), egress_id, true))),
         Ok(Err(e)) => return (label, Err((engine_fetch_status(&e), egress_id, true))),
-        Ok(Ok(o)) => o,
+        Ok(Ok(pair)) => pair,
     };
+    if is_yahoo {
+        match resolve_yahoo_beacon(
+            fetcher,
+            &url,
+            &extra_headers,
+            lane,
+            deadline,
+            allowance,
+            &mut request_count,
+            out,
+            &hop_cookies,
+        )
+        .await
+        {
+            Ok(resolved) => out = resolved,
+            Err(status) => return (label, Err((status, egress_id, true))),
+        }
+    }
     if engine == "yandex"
         && out.headers.iter().any(|(name, value)| {
             name.eq_ignore_ascii_case("x-yandex-captcha") && value == "captcha"
@@ -273,10 +472,28 @@ pub(super) async fn engine_task_with_budget(
             }
             request_count += 1;
             label = format!("{engine}@firefox");
-            Some(fetcher.search_challenge_retry(&url, lane).await)
+            Some(fetcher.search_challenge_retry(&url, lane, is_yahoo).await)
         };
-        if let Ok(Some(Ok(retried))) = tokio::time::timeout_at(deadline, retry).await {
-            out = retried;
+        if let Ok(Some(Ok((retried, retry_cookies)))) =
+            tokio::time::timeout_at(deadline, retry).await
+        {
+            out = if is_yahoo {
+                resolve_yahoo_beacon(
+                    fetcher,
+                    &url,
+                    &extra_headers,
+                    lane,
+                    deadline,
+                    allowance,
+                    &mut request_count,
+                    retried,
+                    &retry_cookies,
+                )
+                .await
+                .unwrap_or(out)
+            } else {
+                retried
+            };
         }
     }
     if let Some(rest) = verticals::throttle(&engine, out.status, &out.headers, &out.body) {
@@ -1437,5 +1654,191 @@ mod tests {
         assert!((175..=181).contains(&parsed), "{parsed}");
         let past = httpdate::fmt_http_date(std::time::SystemTime::now() - Duration::from_secs(120));
         assert_eq!(parse_retry_after(Some(&past), 60), 60);
+    }
+
+    #[test]
+    fn yahoo_beacon_helpers_validate_paths_and_same_origin_orig() {
+        assert!(is_yahoo_beacon_url(
+            "https://search.yahoo.com/_bv/v.gif?orig=%2Fsearch%3Fp%3Drust&_bvc=1.abc"
+        ));
+        assert!(!is_yahoo_beacon_url(
+            "https://search.yahoo.com/search?p=rust"
+        ));
+        assert_eq!(
+            yahoo_beacon_orig_url(
+                "https://search.yahoo.com/_bv/v.gif?orig=%2Fsearch%3Fp%3Drust&_bvc=1.abc",
+                "https://search.yahoo.com/search?p=fallback"
+            ),
+            "https://search.yahoo.com/search?p=rust"
+        );
+        // Negative: off-origin or non-/search orig parameter is ignored.
+        assert_eq!(
+            yahoo_beacon_orig_url(
+                "https://search.yahoo.com/_bv/v.gif?orig=https%3A%2F%2Fevil.test%2Fsearch&_bvc=1",
+                "https://search.yahoo.com/search?p=rust"
+            ),
+            "https://search.yahoo.com/search?p=rust"
+        );
+    }
+
+    /// Full end-to-end TLS CONNECT proxy test for Yahoo (#494):
+    /// 1. Server offers both `h2` and `http/1.1` ALPN — asserts Yahoo forces `http/1.1`.
+    /// 2. Initial GET returns 307 to `/_bv/v.gif?orig=...&_bvc=...` with `Set-Cookie: YBV=v0.1`.
+    /// 3. Beacon GET receives `Cookie: YBV=v0.1` and answers `200 image/gif` with `Set-Cookie: YBV=v0.2`.
+    /// 4. Reissued search GET receives `Cookie: YBV=v0.2` and returns real Yahoo SERP HTML.
+    #[tokio::test]
+    async fn yahoo_forces_http1_and_completes_bv_beacon_200_gif_flow() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut config = crate::config::DonsetchConfig::default();
+        config.fetch.allow_private_egress = true;
+        config.proxy.from_environment = false;
+        crate::config::install(config).unwrap();
+
+        let cert =
+            rcgen::generate_simple_self_signed(vec!["search.yahoo.com".to_string()]).unwrap();
+        let bundle = crate::paths::cache_dir().join("owned-yahoo-ca.pem");
+        std::fs::write(&bundle, cert.cert.pem()).unwrap();
+        unsafe { std::env::set_var("SSL_CERT_FILE", &bundle) };
+
+        let mut tls_config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![rustls_pki_types::CertificateDer::from(
+                    cert.cert.der().to_vec(),
+                )],
+                rustls_pki_types::PrivateKeyDer::Pkcs8(rustls_pki_types::PrivatePkcs8KeyDer::from(
+                    cert.signing_key.serialize_der(),
+                )),
+            )
+            .unwrap();
+        // Advertise BOTH h2 and http/1.1 so we prove Yahoo explicitly chooses HTTP/1.1.
+        tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(tls_config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = crate::egress::proxy::Proxy::parse(&format!(
+            "http://{}",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+
+        let yahoo_html = concat!(
+            "<!DOCTYPE html><html><head><title>rust tokio - Yahoo Search</title></head><body>",
+            "<div id=\"web\"><ol class=\"reg searchCenterMiddle\">",
+            "<li><div class=\"dd algo algo-sr\"><h3 class=\"title\"><a href=\"https://r.search.yahoo.com/;RU=https%3A%2F%2Ftokio.rs%2F/RK=2\">Tokio - An asynchronous Rust runtime</a></h3>",
+            "<div class=\"compText\"><p>Tokio is a runtime for writing reliable asynchronous applications with Rust.</p></div></div></li>",
+            "<li><div class=\"dd algo algo-sr\"><h3 class=\"title\"><a href=\"https://r.search.yahoo.com/;RU=https%3A%2F%2Fdocs.rs%2Ftokio%2F/RK=2\">tokio - Rust docs</a></h3>",
+            "<div class=\"compText\"><p>API documentation for the Rust tokio crate.</p></div></div></li>",
+            "<li><div class=\"dd algo algo-sr\"><h3 class=\"title\"><a href=\"https://r.search.yahoo.com/;RU=https%3A%2F%2Fgithub.com%2Ftokio-rs%2Ftokio/RK=2\">tokio-rs/tokio on GitHub</a></h3>",
+            "<div class=\"compText\"><p>A runtime for writing reliable asynchronous applications with Rust.</p></div></div></li>",
+            "</ol></div></body></html>"
+        );
+
+        let server = tokio::spawn(async move {
+            let mut log: Vec<(Option<String>, String)> = Vec::new();
+            for step in 0..3 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(socket.read_u8().await.unwrap());
+                }
+                socket
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await
+                    .unwrap();
+                let mut tls = acceptor.accept(socket).await.unwrap();
+                let alpn = tls
+                    .get_ref()
+                    .1
+                    .alpn_protocol()
+                    .map(|p| String::from_utf8_lossy(p).into_owned());
+                let mut req = Vec::new();
+                while !req.ends_with(b"\r\n\r\n") {
+                    req.push(tls.read_u8().await.unwrap());
+                }
+                let req_str = String::from_utf8_lossy(&req).into_owned();
+                log.push((alpn, req_str.clone()));
+                let resp = match step {
+                    0 => concat!(
+                        "HTTP/1.1 307 Temporary Redirect\r\n",
+                        "Location: /_bv/v.gif?orig=%2Fsearch%3Fp%3Drust%2Btokio%26vl%3Dlang_en&_bvc=1.testtok\r\n",
+                        "Set-Cookie: YBV=v0.1.step1; Domain=search.yahoo.com; Path=/; Secure; Max-Age=60\r\n",
+                        "Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .to_string(),
+                    1 => concat!(
+                        "HTTP/1.1 200 OK\r\n",
+                        "Content-Type: image/gif\r\n",
+                        "Set-Cookie: YBV=v0.2.verified; Domain=search.yahoo.com; Path=/; Secure; Max-Age=86400\r\n",
+                        "Content-Length: 6\r\nConnection: close\r\n\r\nGIF89a"
+                    )
+                    .to_string(),
+                    _ => format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{yahoo_html}",
+                        yahoo_html.len()
+                    ),
+                };
+                tls.write_all(resp.as_bytes()).await.unwrap();
+                let _ = tls.shutdown().await;
+            }
+            log
+        });
+
+        let fetcher = Fetcher::new(crate::profile::BrowserProfile::host_default()).unwrap();
+        let pool = EgressPool::new(vec![proxy.clone()]);
+        let google = engines::google_wml::ProfileSelector::from_env();
+        let context = EngineContext {
+            fetcher: &fetcher,
+            pool: &pool,
+            google: &google,
+            cse: &super::super::cse::Client::default(),
+            parallel_mcp: &super::super::parallel_mcp::Client::default(),
+            lang: None,
+            requests: &RequestAllowance::new(6),
+            facts: None,
+        };
+        let (_, result) = engine_task_with_budget(
+            "yahoo".into(),
+            "rust tokio".into(),
+            proxy.id(),
+            Some(proxy),
+            context,
+            Duration::from_secs(6),
+            None,
+        )
+        .await;
+        let log = tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .expect("all 3 Yahoo beacon steps ran")
+            .unwrap();
+        assert_eq!(log.len(), 3);
+        for (i, (alpn, req)) in log.iter().enumerate() {
+            assert_eq!(
+                alpn.as_deref(),
+                Some("http/1.1"),
+                "step {i} must negotiate HTTP/1.1, not h2"
+            );
+            assert!(req.contains("HTTP/1.1"), "step {i} request: {req}");
+        }
+        assert!(log[1].1.starts_with("GET /_bv/v.gif?"), "{}", log[1].1);
+        assert!(
+            log[1]
+                .1
+                .to_ascii_lowercase()
+                .contains("cookie: ybv=v0.1.step1"),
+            "beacon GET must carry step-1 cookie: {}",
+            log[1].1
+        );
+        assert!(log[2].1.starts_with("GET /search?p="), "{}", log[2].1);
+        assert!(
+            log[2]
+                .1
+                .to_ascii_lowercase()
+                .contains("cookie: ybv=v0.2.verified"),
+            "reissued search must carry beacon cookie: {}",
+            log[2].1
+        );
+        let answer = result.expect("Yahoo beacon flow must return parsed results");
+        assert_eq!(answer.hits.len(), 3);
+        assert!(answer.hits.iter().any(|h| h.url.contains("tokio.rs")));
     }
 }

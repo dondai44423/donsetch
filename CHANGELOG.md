@@ -1,5 +1,27 @@
 # Changelog
 
+## [5.7.4] - 2026-12-01
+
+### Added
+
+- **Selective `donsetch browser reset` flags (`--keep-cookies`, `--contracts`) (#496):**
+  - `donsetch browser reset [host] --keep-cookies` clears learned browser state, backoff, cached renders, and mined replay contracts while preserving harvested/session cookies in `v5/state.json`.
+  - `donsetch browser reset [host] --contracts` surgically clears only mined replay contracts (and `"contract"` harvest hints) while keeping cookies, cached renders, browser ledger, and warm lanes intact, and points out `www.`/apex sibling contracts when the passed host has none.
+  - All reset modes now report exact counts of removed vs preserved cookies, contracts, and cached renders.
+
+### Fixed
+
+- **Cross-process Tier-2 browser lane isolation and render ownership verification (#493):**
+  - Added per-lane cross-process OS advisory file locks (`<cache>/browser/laneN/.donsetch-lane.lock` via `File::try_lock` on Linux, macOS, and Windows) so concurrent DonSeTch processes (e.g. `donsetch mcp` alongside CLI `donsetch fetch`) automatically fan across free lanes or wait cleanly inside the caller's deadline instead of driving the same Bladebro tab simultaneously; `last_url` now reads from disk and `donsetch browser status` reports lanes held by another process.
+  - Added defense-in-depth render ownership verification (`verify_render_ownership`) combining main-frame CDP `Network.requestWillBeSent` redirect-chain tracking, Bladebro `navigate` vs post-wait `eval` URL consistency (even with `browser.harvest = off`), and cross-site guards in `browser::store::{put_verified,fresh}` so an unrelated or hijacked page can never be returned as `ContentOk` or written to/served from `browser:cache`.
+- **Yahoo Search HTTP/1.1, `/_bv/v.gif` verification beacon flow, and burned-direct proxy failover (#494):**
+  - Forced HTTP/1.1 (`http1_only`, HTTP/1.1 ALPN with no HTTP/2 ALPS) on Yahoo Search requests so Yahoo ATS no longer resets HTTP/2 connections with `ERR_HTTP2_PROTOCOL_ERROR` / empty 500s.
+  - Completed Yahoo's `/_bv/v.gif` verification beacon flow (`307 -> /_bv/v.gif` returning either a second `307` or a `200`/`204` pixel + `Set-Cookie`), forwarding accumulated hop cookies in a request-local `Cookie` header on the same egress lane and reissuing the search URL over HTTP/1.1.
+  - Registered configured `proxy.all` / `proxy.https` routes in `EgressPool`, attributed `env_proxy` requests to their actual proxy id, scoped SERP ledger lanes (`serp` vs `serp-proxy`), and rescued direct-burned engines through any unburned configured proxy (`proxy.pool` or `proxy.all`, including single-proxy sharing) before benching them.
+- **Paced search skips are not lane failures (merges PR #495) and search/state reliability polish:**
+  - Merged PR #495 adding `"paced"` (plus `"dead-proxy"` and `"invalid-config"`) to `ledger::classify`'s `None` arm so concurrent MCP search bursts never rest healthy engines for minutes; also excluded `"paced"` and `"skipped"` from `asked` request counts and `schedule::failed_initial_count`.
+  - Preserved Pass-1 `nav_url` across Tier-2 Pass-2 reloads, replaced panicking `Tier2::warm` lease with a bounded `lease_within` error, and switched concurrent search/crawl state saves (`egress-health.json`, `search-health.json`, `search-outcome.json`, `search-families.json`, `crawl-governor.json`) to unique per-write atomic temp paths (`write_private_atomic`).
+
 ## [5.7.3] - 2026-11-30
 
 ### Added

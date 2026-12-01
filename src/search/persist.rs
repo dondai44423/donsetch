@@ -83,10 +83,7 @@ pub(crate) fn save_cache_disk(cache: &CacheMap) {
         })
         .collect();
     if let Ok(json) = serde_json::to_string(&entries) {
-        let tmp = path.with_extension("tmp");
-        if crate::config::write_private(&tmp, json.as_bytes()).is_ok() {
-            let _ = std::fs::rename(tmp, path);
-        }
+        let _ = crate::config::write_private_atomic(&path, json.as_bytes());
     }
 }
 
@@ -268,10 +265,7 @@ pub(crate) fn save_health_disk(
     let Ok(json) = serde_json::to_string(&disk) else {
         return;
     };
-    let tmp = path.with_extension("tmp");
-    if crate::config::write_private(&tmp, json.as_bytes()).is_ok() {
-        let _ = std::fs::rename(tmp, path);
-    }
+    let _ = crate::config::write_private_atomic(&path, json.as_bytes());
 }
 
 /// Dirty-flag wrapper: skips the disk write entirely when no health
@@ -413,10 +407,7 @@ pub(crate) fn save_quality_disk(map: &QualityMap) {
     let Ok(json) = serde_json::to_string(&disk) else {
         return;
     };
-    let tmp = path.with_extension("tmp");
-    if crate::config::write_private(&tmp, json.as_bytes()).is_ok() {
-        let _ = std::fs::rename(tmp, path);
-    }
+    let _ = crate::config::write_private_atomic(&path, json.as_bytes());
 }
 
 pub(crate) fn save_quality_disk_if_dirty(searcher: &super::Searcher, map: &QualityMap) {
@@ -543,10 +534,7 @@ pub(crate) fn save_outcome_disk(map: &OutcomeMap) {
     let Ok(json) = serde_json::to_string(&disk) else {
         return;
     };
-    let tmp = path.with_extension("tmp");
-    if crate::config::write_private(&tmp, json.as_bytes()).is_ok() {
-        let _ = std::fs::rename(tmp, path);
-    }
+    let _ = crate::config::write_private_atomic(&path, json.as_bytes());
 }
 
 pub(crate) fn save_outcome_disk_if_dirty(searcher: &super::Searcher, map: &OutcomeMap) {

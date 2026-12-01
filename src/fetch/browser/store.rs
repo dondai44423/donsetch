@@ -111,15 +111,26 @@ pub fn fresh(url: &str, ttl_secs: u64) -> Option<Cached> {
     if age > window {
         return None;
     }
-    // Best-effort LRU touch so hot snapshots stay ahead of cold ones on sweep.
-    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&path) {
-        let _ = file.set_modified(SystemTime::now());
-    }
     let final_url = value
         .get("final_url")
         .and_then(serde_json::Value::as_str)
         .unwrap_or(canon)
         .to_string();
+    let verified_redirect = value
+        .get("verified_redirect")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    // Defense-in-depth (#493): refuse to serve a cached snapshot whose final URL
+    // belongs to a different registrable domain unless it was recorded as a
+    // verified redirect, or whose final URL is non-HTTP(S).
+    if !cache_urls_compatible(canon, &final_url, verified_redirect) {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    // Best-effort LRU touch so hot snapshots stay ahead of cold ones on sweep.
+    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&path) {
+        let _ = file.set_modified(SystemTime::now());
+    }
     Some(Cached {
         html: value
             .get("html")
@@ -131,13 +142,43 @@ pub fn fresh(url: &str, ttl_secs: u64) -> Option<Cached> {
     })
 }
 
+/// True when `final_url` is safe to cache or serve under `requested_url`:
+/// both must be HTTP(S), and if their registrable domains differ then the
+/// caller must have verified a genuine redirect chain (#493).
+fn cache_urls_compatible(requested_url: &str, final_url: &str, verified_redirect: bool) -> bool {
+    let Some(req_site) = super::render::registrable_site(requested_url) else {
+        return false;
+    };
+    let Some(fin_site) = super::render::registrable_site(final_url) else {
+        return false;
+    };
+    req_site == fin_site || verified_redirect
+}
+
 /// Store the render of `url`. Best-effort: a read that cannot store is still a
-/// correct read.
+/// correct read. Refuses to cache an unverified cross-site `final_url` (#493).
 pub fn put(url: &str, final_url: Option<&str>, html: &str, text_hash: Option<u64>, ttl_secs: u64) {
+    put_verified(url, final_url, html, text_hash, ttl_secs, false);
+}
+
+/// Store the render of `url`, recording whether a cross-site `final_url` was
+/// verified as a genuine redirect from `url`.
+pub fn put_verified(
+    url: &str,
+    final_url: Option<&str>,
+    html: &str,
+    text_hash: Option<u64>,
+    ttl_secs: u64,
+    verified_redirect: bool,
+) {
     if ttl_secs == 0 || html.is_empty() || html.len() > STORE_HTML_MAX {
         return;
     }
     let canon = canonical_url(url);
+    let landed = final_url.unwrap_or(canon);
+    if !cache_urls_compatible(canon, landed, verified_redirect) {
+        return;
+    }
     let dir = root();
     if std::fs::create_dir_all(&dir).is_err() {
         return;
@@ -145,7 +186,8 @@ pub fn put(url: &str, final_url: Option<&str>, html: &str, text_hash: Option<u64
     let body = serde_json::json!({
         "schema": 2,
         "url": canon,
-        "final_url": final_url.unwrap_or(canon),
+        "final_url": landed,
+        "verified_redirect": verified_redirect,
         "at": now(),
         "ttl_secs": ttl_secs,
         "text_hash": text_hash.unwrap_or(0),
@@ -426,5 +468,61 @@ mod tests {
             fresh("https://beta.test/p1", 900).is_some(),
             "unrelated host snapshot must stay cached"
         );
+    }
+
+    #[test]
+    fn unverified_cross_site_render_is_never_cached_or_served() {
+        let (_sandbox, _guard) = sandbox("cross-site");
+        let ssrn = "https://papers.ssrn.com/sol3/papers.cfm?abstract_id=3774514";
+        let reddit = "https://www.reddit.com/r/Rag/comments/1rxzdtq/best_pdf_parser/";
+
+        // Unverified cross-site snapshot is refused on write (#493).
+        put(
+            ssrn,
+            Some(reddit),
+            "<html>reddit thread</html>",
+            Some(11),
+            900,
+        );
+        assert!(
+            fresh(ssrn, 900).is_none(),
+            "unverified cross-site render must never be written to cache"
+        );
+
+        // Even if an older binary left a poisoned cross-site entry on disk,
+        // `fresh` refuses to serve it and purges it.
+        let dir = root();
+        std::fs::create_dir_all(&dir).unwrap();
+        let poisoned = serde_json::json!({
+            "schema": 2,
+            "url": ssrn,
+            "final_url": reddit,
+            "at": now(),
+            "ttl_secs": 900,
+            "text_hash": 11,
+            "html": "<html>poisoned</html>",
+        });
+        let path = dir.join(name(ssrn));
+        std::fs::write(&path, serde_json::to_vec(&poisoned).unwrap()).unwrap();
+        assert!(
+            fresh(ssrn, 900).is_none(),
+            "poisoned cross-site cache entry must be rejected on read"
+        );
+        assert!(!path.exists(), "poisoned cache entry must be purged");
+
+        // Negative: a verified cross-site redirect IS stored and served.
+        let old_docs = "https://material.angular.io/components/button";
+        let new_docs = "https://material.angular.dev/components/button";
+        put_verified(
+            old_docs,
+            Some(new_docs),
+            "<html>angular docs</html>",
+            Some(22),
+            900,
+            true,
+        );
+        let cached = fresh(old_docs, 900).expect("verified redirect must stay cached");
+        assert_eq!(cached.final_url, new_docs);
+        assert_eq!(cached.html, "<html>angular docs</html>");
     }
 }

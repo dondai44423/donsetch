@@ -348,12 +348,13 @@ pub fn build(
                         };
                     }
                     if judged.cacheable {
-                        browser::store::put(
+                        browser::store::put_verified(
                             &url,
                             Some(&judge_url),
                             &rendered.html,
                             judged.text_hash,
                             learned_ttl,
+                            rendered.verified_redirect,
                         );
                     }
                     // Harvest cookies & mined contracts into the shared Fetcher so

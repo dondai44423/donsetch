@@ -343,7 +343,7 @@ donsetch browser install                     # Install or refresh the native Bla
 donsetch browser off                         # Never start a browser for a fetch (on by default).
 donsetch browser harvest off                 # Speed-only mode: skip background state harvest (auto by default).
 donsetch browser warm                        # Start a lane now, so the next escalation is fast.
-donsetch browser reset [host]                 # Clear browser data, learned state & harvested cookies (all or one host).
+donsetch browser reset [host]                 # Clear browser data, learned state & harvested cookies (--keep-cookies, --contracts).
 donsetch config show                         # Values and where each layer came from.
 donsetch doctor --deep                       # Live network, browser, and provider checks.
 donsetch status                              # Version, keys, proxies, and cache.

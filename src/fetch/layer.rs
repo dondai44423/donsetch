@@ -233,6 +233,8 @@ pub struct OneShot<'a> {
     pub identity: Option<&'static str>,
     /// The request body; `None` sends none (every GET, and a POST without fields).
     pub body: Option<&'a [u8]>,
+    /// Force HTTP/1.1 (disables HTTP/2 negotiation, e.g. for Yahoo Search #494).
+    pub http1_only: bool,
 }
 
 impl LayerFetcher {
@@ -314,6 +316,7 @@ impl LayerFetcher {
                         user_agent: None,
                         identity: None,
                         body: None,
+                        http1_only: false,
                     })
                     .await
                     .ok()
@@ -353,6 +356,7 @@ impl LayerFetcher {
                     user_agent: None,
                     identity: None,
                     body: None,
+                    http1_only: false,
                 }),
             )
             .await;
@@ -496,6 +500,19 @@ impl LayerFetcher {
         shot: OneShot<'_>,
         timeout: Duration,
     ) -> Result<FetchOutcome, FetchError> {
+        self.once_method_within_cookies(method, shot, timeout)
+            .await
+            .map(|(out, _)| out)
+    }
+
+    /// Like [`LayerFetcher::once_method_within`], also returning the unexpired
+    /// `(name, value)` cookies accumulated across redirect hops of this call.
+    pub async fn once_method_within_cookies(
+        &self,
+        method: &str,
+        shot: OneShot<'_>,
+        timeout: Duration,
+    ) -> Result<(FetchOutcome, Vec<(String, String)>), FetchError> {
         if let Some(agent) = shot.user_agent
             && (agent.is_empty()
                 || !agent.is_ascii()
@@ -588,6 +605,7 @@ impl LayerFetcher {
                 ..donsetch_fetch::Policy::default()
             },
             allow_private: crate::fetch::guards::private_egress_allowed(),
+            http1_only: shot.http1_only,
             ..donsetch_fetch::Once::new(shot.url)
         };
         let started = Instant::now();
@@ -596,22 +614,26 @@ impl LayerFetcher {
             .await
             .map_err(|raw| refused_or(raw, &refusal))?;
         let verdict = walls::detect(reply.status, &reply.headers, &reply.bytes);
-        Ok(FetchOutcome {
-            route,
-            url: reply.url,
-            status: reply.status,
-            alpn: format!("v5:once:{}", reply.identity),
-            headers: reply.headers,
-            body: reply.bytes,
-            redirects: 0,
-            cache: CacheState::None,
-            used_pool: false,
-            verdict,
-            elapsed: started.elapsed(),
-            verified: false,
-            class: donsetch_fetch::Class::Content,
-            gate: false,
-        })
+        let cookies = reply.cookies;
+        Ok((
+            FetchOutcome {
+                route,
+                url: reply.url,
+                status: reply.status,
+                alpn: format!("v5:once:{}", reply.identity),
+                headers: reply.headers,
+                body: reply.bytes,
+                redirects: 0,
+                cache: CacheState::None,
+                used_pool: false,
+                verdict,
+                elapsed: started.elapsed(),
+                verified: false,
+                class: donsetch_fetch::Class::Content,
+                gate: false,
+            },
+            cookies,
+        ))
     }
 
     /// The names of the cookies any identity holds for `host`.
@@ -699,17 +721,62 @@ pub fn state_path() -> std::path::PathBuf {
 /// Clear persisted v5 cookies and replay contracts for `hosts` safely using
 /// v5's cross-process merge lock (used by `donsetch browser reset [host]`).
 pub fn reset_persisted_hosts(hosts: &[String]) {
+    let _ = reset_persisted_hosts_opts(hosts, false);
+}
+
+/// Clear persisted v5 replay contracts and (unless `keep_cookies`) cookies for
+/// `hosts`, returning aggregate counts of removed/kept entries (#496).
+pub fn reset_persisted_hosts_opts(
+    hosts: &[String],
+    keep_cookies: bool,
+) -> donsetch_fetch::HostResetCounts {
+    let mut total = donsetch_fetch::HostResetCounts::default();
     if hosts.is_empty() || crate::config::cfg().state.no_disk_state {
-        return;
+        return total;
     }
     let path = state_path();
     if !path.is_file() {
-        return;
+        return total;
     }
     let session = donsetch_fetch::Session::at(path);
     for host in hosts {
-        session.reset_host(host);
+        let c = session.reset_host_opts(host, keep_cookies);
+        total.cookies_removed += c.cookies_removed;
+        total.cookies_kept += c.cookies_kept;
+        total.contracts_removed += c.contracts_removed;
     }
+    total
+}
+
+/// Clear only mined replay contracts across every persisted host in `v5/state.json`,
+/// keeping every host's cookies intact (#496).
+pub fn reset_all_persisted_contracts() -> donsetch_fetch::HostResetCounts {
+    if crate::config::cfg().state.no_disk_state {
+        return donsetch_fetch::HostResetCounts::default();
+    }
+    let path = state_path();
+    if !path.is_file() {
+        return donsetch_fetch::HostResetCounts::default();
+    }
+    donsetch_fetch::Session::at(path).reset_all_contracts()
+}
+
+/// If `host`'s `www.`/apex sibling holds persisted replay contracts, return
+/// `(sibling_host, count)` so `browser reset <host> --contracts` can point it out.
+pub fn sibling_contract_count(host: &str) -> Option<(String, usize)> {
+    if crate::config::cfg().state.no_disk_state {
+        return None;
+    }
+    let path = state_path();
+    if !path.is_file() {
+        return None;
+    }
+    let sibling = crate::state::GhostState::sibling_host(host);
+    if sibling.eq_ignore_ascii_case(host) {
+        return None;
+    }
+    let count = donsetch_fetch::Session::at(path).contract_count_for_host(&sibling);
+    (count > 0).then_some((sibling, count))
 }
 
 /// The blocking session call on a blocking thread, never on a runtime worker,

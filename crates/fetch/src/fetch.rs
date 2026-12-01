@@ -238,7 +238,7 @@ enum WireGuardKey {
 /// state it learns into. Single-threaded; `donsetch_fetch::Session` pools these.
 pub struct Worker {
     state: State,
-    wires: HashMap<(&'static str, Option<String>, WireGuardKey), Wire>,
+    wires: HashMap<(&'static str, Option<String>, WireGuardKey, bool), Wire>,
     /// The egress of the fetch in progress.
     proxy: Option<String>,
     /// The document guard for this fetch: its resolver pins every name the
@@ -1580,16 +1580,26 @@ impl Worker {
     }
 
     fn wire(&mut self, identity: &'static Identity) -> Result<&Wire, String> {
+        self.wire_with_http1(identity, false)
+    }
+
+    fn wire_with_http1(
+        &mut self,
+        identity: &'static Identity,
+        http1_only: bool,
+    ) -> Result<&Wire, String> {
         let guard_key = if self.guard.is_some() && self.proxy.is_none() {
             self.guard_key.clone()
         } else {
             WireGuardKey::None
         };
-        let key = (identity.name, self.proxy.clone(), guard_key);
+        let key = (identity.name, self.proxy.clone(), guard_key, http1_only);
         if !self.wires.contains_key(&key) {
-            let wire = match (&self.guard, self.proxy.as_deref()) {
-                (Some(guard), None) => Wire::resolved(identity, guard, None)?,
-                _ => Wire::via(identity, self.proxy.as_deref())?,
+            let wire = match (&self.guard, self.proxy.as_deref(), http1_only) {
+                (Some(guard), None, true) => Wire::resolved_http1(identity, guard, None)?,
+                (Some(guard), None, false) => Wire::resolved(identity, guard, None)?,
+                (_, _, true) => Wire::via_http1(identity, self.proxy.as_deref())?,
+                (_, _, false) => Wire::via(identity, self.proxy.as_deref())?,
             };
             self.wires.insert(key.clone(), wire);
         }
@@ -1637,12 +1647,12 @@ impl Worker {
             // keep direct public-only wires warm up to a bounded cap.
             if matches!(prev_guard, WireGuardKey::PrivateHost(_)) {
                 self.wires
-                    .retain(|(_, _, k), _| !matches!(k, WireGuardKey::PrivateHost(_)));
+                    .retain(|(_, _, k, _), _| !matches!(k, WireGuardKey::PrivateHost(_)));
             }
             const MAX_WORKER_WIRES: usize = 8;
             if self.wires.len() > MAX_WORKER_WIRES {
                 // Drop proxied wires first, then trim remaining entries to cap.
-                self.wires.retain(|(_, proxy, _), _| proxy.is_none());
+                self.wires.retain(|(_, proxy, _, _), _| proxy.is_none());
                 while self.wires.len() > MAX_WORKER_WIRES {
                     if let Some(first_key) = self.wires.keys().next().cloned() {
                         self.wires.remove(&first_key);
@@ -1698,23 +1708,33 @@ impl Worker {
             .iter()
             .map(|(name, value)| (name.as_str(), value.as_str()))
             .collect();
-        let result = self.wire(identity).and_then(|wire| {
-            wire.call(
-                identity,
-                crate::http::Call {
-                    method: once.method.as_deref().unwrap_or("GET"),
-                    url: &once.url,
-                    cookie: cookie.as_deref(),
-                    timeout: once.timeout,
-                    extra: &headers,
-                    body: once.body.as_deref(),
-                    cap: once.cap,
-                    kind: once.kind,
-                },
-            )
-        });
+        let result = self
+            .wire_with_http1(identity, once.http1_only)
+            .and_then(|wire| {
+                wire.call(
+                    identity,
+                    crate::http::Call {
+                        method: once.method.as_deref().unwrap_or("GET"),
+                        url: &once.url,
+                        cookie: cookie.as_deref(),
+                        timeout: once.timeout,
+                        extra: &headers,
+                        body: once.body.as_deref(),
+                        cap: once.cap,
+                        kind: once.kind,
+                    },
+                )
+            });
         self.release();
         let response = result?;
+        let now = crate::state::now_unix();
+        let mut reply_cookies: Vec<(String, String)> = Vec::new();
+        for cookie in &response.cookies {
+            reply_cookies.retain(|(name, _)| name != &cookie.name);
+            if cookie.expires_unix.is_none_or(|exp| exp > now) {
+                reply_cookies.push((cookie.name.clone(), cookie.value.clone()));
+            }
+        }
         if once.cookies && !stateless_redirect {
             let cookies = response.cookies.iter().map(stored).collect();
             let final_host = response_host(&response.url, &host);
@@ -1725,6 +1745,7 @@ impl Worker {
             status: response.status,
             url: response.url,
             headers: response.headers,
+            cookies: reply_cookies,
             bytes: response.raw.unwrap_or_else(|| response.body.into_bytes()),
             identity: identity.name,
             version: response.version,

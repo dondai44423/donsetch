@@ -285,6 +285,7 @@ impl Fetcher {
                 user_agent: Some(user_agent),
                 identity: None,
                 body: None,
+                http1_only: false,
             })
             .await
     }
@@ -312,24 +313,61 @@ impl Fetcher {
         .await
     }
 
+    /// Like [`Fetcher::fetch_once_via`], forcing HTTP/1.1 ALPN and returning any
+    /// unexpired `(name, value)` cookies accumulated across redirect hops
+    /// (used by Yahoo Search's HTTP/1.1 + `/_bv/v.gif` beacon flow, #494).
+    pub async fn fetch_once_via_http1(
+        &self,
+        url_str: &str,
+        conditional: &[(String, String)],
+        proxy: Option<&proxy::Proxy>,
+        use_jar: bool,
+        referer: Option<&str>,
+    ) -> Result<(FetchOutcome, Vec<(String, String)>), FetchError> {
+        self.v5
+            .once_method_within_cookies(
+                "GET",
+                crate::fetch::layer::OneShot {
+                    url: url_str,
+                    conditional,
+                    proxy,
+                    use_jar,
+                    referer,
+                    class: RequestClass::Navigation,
+                    user_agent: None,
+                    identity: None,
+                    body: None,
+                    http1_only: true,
+                },
+                Duration::from_secs(300),
+            )
+            .await
+    }
+
     /// One cookie-less search retry using another measured client class.
     pub(crate) async fn search_challenge_retry(
         &self,
         url: &str,
         proxy: Option<&proxy::Proxy>,
-    ) -> Result<FetchOutcome, FetchError> {
+        http1_only: bool,
+    ) -> Result<(FetchOutcome, Vec<(String, String)>), FetchError> {
         self.v5
-            .once(crate::fetch::layer::OneShot {
-                url,
-                conditional: &[],
-                proxy,
-                use_jar: false,
-                referer: None,
-                class: RequestClass::Navigation,
-                user_agent: None,
-                identity: Some("firefox"),
-                body: None,
-            })
+            .once_method_within_cookies(
+                "GET",
+                crate::fetch::layer::OneShot {
+                    url,
+                    conditional: &[],
+                    proxy,
+                    use_jar: false,
+                    referer: None,
+                    class: RequestClass::Navigation,
+                    user_agent: None,
+                    identity: Some("firefox"),
+                    body: None,
+                    http1_only,
+                },
+                Duration::from_secs(300),
+            )
             .await
     }
 
@@ -355,6 +393,7 @@ impl Fetcher {
                 user_agent: None,
                 identity: None,
                 body: None,
+                http1_only: false,
             })
             .await
     }
@@ -389,6 +428,7 @@ impl Fetcher {
                     user_agent: None,
                     identity,
                     body,
+                    http1_only: false,
                 },
                 timeout,
             )

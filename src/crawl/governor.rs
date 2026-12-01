@@ -268,10 +268,7 @@ impl Governor {
         if std::fs::create_dir_all(crate::paths::cache_dir()).is_err() {
             return;
         }
-        let tmp = path.with_extension("json.tmp");
-        if crate::config::write_private(&tmp, json.as_bytes()).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
+        let _ = crate::config::write_private_atomic(&path, json.as_bytes());
     }
 
     /// Record a host's robots Crawl-delay as the minimum pace for

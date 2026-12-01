@@ -188,9 +188,7 @@ impl Tier2 {
         hint: render::RenderHint,
     ) -> Result<Rendered, String> {
         let started = Instant::now();
-        let Ok(lease) = tokio::time::timeout(budget, self.pool.lease()).await else {
-            return Err("caller deadline exhausted waiting for a free browser lane".into());
-        };
+        let lease = self.pool.lease_within(budget).await?;
         let cold = self.launch_ms(lease.id()) > 0;
         // Harvest rides along: the browser is already running for this render, and
         // the wire the page's own program uses only exists now. Fast path for a
@@ -287,6 +285,21 @@ impl Tier2 {
         };
         rendered.pass1_ms = pass1_ms;
 
+        // Reject an obvious mid-render tab mismatch before deciding whether to
+        // reload, so we never reload another process's page.
+        if let Err(mismatch) = render::verify_render_ownership(
+            url,
+            rendered.nav_url.as_deref(),
+            rendered.final_url.as_deref(),
+            &[],
+        ) {
+            self.pool.set_last_url(lease.id(), None);
+            if let Some(sensor) = sensor {
+                let _ = sensor.finish(Vec::new(), true).await;
+            }
+            return Err(mismatch);
+        }
+
         // Per-call retry budget: if pass 1 landed on a transient JS/Turnstile
         // challenge and both the caller budget and per-call retry ceiling allow
         // it, run ONE tight reload on the same warm lane (keeping any clearance
@@ -318,6 +331,7 @@ impl Tier2 {
                     && (retried.read_chars > rendered.read_chars
                         || (retried.walled.is_none() && rendered.walled.is_some()))
                 {
+                    retried.nav_url = retried.nav_url.or(rendered.nav_url);
                     retried.pass1_ms = pass1_ms;
                     retried.pass2_ms = pass2_ms;
                     retried.reloaded = true;
@@ -340,6 +354,7 @@ impl Tier2 {
         rendered.url = url.to_string();
         let mut cookies_captured = false;
         let mut tab_parked = false;
+        let mut nav_events = Vec::new();
         if let Some(sensor) = sensor {
             let mut cookie_urls = vec![url.to_string()];
             if landed != url {
@@ -350,6 +365,7 @@ impl Tier2 {
             // freed while Chrome, its profile, cookies, and stealth stay warm.
             let captured = sensor.finish(cookie_urls, true).await;
             rendered.transcript = captured.entries;
+            nav_events = captured.nav_events;
             tab_parked = captured.tab_parked;
             if captured.cookies_captured {
                 rendered.cookies = captured.cookies;
@@ -357,6 +373,23 @@ impl Tier2 {
             }
             if rendered.transcript.is_empty() && !captured.note.is_empty() {
                 harvest_note = captured.note;
+            }
+        }
+        // Full render ownership verification (including CDP main-frame redirect
+        // chain): reject and never return/cache/harvest a tab hijack (#493).
+        match render::verify_render_ownership(
+            url,
+            rendered.nav_url.as_deref(),
+            rendered.final_url.as_deref(),
+            &nav_events,
+        ) {
+            Ok(verified_redirect) => rendered.verified_redirect = verified_redirect,
+            Err(mismatch) => {
+                if !tab_parked {
+                    let _ = cdp::park_lane_tab(&lease.home()).await;
+                }
+                self.pool.set_last_url(lease.id(), None);
+                return Err(mismatch);
             }
         }
         if harvesting && !cookies_captured {
@@ -393,7 +426,7 @@ impl Tier2 {
     /// Start a lane's browser without rendering anything, so the next escalation
     /// is warm. Used by `donsetch browser warm`.
     pub async fn warm(&self) -> Result<(), String> {
-        let lease = self.pool.lease().await;
+        let lease = self.pool.lease_within(Duration::from_secs(60)).await?;
         self.pool
             .run(
                 &lease,
@@ -402,6 +435,11 @@ impl Tier2 {
             )
             .await
             .map(|_| ())
+    }
+
+    /// True when another DonSeTch process currently holds `lane{id}`'s OS lock.
+    pub fn lane_in_use(&self, id: usize) -> bool {
+        self.pool.is_locked_elsewhere(id)
     }
 
     /// The installed binary's version, probed once.

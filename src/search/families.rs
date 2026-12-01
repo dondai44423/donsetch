@@ -200,10 +200,7 @@ pub(crate) fn save(families: &Families) {
     let Ok(json) = serde_json::to_vec(&disk) else {
         return;
     };
-    let tmp = path.with_extension("tmp");
-    if crate::config::write_private(&tmp, &json).is_ok() && std::fs::rename(&tmp, &path).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
+    let _ = crate::config::write_private_atomic(&path, &json);
 }
 
 #[cfg(test)]

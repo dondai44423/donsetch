@@ -148,6 +148,10 @@ pub struct Once {
     /// Production leaves this `false`; explicit private-egress opt-ins and
     /// local test fixtures set `true`.
     pub allow_private: bool,
+    /// Force HTTP/1.1 (disables HTTP/2 ALPN/ALPS negotiation). Used for origins
+    /// such as Yahoo Search that close HTTP/2 connections with protocol errors
+    /// or empty 500s on slow/proxied routes (#494).
+    pub http1_only: bool,
 }
 
 impl Once {
@@ -169,6 +173,7 @@ impl Once {
                 ..Policy::default()
             },
             allow_private: false,
+            http1_only: false,
         }
     }
 }
@@ -180,6 +185,9 @@ pub struct Reply {
     /// The URL that answered (after the redirects followed).
     pub url: String,
     pub headers: Vec<(String, String)>,
+    /// Unexpired `(name, value)` cookies accumulated for the final origin across
+    /// all hops of this request (last value wins per cookie name).
+    pub cookies: Vec<(String, String)>,
     pub bytes: Vec<u8>,
     pub identity: &'static str,
     pub version: String,
@@ -219,6 +227,14 @@ fn return_worker(idle: &Mutex<Vec<fetch::Worker>>, worker: fetch::Worker) {
         pool.push(worker);
     }
     // Excess burst workers drop outside the lock once `worker` goes out of scope.
+}
+
+/// Counts reported by `Session::reset_host_opts` / `reset_host_contracts` (#496).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct HostResetCounts {
+    pub cookies_removed: usize,
+    pub cookies_kept: usize,
+    pub contracts_removed: usize,
 }
 
 impl Session {
@@ -435,11 +451,63 @@ impl Session {
     /// Clear all cookies and replay contracts stored for `host` (used by
     /// `donsetch browser reset [host]`), persisting when the session persists.
     pub fn reset_host(&self, host: &str) {
+        let _ = self.reset_host_opts(host, false);
+    }
+
+    /// Clear learned contracts and (unless `keep_cookies`) cookies for `host`,
+    /// returning exact counts of what was removed vs preserved (#496).
+    pub fn reset_host_opts(&self, host: &str, keep_cookies: bool) -> HostResetCounts {
         let host = host.to_ascii_lowercase();
+        let out = std::sync::Arc::new(Mutex::new(HostResetCounts::default()));
+        let out_c = std::sync::Arc::clone(&out);
         self.mutate(move |state| {
-            state.forget_all_cookies_for_host(&host);
-            state.forget_contracts_for_host(&host);
+            let contracts_removed = state.forget_contracts_for_host(&host);
+            let (cookies_removed, cookies_kept) = if keep_cookies {
+                (0, state.count_cookies_for_host(&host))
+            } else {
+                (state.forget_all_cookies_for_host(&host), 0)
+            };
+            *lock(&out_c) = HostResetCounts {
+                cookies_removed,
+                cookies_kept,
+                contracts_removed,
+            };
         });
+        let counts = *lock(&out);
+        counts
+    }
+
+    /// Clear only mined replay contracts for `host`, leaving all cookies intact (#496).
+    pub fn reset_host_contracts(&self, host: &str) -> HostResetCounts {
+        self.reset_host_opts(host, true)
+    }
+
+    /// Clear all mined replay contracts across every origin, leaving all cookies
+    /// intact (#496).
+    pub fn reset_all_contracts(&self) -> HostResetCounts {
+        let out = std::sync::Arc::new(Mutex::new(HostResetCounts::default()));
+        let out_c = std::sync::Arc::clone(&out);
+        self.mutate(move |state| {
+            let contracts_removed = state.forget_all_contracts();
+            let cookies_kept: usize = state
+                .cookies
+                .values()
+                .flat_map(|per_id| per_id.values())
+                .map(Vec::len)
+                .sum();
+            *lock(&out_c) = HostResetCounts {
+                cookies_removed: 0,
+                cookies_kept,
+                contracts_removed,
+            };
+        });
+        let counts = *lock(&out);
+        counts
+    }
+
+    /// Count mined replay contracts currently stored for `host`.
+    pub fn contract_count_for_host(&self, host: &str) -> usize {
+        lock(&self.state).count_contracts_for_host(host)
     }
 
     /// Prove candidate cookies in complete isolation (cloned worker state; never

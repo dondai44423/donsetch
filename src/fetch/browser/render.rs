@@ -82,8 +82,15 @@ impl Default for RenderHint {
 pub struct Rendered {
     /// The live DOM as the browser had it (`<html>` and all).
     pub html: String,
+    /// The URL reported by Bladebro's `navigate` step (before post-wait `eval`).
+    /// Kept separate from `final_url` so mid-render tab hijacks are detectable
+    /// even when CDP harvesting is disabled (#493).
+    pub nav_url: Option<String>,
     /// The URL the page ended on (after redirects), when the lane named one.
     pub final_url: Option<String>,
+    /// True when `final_url` crossed registrable domains via a verified
+    /// redirect chain from `url` (required before caching cross-site renders).
+    pub verified_redirect: bool,
     /// A wall the lane itself reported while navigating, when it named one.
     pub walled: Option<String>,
     /// The page's own HTTP status, when the lane named one (`⚠ http: 429 …`).
@@ -283,9 +290,10 @@ pub async fn read(text: &str) -> Result<Rendered, String> {
         .and_then(Value::as_str)
         .ok_or_else(|| "bladebro's answer carried no text".to_string())?;
 
-    let mut final_url = last_line_after(body, "navigated → ")
+    let nav_url = last_line_after(body, "navigated → ")
         .filter(|url| url.starts_with("http"))
         .map(str::to_string);
+    let mut final_url = nav_url.clone();
 
     // Separate pre-wait (`navigate`) from post-wait (`see`) output so a step-1
     // challenge warning that CLEARED during `wait` never poisons a good render.
@@ -408,7 +416,9 @@ pub async fn read(text: &str) -> Result<Rendered, String> {
     }
     Ok(Rendered {
         html,
+        nav_url,
         final_url,
+        verified_redirect: false,
         walled,
         http_status,
         read_chars,
@@ -423,6 +433,220 @@ pub async fn read(text: &str) -> Result<Rendered, String> {
         cookies: Vec::new(),
         harvest_note: String::new(),
     })
+}
+
+/// Registrable site (eTLD+1) of an HTTP(S) URL, lowercased.
+pub(crate) fn registrable_site(raw: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    Some(psl::domain_str(host).unwrap_or(host).to_ascii_lowercase())
+}
+
+/// Normalize a URL for ownership matching: strip `#fragment`, lowercase
+/// scheme + host, and trim a trailing `/` on non-empty paths.
+fn norm_url_key(raw: &str) -> String {
+    let stripped = raw.split('#').next().unwrap_or(raw).trim();
+    let Ok(parsed) = url::Url::parse(stripped) else {
+        return stripped.trim_end_matches('/').to_ascii_lowercase();
+    };
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    let port = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+    let path = parsed.path().trim_end_matches('/');
+    match parsed.query() {
+        Some(q) if !q.is_empty() => format!("{}://{host}{port}{path}?{q}", parsed.scheme()),
+        _ => format!("{}://{host}{port}{path}", parsed.scheme()),
+    }
+}
+
+/// Same `(host, path)` ignoring scheme upgrade (`http -> https`), port, query
+/// encoding noise, and `#fragment`: used to match our own navigation when a
+/// server or browser normalizes query encoding or upgrades HTTP to HTTPS.
+fn same_host_and_path(a: &str, b: &str) -> bool {
+    let (Ok(ua), Ok(ub)) = (url::Url::parse(a), url::Url::parse(b)) else {
+        return false;
+    };
+    let host_eq = ua
+        .host_str()
+        .zip(ub.host_str())
+        .is_some_and(|(ha, hb)| ha.eq_ignore_ascii_case(hb));
+    let path_eq = ua.path().trim_end_matches('/') == ub.path().trim_end_matches('/');
+    host_eq && path_eq
+}
+
+/// Verify that a Tier-2 rendered page genuinely belongs to `requested_url`
+/// rather than a concurrent process hijacking the shared browser tab (#493).
+///
+/// Returns `Ok(verified_redirect)` where `verified_redirect` is `true` if the
+/// render legitimately followed a cross-site redirect from `requested_url`
+/// (e.g. `material.angular.io -> material.angular.dev` or a URL shortener), or
+/// `Err(reason)` when the tab ended on an unrelated or hijacked page.
+pub fn verify_render_ownership(
+    requested_url: &str,
+    nav_url: Option<&str>,
+    final_url: Option<&str>,
+    nav_events: &[super::cdp::NavEvent],
+) -> Result<bool, String> {
+    if let Some(fin) = final_url
+        && !(fin.starts_with("http://") || fin.starts_with("https://"))
+    {
+        return Err(format!(
+            "browser lane navigation mismatch: requested {requested_url} but tab ended on non-page URL {fin}"
+        ));
+    }
+    let req_site = registrable_site(requested_url);
+    let nav_site = nav_url.and_then(registrable_site);
+    let fin_site = final_url.and_then(registrable_site);
+
+    let mut cdp_proved_final = false;
+    if !nav_events.is_empty() {
+        let req_key = norm_url_key(requested_url);
+        let nav_key = nav_url.map(norm_url_key);
+        let fin_key = final_url.map(norm_url_key);
+
+        // Identify the main frame from our initial navigation so third-party
+        // sub-frame iframes (Turnstile, ads, embeds) never trigger false positives.
+        let main_frame = nav_events
+            .iter()
+            .find(|ev| {
+                norm_url_key(&ev.url) == req_key
+                    || same_host_and_path(&ev.url, requested_url)
+                    || ev
+                        .redirect_from
+                        .as_deref()
+                        .is_some_and(|from| same_host_and_path(from, requested_url))
+            })
+            .or_else(|| {
+                nav_url.and_then(|nu| nav_events.iter().find(|ev| same_host_and_path(&ev.url, nu)))
+            })
+            .map(|ev| ev.frame_id.as_str());
+
+        if let Some(frame_id) = main_frame {
+            let mut reachable_urls: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let mut reachable_sites: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            reachable_urls.insert(req_key.clone());
+            if let Some(ref site) = req_site {
+                reachable_sites.insert(site.clone());
+            }
+            let mut foreign_nav: Option<String> = None;
+
+            for ev in nav_events.iter().filter(|ev| ev.frame_id == frame_id) {
+                let ev_key = norm_url_key(&ev.url);
+                let ev_site = registrable_site(&ev.url);
+                let from_reachable = ev.redirect_from.as_deref().is_some_and(|from| {
+                    let fk = norm_url_key(from);
+                    reachable_urls.contains(&fk)
+                        || same_host_and_path(from, requested_url)
+                        || registrable_site(from).is_some_and(|s| reachable_sites.contains(&s))
+                });
+                if from_reachable {
+                    reachable_urls.insert(ev_key);
+                    if let Some(site) = ev_site {
+                        reachable_sites.insert(site);
+                    }
+                    continue;
+                }
+                if matches!(ev.initiator.as_str(), "script" | "parser") {
+                    // Client-side / meta-refresh redirect initiated by our own page.
+                    if foreign_nav.is_none() {
+                        reachable_urls.insert(ev_key);
+                        if let Some(site) = ev_site {
+                            reachable_sites.insert(site);
+                        }
+                    }
+                    continue;
+                }
+                // External navigation (`initiator == "other"`, no redirectResponse):
+                // only our own initial navigate or pass-2 reload is expected here.
+                let is_ours = ev_key == req_key
+                    || same_host_and_path(&ev.url, requested_url)
+                    || reachable_urls.contains(&ev_key)
+                    || nav_key.as_deref() == Some(ev_key.as_str())
+                    || nav_url.is_some_and(|nu| same_host_and_path(&ev.url, nu));
+                if is_ours {
+                    reachable_urls.insert(ev_key);
+                    if let Some(site) = ev_site {
+                        reachable_sites.insert(site);
+                    }
+                } else {
+                    foreign_nav = Some(ev.url.clone());
+                }
+            }
+
+            if let Some(ref fk) = fin_key {
+                cdp_proved_final = reachable_urls.contains(fk)
+                    || final_url.is_some_and(|f| same_host_and_path(f, requested_url))
+                    || fin_site
+                        .as_ref()
+                        .is_some_and(|s| reachable_sites.contains(s) && foreign_nav.is_none());
+            }
+
+            if let Some(foreign) = foreign_nav {
+                let fin_matches_foreign = final_url.is_some_and(|fin| {
+                    norm_url_key(fin) == norm_url_key(&foreign) || same_host_and_path(fin, &foreign)
+                });
+                let fin_not_ours = final_url.is_some_and(|fin| {
+                    !reachable_urls.contains(&norm_url_key(fin))
+                        && !same_host_and_path(fin, requested_url)
+                });
+                if fin_matches_foreign || fin_not_ours {
+                    return Err(format!(
+                        "browser lane navigation mismatch: requested {requested_url} but concurrent navigation landed on {}",
+                        final_url.unwrap_or(&foreign)
+                    ));
+                }
+            }
+        }
+    }
+
+    // Mid-render tab hijack check (works even with `harvest = off`): if Bladebro's
+    // `navigate` step landed on site A but post-wait `eval` read site B, reject
+    // unless it was a login redirect or a CDP-verified redirect chain.
+    if let (Some(nav), Some(fin)) = (nav_url, final_url)
+        && nav_site.is_some()
+        && fin_site.is_some()
+        && nav_site != fin_site
+        && !cdp_proved_final
+        && !crate::detect::substance::login_redirect(requested_url, fin)
+    {
+        return Err(format!(
+            "browser lane navigation mismatch: navigated to {nav} but tab ended on {fin}"
+        ));
+    }
+
+    // Cross-site final URL guard: never return or cache an unrelated domain
+    // unless it was a verified redirect (or a login redirect handled as AuthWall).
+    if let Some(fin) = final_url
+        && req_site.is_some()
+        && fin_site.is_some()
+        && req_site != fin_site
+    {
+        if crate::detect::substance::login_redirect(requested_url, fin) {
+            return Ok(false);
+        }
+        if cdp_proved_final {
+            return Ok(true);
+        }
+        if !nav_events.is_empty() {
+            return Err(format!(
+                "browser lane navigation mismatch: requested {requested_url} but tab landed on unrelated {fin} without redirect"
+            ));
+        }
+        // Without CDP (`harvest = off`), accept a cross-site redirect only when
+        // Bladebro's own `navigate` step landed on that same target site.
+        if nav_url.is_some() && nav_site == fin_site {
+            return Ok(true);
+        }
+        return Err(format!(
+            "browser lane navigation mismatch: requested {requested_url} but tab landed on unrelated {fin}"
+        ));
+    }
+
+    Ok(false)
 }
 
 fn parse_vendor(vendor: &str) -> String {
@@ -705,7 +929,9 @@ mod tests {
     fn should_reload_challenge_targets_transient_challenges_not_hard_refusals() {
         let cf = Rendered {
             html: "<html><head><title>Just a moment...</title></head><body><p>Performing security verification</p></body></html>".into(),
+            nav_url: Some("https://lviv.energy-ua.info/grupa/5-1".into()),
             final_url: Some("https://lviv.energy-ua.info/grupa/5-1".into()),
+            verified_redirect: false,
             walled: Some("cloudflare".into()),
             http_status: Some(403),
             read_chars: 260,
@@ -739,7 +965,9 @@ mod tests {
             walled: Some("datadome".into()),
             ..Rendered {
                 html: cf.html.clone(),
+                nav_url: cf.nav_url.clone(),
                 final_url: cf.final_url.clone(),
+                verified_redirect: false,
                 walled: None,
                 http_status: cf.http_status,
                 read_chars: cf.read_chars,
@@ -767,5 +995,102 @@ mod tests {
             &rate,
             "https://lviv.energy-ua.info/grupa/5-1"
         ));
+    }
+
+    #[test]
+    fn ownership_check_rejects_cross_process_tab_hijack_and_allows_real_redirects() {
+        use super::super::cdp::NavEvent;
+
+        let ssrn = "https://papers.ssrn.com/sol3/papers.cfm?abstract_id=3774514";
+        let reddit = "https://www.reddit.com/r/Rag/comments/1rxzdtq/best_pdf_parser/";
+
+        // 1. Exact #493 incident with CDP: tab navigated to SSRN, then another
+        // process navigated the same main frame to Reddit with initiator="other".
+        let hijack_events = vec![
+            NavEvent {
+                url: ssrn.into(),
+                redirect_from: None,
+                initiator: "other".into(),
+                frame_id: "F1".into(),
+            },
+            NavEvent {
+                url: reddit.into(),
+                redirect_from: None,
+                initiator: "other".into(),
+                frame_id: "F1".into(),
+            },
+        ];
+        let err =
+            verify_render_ownership(ssrn, Some(ssrn), Some(reddit), &hijack_events).unwrap_err();
+        assert!(err.contains("navigation mismatch"), "{err}");
+
+        // 2. Mid-wait hijack even WITHOUT CDP (`harvest = off`): navigate step
+        // reported SSRN, post-wait eval read Reddit.
+        let err_no_cdp = verify_render_ownership(ssrn, Some(ssrn), Some(reddit), &[]).unwrap_err();
+        assert!(err_no_cdp.contains("navigation mismatch"), "{err_no_cdp}");
+
+        // 3. Same-domain concurrent hijack with CDP (Reddit post A vs post B).
+        let post_a = "https://www.reddit.com/r/Rag/comments/aaa/post_a/";
+        let post_b = "https://www.reddit.com/r/Rust/comments/bbb/post_b/";
+        let same_site_hijack = vec![
+            NavEvent {
+                url: post_a.into(),
+                redirect_from: None,
+                initiator: "other".into(),
+                frame_id: "F1".into(),
+            },
+            NavEvent {
+                url: post_b.into(),
+                redirect_from: None,
+                initiator: "other".into(),
+                frame_id: "F1".into(),
+            },
+        ];
+        assert!(
+            verify_render_ownership(post_a, Some(post_a), Some(post_b), &same_site_hijack).is_err()
+        );
+
+        // 4. Negative: legitimate cross-site HTTP redirect (`material.angular.io -> .dev`) passes.
+        let old_docs = "https://material.angular.io/components/button";
+        let new_docs = "https://material.angular.dev/components/button";
+        let redirect_events = vec![
+            NavEvent {
+                url: old_docs.into(),
+                redirect_from: None,
+                initiator: "other".into(),
+                frame_id: "F1".into(),
+            },
+            NavEvent {
+                url: new_docs.into(),
+                redirect_from: Some(old_docs.into()),
+                initiator: "other".into(),
+                frame_id: "F1".into(),
+            },
+        ];
+        assert!(
+            verify_render_ownership(old_docs, Some(new_docs), Some(new_docs), &redirect_events)
+                .unwrap()
+        );
+
+        // 5. Negative: third-party Turnstile/ad iframe on a different frameId
+        // must NEVER trigger a mismatch.
+        let with_iframe = vec![
+            NavEvent {
+                url: ssrn.into(),
+                redirect_from: None,
+                initiator: "other".into(),
+                frame_id: "MAIN".into(),
+            },
+            NavEvent {
+                url: "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/".into(),
+                redirect_from: None,
+                initiator: "other".into(),
+                frame_id: "IFRAME_1".into(),
+            },
+        ];
+        assert!(!verify_render_ownership(ssrn, Some(ssrn), Some(ssrn), &with_iframe).unwrap());
+
+        // 6. Negative: tab parked on about:blank is rejected.
+        assert!(verify_render_ownership(ssrn, Some(ssrn), Some("about:blank"), &[]).is_err());
     }
 }

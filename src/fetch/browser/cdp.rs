@@ -35,6 +35,17 @@ pub(crate) const SESSION_COOKIE_TTL_SECS: i64 = 6 * 3600;
 /// and cookie replies land (typically a few milliseconds).
 const DRAIN: Duration = Duration::from_millis(250);
 
+/// One Document navigation observed by the passive CDP Network sensor.
+/// Used to verify that the final rendered URL genuinely descended from the
+/// caller's requested URL rather than a concurrent process hijacking the tab (#493).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NavEvent {
+    pub url: String,
+    pub redirect_from: Option<String>,
+    pub initiator: String,
+    pub frame_id: String,
+}
+
 /// What one capture produced.
 #[derive(Debug, Default)]
 pub struct Captured {
@@ -48,6 +59,8 @@ pub struct Captured {
     /// reading cookies, freeing the rendered page's DOM/JS/image heap while
     /// keeping Chrome warm and its profile/cookie jar intact.
     pub tab_parked: bool,
+    /// Document navigations and redirect hops observed during this render.
+    pub nav_events: Vec<NavEvent>,
     /// Why it is empty, when it is: an operator reads this instead of guessing.
     pub note: String,
 }
@@ -280,6 +293,7 @@ impl Sensor {
             if should_park {
                 captured.tab_parked = park_over_ws(&mut ws, || wire.alloc_id()).await;
             }
+            captured.nav_events = std::mem::take(&mut wire.nav_events);
             captured.entries = wire.finish();
             captured.note = if captured.entries.is_empty() {
                 "no JSON response was captured".into()
@@ -302,6 +316,7 @@ impl Sensor {
             cookies: Vec::new(),
             cookies_captured: false,
             tab_parked: false,
+            nav_events: Vec::new(),
             note: format!("the sensor task ended: {error}"),
         })
     }
@@ -515,6 +530,8 @@ struct Wire {
     ready: HashMap<String, Request>,
     pending: HashMap<u64, Request>,
     answers: Vec<TranscriptEntry>,
+    /// Document navigations & redirect hops recorded from `Network.requestWillBeSent`.
+    nav_events: Vec<NavEvent>,
     next_id: u64,
 }
 
@@ -591,7 +608,8 @@ impl Wire {
         let Some(request_id) = params.get("requestId").and_then(Value::as_str) else {
             return;
         };
-        if skip_resource_type(params.get("type").and_then(Value::as_str)) {
+        let resource_type = params.get("type").and_then(Value::as_str);
+        if skip_resource_type(resource_type) {
             return;
         }
         let request = &params["request"];
@@ -599,7 +617,34 @@ impl Wire {
             .get("url")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if !(url.starts_with("http://") || url.starts_with("https://")) || is_noise_url(url) {
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return;
+        }
+        if resource_type == Some("Document") && self.nav_events.len() < 64 {
+            let redirect_from = params
+                .get("redirectResponse")
+                .and_then(|r| r.get("url"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let initiator = params
+                .get("initiator")
+                .and_then(|i| i.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or("other")
+                .to_string();
+            let frame_id = params
+                .get("frameId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            self.nav_events.push(NavEvent {
+                url: url.to_string(),
+                redirect_from,
+                initiator,
+                frame_id,
+            });
+        }
+        if is_noise_url(url) {
             return;
         }
         // Bound the request map on chatty SPAs.
@@ -1217,6 +1262,54 @@ mod tests {
         assert!(
             !parsed.iter().any(|c| c.name == "expired_old"),
             "already-expired cookie must be filtered out"
+        );
+    }
+
+    #[test]
+    fn wire_records_document_navigations_and_redirects_for_ownership_checks() {
+        let mut wire = Wire::default();
+        wire.request(&json!({
+            "params": {
+                "requestId": "1",
+                "type": "Document",
+                "frameId": "MAIN",
+                "initiator": { "type": "other" },
+                "request": { "url": "https://material.angular.io/components" }
+            }
+        }));
+        wire.request(&json!({
+            "params": {
+                "requestId": "1",
+                "type": "Document",
+                "frameId": "MAIN",
+                "initiator": { "type": "other" },
+                "redirectResponse": { "url": "https://material.angular.io/components", "status": 301 },
+                "request": { "url": "https://material.angular.dev/components" }
+            }
+        }));
+        // Non-Document requests are ignored by nav_events.
+        wire.request(&json!({
+            "params": {
+                "requestId": "2",
+                "type": "XHR",
+                "frameId": "MAIN",
+                "initiator": { "type": "script" },
+                "request": { "url": "https://material.angular.dev/api/data.json" }
+            }
+        }));
+        assert_eq!(wire.nav_events.len(), 2);
+        assert_eq!(
+            wire.nav_events[0].url,
+            "https://material.angular.io/components"
+        );
+        assert_eq!(wire.nav_events[0].redirect_from, None);
+        assert_eq!(
+            wire.nav_events[1].url,
+            "https://material.angular.dev/components"
+        );
+        assert_eq!(
+            wire.nav_events[1].redirect_from.as_deref(),
+            Some("https://material.angular.io/components")
         );
     }
 }

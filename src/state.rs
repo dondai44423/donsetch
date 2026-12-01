@@ -1343,6 +1343,43 @@ impl GhostState {
         self.save();
         existed
     }
+
+    /// Clear only a `"contract"` harvest rung for `host` (used by
+    /// `donsetch browser reset <host> --contracts`), leaving `"cookies"` harvest
+    /// state, attempts, and render TTL untouched (#496).
+    pub fn clear_contract_harvest_host(&mut self, host: &str) -> bool {
+        let host_low = host.to_ascii_lowercase();
+        let changed = if let Some(profile) = self.profiles.get_mut(&host_low)
+            && profile.browser.harvest_rung.as_deref() == Some("contract")
+        {
+            profile.browser.harvest_rung = None;
+            true
+        } else {
+            false
+        };
+        if changed {
+            self.dirty_profiles.insert(host_low);
+            self.save();
+        }
+        changed
+    }
+
+    /// Clear `"contract"` harvest rungs across all hosts (used by
+    /// `donsetch browser reset --contracts`), leaving cookies and browser history intact (#496).
+    pub fn clear_contract_harvest_all(&mut self) -> usize {
+        let mut cleared = 0;
+        for (host, profile) in &mut self.profiles {
+            if profile.browser.harvest_rung.as_deref() == Some("contract") {
+                profile.browser.harvest_rung = None;
+                self.dirty_profiles.insert(host.clone());
+                cleared += 1;
+            }
+        }
+        if cleared > 0 {
+            self.save();
+        }
+        cleared
+    }
 }
 
 fn host_pressure_at(profile: &DomainProfile, now: u64) -> usize {

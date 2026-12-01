@@ -161,7 +161,9 @@ mod tests {
     fn rendered(html: &str, read_chars: usize, walled: Option<&str>) -> Rendered {
         Rendered {
             html: html.to_string(),
+            nav_url: Some("https://a.test/x".into()),
             final_url: Some("https://a.test/x".into()),
+            verified_redirect: false,
             walled: walled.map(str::to_string),
             http_status: None,
             read_chars,

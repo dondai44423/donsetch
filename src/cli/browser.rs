@@ -88,14 +88,20 @@ pub async fn run(args: &[String]) {
             cli::args::Spec::new("browser warm", "donsetch browser warm", &[]).reject(flag_args);
             warm().await;
         }
-        "reset" | "wipe" => match flag_args {
-            [] => reset(None).await,
-            [target] if !target.starts_with('-') => reset(Some(target)).await,
-            _ => {
-                cli::args::Spec::new("browser reset", "donsetch browser reset [host]", &[])
-                    .reject(flag_args);
+        "reset" | "wipe" => {
+            let usage = "donsetch browser reset [host] [--keep-cookies] [--contracts]";
+            cli::args::Spec::new("browser reset", usage, &["--keep-cookies", "--contracts"])
+                .reject(flag_args);
+            match parse_reset_args(flag_args) {
+                Ok(opts) => reset(opts).await,
+                Err(msg) => {
+                    crate::diag!(
+                        "error: {msg}\n\nUsage: {usage}\n\nFor more information, try '--help'."
+                    );
+                    std::process::exit(1);
+                }
             }
-        },
+        }
         "help" => help(),
         _ => {
             crate::diag!("donsetch browser: unknown subcommand '{sub}'");
@@ -112,14 +118,16 @@ pub async fn run(args: &[String]) {
 pub fn help() {
     println!(
         "donsetch browser — tier 2: the owned browser that renders a walled page\n\n\
-USAGE\n  donsetch browser [status|on|off|harvest [on|off]|install [--force]|warm|reset [host]]\n\n\
+USAGE\n  donsetch browser [status|on|off|harvest [on|off]|install [--force]|warm|reset [host] [--keep-cookies] [--contracts]]\n\n\
   status              the switch, harvest mode, installed Bladebro, lanes, and\n                      what renders have learned per host (default)\n\
   on                  allow tier 2 (the default): a wall or a shell is rendered once\n\
   off                 never start a browser for a fetch; the local engine is the whole system\n\
   harvest [on|off]    enable or disable harvesting clearance cookies & API contracts\n                      from renders (off = ~0.7-2.4s faster renders matching raw\n                      Bladebro speed; on = later pages drop to sub-second plain HTTP)\n\
   install [--force]   download & SHA-256-verify the native Bladebro companion binary\n                      (bundled automatically in releases and auto-installed when missing)\n\
   warm                start one lane now, so the next escalation is milliseconds, not seconds\n\
-  reset [host]        stop lanes and clear browser data, learned ledger, and harvested\n                      cookies/contracts (or pass a host to reset only that host)\n\n\
+  reset [host]        stop lanes and clear browser data, learned ledger, and harvested\n                      cookies/contracts (or pass a host to reset only that host)\n\
+                      --keep-cookies  keep harvested/session cookies in v5/state.json\n\
+                      --contracts     clear only mined replay contracts (keeps cookies, renders & warm lanes)\n\n\
 The browser navigates and reads: donsetch never clicks, types, injects a solver\n\
 or signs in, and a rendered challenge page is still reported as a wall. The lane\n\
 is a real browser with its own stealth, so a check it clears by itself is its\n\
@@ -326,40 +334,142 @@ fn normalize_reset_host(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
-async fn reset(host: Option<&str>) {
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ResetOpts {
+    host: Option<String>,
+    keep_cookies: bool,
+    contracts_only: bool,
+}
+
+fn parse_reset_args(args: &[String]) -> Result<ResetOpts, String> {
+    let mut opts = ResetOpts::default();
+    for arg in args {
+        match arg.as_str() {
+            "--keep-cookies" => opts.keep_cookies = true,
+            "--contracts" => opts.contracts_only = true,
+            other if other.starts_with('-') => {
+                return Err(format!("unexpected argument '{other}' found"));
+            }
+            positional => {
+                if opts.host.is_some() {
+                    return Err(format!("unexpected extra host argument '{positional}'"));
+                }
+                opts.host = Some(positional.to_string());
+            }
+        }
+    }
+    if opts.contracts_only {
+        opts.keep_cookies = true;
+    }
+    Ok(opts)
+}
+
+async fn reset(opts: ResetOpts) {
     cli::print_title(&format!("{DISPLAY_NAME} Browser tier"));
     println!();
-    if let Some(raw_host) = host {
+    if let Some(raw_host) = opts.host.as_deref() {
         let target = normalize_reset_host(raw_host);
         if target.is_empty() {
             crate::diag!("{} invalid host '{raw_host}'", cli::icon_fail());
             std::process::exit(1);
         }
+        if opts.contracts_only {
+            let mut ghost = crate::state::GhostState::load();
+            ghost.clear_contract_harvest_host(&target);
+            let counts = crate::fetch::layer::reset_persisted_hosts_opts(
+                std::slice::from_ref(&target),
+                true,
+            );
+            cli::check_pass(
+                "reset",
+                &format!(
+                    "cleared {} replay contract(s) for {target} (kept {} cookie(s), cached renders, and browser ledger)",
+                    counts.contracts_removed, counts.cookies_kept
+                ),
+            );
+            if counts.contracts_removed == 0
+                && let Some((sibling, n)) = crate::fetch::layer::sibling_contract_count(&target)
+            {
+                cli::print_kv(
+                    "tip",
+                    &format!(
+                        "{sibling} has {n} replay contract(s) — run `donsetch browser reset {sibling} --contracts`"
+                    ),
+                );
+            }
+            cli::print_kv("lanes", "kept warm (cookies and other hosts untouched)");
+            return;
+        }
         let renders = browser::store::clear_host(&target);
         let mut ghost = crate::state::GhostState::load();
         ghost.reset_browser_host(&target);
-        crate::fetch::layer::reset_persisted_hosts(std::slice::from_ref(&target));
-        cli::check_pass(
-            "reset",
-            &format!(
-                "cleared learned browser state, backoff, harvested cookies/contracts, and {renders} cached render(s) for {target}"
-            ),
+        let counts = crate::fetch::layer::reset_persisted_hosts_opts(
+            std::slice::from_ref(&target),
+            opts.keep_cookies,
         );
+        if opts.keep_cookies {
+            cli::check_pass(
+                "reset",
+                &format!(
+                    "cleared learned browser state, backoff, {} contract(s), and {renders} cached render(s) for {target} (kept {} cookie(s))",
+                    counts.contracts_removed, counts.cookies_kept
+                ),
+            );
+        } else {
+            cli::check_pass(
+                "reset",
+                &format!(
+                    "cleared learned browser state, backoff, {} cookie(s), {} contract(s), and {renders} cached render(s) for {target}",
+                    counts.cookies_removed, counts.contracts_removed
+                ),
+            );
+        }
         cli::print_kv("lanes", "kept warm (other hosts untouched)");
         return;
     }
+
+    if opts.contracts_only {
+        let mut ghost = crate::state::GhostState::load();
+        let hosts = ghost.clear_contract_harvest_all();
+        let counts = crate::fetch::layer::reset_all_persisted_contracts();
+        cli::check_pass(
+            "reset",
+            &format!(
+                "cleared {} replay contract(s) across all hosts ({hosts} browser ledger hint(s); kept {} cookie(s))",
+                counts.contracts_removed, counts.cookies_kept
+            ),
+        );
+        cli::print_kv("lanes", "kept warm (cookies and cached renders untouched)");
+        return;
+    }
+
     let root = crate::paths::cache_dir().join("browser");
     browser::reset().await;
     let mut ghost = crate::state::GhostState::load();
     let affected = ghost.reset_browser_all();
-    crate::fetch::layer::reset_persisted_hosts(&affected);
-    cli::check_pass(
-        "reset",
-        &format!(
-            "every lane stopped; profiles, renders, learned ledger, and harvested state cleared ({} host(s))",
-            affected.len()
-        ),
-    );
+    if opts.keep_cookies {
+        let counts = crate::fetch::layer::reset_all_persisted_contracts();
+        cli::check_pass(
+            "reset",
+            &format!(
+                "every lane stopped; profiles, renders, learned ledger ({} host(s)), and {} contract(s) cleared (kept {} cookie(s))",
+                affected.len(),
+                counts.contracts_removed,
+                counts.cookies_kept
+            ),
+        );
+    } else {
+        let counts = crate::fetch::layer::reset_persisted_hosts_opts(&affected, false);
+        cli::check_pass(
+            "reset",
+            &format!(
+                "every lane stopped; profiles, renders, learned ledger, {} cookie(s), and {} contract(s) cleared ({} host(s))",
+                counts.cookies_removed,
+                counts.contracts_removed,
+                affected.len()
+            ),
+        );
+    }
     cli::print_kv("path", &root.display().to_string());
 }
 
@@ -473,10 +583,14 @@ async fn status(json: bool) {
             cli::print_kv("seed", &format!("{:?}", cfg.seed).to_lowercase());
             cli::print_kv("root", &tier.root().display().to_string());
             for id in 0..tier.lanes() {
-                let state = match tier.lane_warmth(id) {
-                    browser::LaneWarmth::Warm => "warm",
-                    browser::LaneWarmth::Idle => "idle (restart ~3s)",
-                    browser::LaneWarmth::Cold => "cold (first start ~3-12s)",
+                let state = if tier.lane_in_use(id) {
+                    "warm (in use by another process)"
+                } else {
+                    match tier.lane_warmth(id) {
+                        browser::LaneWarmth::Warm => "warm",
+                        browser::LaneWarmth::Idle => "idle (restart ~3s)",
+                        browser::LaneWarmth::Cold => "cold (first start ~3-12s)",
+                    }
                 };
                 cli::print_kv(&format!("lane {id}"), state);
             }
@@ -534,5 +648,160 @@ async fn status(json: bool) {
             "    {host:<34} {verdict:<28} {:.1}s{wall}{ttl}{harvest}",
             memory.ms_ewma as f64 / 1000.0
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|i| (*i).to_string()).collect()
+    }
+
+    #[test]
+    fn parse_reset_args_accepts_host_and_flags_in_any_order() {
+        assert_eq!(
+            parse_reset_args(&[]).unwrap(),
+            ResetOpts {
+                host: None,
+                keep_cookies: false,
+                contracts_only: false,
+            }
+        );
+        assert_eq!(
+            parse_reset_args(&s(&["www.reddit.com", "--keep-cookies"])).unwrap(),
+            ResetOpts {
+                host: Some("www.reddit.com".into()),
+                keep_cookies: true,
+                contracts_only: false,
+            }
+        );
+        assert_eq!(
+            parse_reset_args(&s(&["--keep-cookies", "www.reddit.com"])).unwrap(),
+            ResetOpts {
+                host: Some("www.reddit.com".into()),
+                keep_cookies: true,
+                contracts_only: false,
+            }
+        );
+        // --contracts implies keep_cookies.
+        assert_eq!(
+            parse_reset_args(&s(&["www.reddit.com", "--contracts"])).unwrap(),
+            ResetOpts {
+                host: Some("www.reddit.com".into()),
+                keep_cookies: true,
+                contracts_only: true,
+            }
+        );
+        assert_eq!(
+            parse_reset_args(&s(&["--contracts"])).unwrap(),
+            ResetOpts {
+                host: None,
+                keep_cookies: true,
+                contracts_only: true,
+            }
+        );
+        // Negative: two positional hosts or unknown flag are rejected.
+        assert!(parse_reset_args(&s(&["a.test", "b.test"])).is_err());
+        assert!(parse_reset_args(&s(&["--unknown"])).is_err());
+    }
+
+    #[tokio::test]
+    async fn browser_reset_host_flags_preserve_cookies_and_renders_as_requested() {
+        let dir = std::env::temp_dir().join(format!("dst-browser-reset-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        unsafe { std::env::set_var("DONSETCH_CACHE_DIR", &dir) };
+
+        let state_path = crate::fetch::layer::state_path();
+        let session = donsetch_fetch::Session::at(&state_path);
+        session.learn_cookies(
+            "www.reddit.com",
+            "chrome-local",
+            vec![donsetch_fetch::state::StoredCookie {
+                name: "token_v2".into(),
+                value: "secret".into(),
+                domain: Some(".reddit.com".into()),
+                path: Some("/".into()),
+                expires_unix: None,
+                secure: true,
+                http_only: true,
+            }],
+        );
+        let mk_contract = || donsetch_fetch::MinedContract {
+            host: "www.reddit.com".into(),
+            identity: "chrome-local".into(),
+            shape: "/r/*/comments/*".into(),
+            kind: donsetch_fetch::BlueprintKind::Collection,
+            method: "GET".into(),
+            url: "https://www.reddit.com/svc/shreddit/comments/{{1}}".into(),
+            item_keys: vec!["body".into()],
+            sample: vec!["Sample".into()],
+            mined_unix: donsetch_fetch::state::now_unix(),
+            last_ok_unix: donsetch_fetch::state::now_unix(),
+            ..Default::default()
+        };
+        session.learn_contract(mk_contract());
+        browser::store::put(
+            "https://www.reddit.com/r/rust/comments/1/test",
+            None,
+            "<html>cached render</html>",
+            Some(9),
+            900,
+        );
+
+        // 1. --contracts clears ONLY contracts; keeps cookies AND cached render.
+        reset(ResetOpts {
+            host: Some("www.reddit.com".into()),
+            keep_cookies: true,
+            contracts_only: true,
+        })
+        .await;
+        let check1 = donsetch_fetch::Session::at(&state_path);
+        assert_eq!(check1.contract_count_for_host("www.reddit.com"), 0);
+        assert_eq!(
+            check1.cookie_names("www.reddit.com", "chrome-local"),
+            vec!["token_v2"]
+        );
+        assert!(
+            browser::store::fresh("https://www.reddit.com/r/rust/comments/1/test", 900).is_some(),
+            "--contracts must leave cached renders untouched"
+        );
+
+        // 2. --keep-cookies clears cached renders + contracts, keeps cookies.
+        check1.learn_contract(mk_contract());
+        reset(ResetOpts {
+            host: Some("www.reddit.com".into()),
+            keep_cookies: true,
+            contracts_only: false,
+        })
+        .await;
+        let check2 = donsetch_fetch::Session::at(&state_path);
+        assert_eq!(check2.contract_count_for_host("www.reddit.com"), 0);
+        assert_eq!(
+            check2.cookie_names("www.reddit.com", "chrome-local"),
+            vec!["token_v2"]
+        );
+        assert!(
+            browser::store::fresh("https://www.reddit.com/r/rust/comments/1/test", 900).is_none(),
+            "--keep-cookies still clears cached renders"
+        );
+
+        // 3. Default reset clears cookies too.
+        reset(ResetOpts {
+            host: Some("www.reddit.com".into()),
+            keep_cookies: false,
+            contracts_only: false,
+        })
+        .await;
+        let check3 = donsetch_fetch::Session::at(&state_path);
+        assert!(
+            check3
+                .cookie_names("www.reddit.com", "chrome-local")
+                .is_empty()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
