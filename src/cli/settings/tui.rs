@@ -3656,7 +3656,10 @@ impl App {
                     ("← → / h l", "Slide numbers, cycle enums, or flip toggles"),
                     ("Shift+←→ / - +", "Adjust sliders in larger steps"),
                     ("Space / Enter", "Toggle switch, open editor, or run action"),
-                    ("/", "Live search across every setting & provider"),
+                    (
+                        "/",
+                        "Live search across settings, providers, hosts & actions",
+                    ),
                     (
                         "s / Ctrl+S",
                         "Validate & atomically save changes to donsetch.toml",

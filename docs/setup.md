@@ -146,6 +146,8 @@ Fetch, search, and crawl work with no browser installed. Screenshots need an ins
 
 Fetch's tier 2 is bundled automatically: every release archive, npm install, and Docker image ships the native [Bladebro](https://github.com/dondai44423/bladebro) companion beside `donsetch` (and `donsetch update` keeps it synced across upgrades; if missing after a source build or older self-update, it auto-downloads with SHA-256 verification on first tier-2 need, or on demand via `donsetch browser install`). Point `[browser] bladebro_path` to override it, set `DONSETCH_NO_AUTO_BLADEBRO=1` to skip auto-downloads, or run `donsetch browser off` to keep the local engine as the whole system.
 
+Manage tier-2 lanes, Bladebro updates, and learned per-host state (cookies, replay contracts, cached renders) interactively via **`donsetch browser manage`** (or **`donsetch settings browser`**). From scripts, use `donsetch browser reset [host]` with `--contracts` (clear stale replay contracts only), `--keep-cookies` (reset host renders/contracts while keeping cookies), or `--yes` (full reset without an interactive TTY prompt).
+
 DonSeTch checks normal install locations, Playwright browser caches, and `PATH`. It does not download a browser. To choose one:
 
 ```toml
@@ -198,8 +200,9 @@ For example, `DONSETCH_FETCH__PDF_MAX_MB=25` overrides `fetch.pdf_max_mb`. Unkno
 
 | Command | Purpose |
 |---|---|
-| `donsetch settings` | Interactive Control Center TUI for every setting, BYOK keys/plugins, proxy pool, rules, and presets |
+| `donsetch settings [tab]` | Interactive Control Center TUI for every setting plus live operational controls (Browser lanes & learned-host resets, Search health reset, Fetch page-cache clear, Proxy pool & health reset, BYOK keys/plugins, MCP setup, rules, presets); jump straight to a tab with `donsetch settings browser` / `--tab <tab>` |
 | `donsetch settings set <section.key> <val>` | Validate and persist one setting to `donsetch.toml` (`get`, `reset`, `list`, `preset`, `path` also supported) |
+| `donsetch browser manage` | Jump straight to the interactive Browser tab (warm/stop lanes, install Bladebro, inspect & selectively reset learned hosts) |
 | `donsetch config show` | Current values and their origin |
 | `donsetch config show --markdown` | Full settings reference |
 | `donsetch config show --legacy` | Old environment names and their replacements |

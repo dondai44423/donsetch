@@ -466,6 +466,7 @@ async fn route_help(cmd: &str) {
             );
             println!();
             cli::print_nav(&[
+                ("donsetch settings", "interactive Control Center TUI"),
                 ("donsetch status", "active summary"),
                 ("donsetch doctor", "validate posture"),
             ]);

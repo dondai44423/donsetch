@@ -328,23 +328,23 @@ Local processing still makes requests to the sites you ask for. Optional provide
 
 ### Interactive Settings Control Center
 
-Run **`donsetch settings`** (alias `donsetch setting`) to configure every part of DonSeTch in an interactive terminal UI — no memorizing CLI flags or TOML keys:
+Run **`donsetch settings`** (alias `donsetch setting`, or jump straight to a tab with `donsetch settings browser`, `donsetch settings proxies`, etc.) to configure and manage every part of DonSeTch in an interactive terminal UI — no memorizing CLI flags or TOML keys:
 
-- **8 tabbed views** (`1`–`8` / `Tab`) with live cross-tab search (`/`): **Search** (including slow-network sequential mode, wave size, timeouts, keyless sources, SearXNG), **Fetch** (PDF, OCR threads/idle unload, DNS), **Providers** (add/remove/reset BYOK keys, switch default provider, register custom search plugins), **Proxies** (routing toggles, add/remove pool proxies, live latency/exit-IP probe), **Browser** (tier 2 and its lanes, Chromium, external CDP, Unlocker bypass, TLS), **Server** (MCP/HTTP/auth), **Rules** (add/toggle/delete host rules + live URL tester), and **Presets** (one-click `Slow / High-RTT Network`, `Low-Memory MCP`, `Classic Web Engines Only`, `Balanced Default`).
-- Every write validates against the full config schema before atomically updating `donsetch.toml` (preserving your comments) with `0600` permissions.
+- **8 tabbed views** (`1`–`8` / `Tab`) with live cross-tab search (`/`): **Search** (slow-network sequential mode, wave size, timeouts, keyless sources, SearXNG, plus one-click **Reset Search Engine Health & Backoff**), **Fetch** (PDF, OCR threads/idle unload, DNS, plus **Clear Fetch Page Cache** keeping cookies), **Providers** (add/remove/reset BYOK keys, switch default provider, register custom search plugins), **Proxies** (routing toggles, add/remove pool proxies, live latency/exit-IP probe, and **Reset Burned Proxy & Direct Health**), **Browser** (live **Browser Controls & Lanes** — warm/stop lanes, install Bladebro, bulk resets — plus **Learned Hosts** showing per-host cookies, replay contracts, cached renders, and a 3-choice selective reset menu, alongside tier-2/Chromium/CDP/TLS knobs), **Server** (one-click MCP agent connect, HTTP, auth), **Rules** (add/toggle/delete host rules + live URL tester), and **Presets** (one-click `Slow / High-RTT Network`, `Low-Memory MCP`, `Classic Web Engines Only`, `Balanced Default`).
+- Every write validates against the full config schema before atomically updating `donsetch.toml` (preserving your comments) with `0600` permissions. Scriptable CLI equivalents remain available for agents and automation.
 
 ```bash
 donsetch settings [tab]                       # Open the interactive terminal Settings TUI (e.g. `donsetch settings browser`).
 donsetch settings preset slow-network        # One-command slow-link preset (sequential + 15s timeout).
 donsetch settings set search.sequential true # Scriptable update for agents & automation.
 donsetch settings list --modified            # Inspect non-default settings (--json supported).
+donsetch browser manage                      # Open the interactive Browser TUI (lanes, learned hosts, cookies, selective reset).
 donsetch browser status                      # Tier 2: the switch, the lanes, and what renders learned.
-donsetch browser manage                      # Open the interactive Browser TUI (lanes, hosts, cookies, selective reset).
 donsetch browser install                     # Install or refresh the native Bladebro companion (--force).
 donsetch browser off                         # Never start a browser for a fetch (on by default).
 donsetch browser harvest off                 # Speed-only mode: skip background state harvest (auto by default).
 donsetch browser warm                        # Start a lane now, so the next escalation is fast.
-donsetch browser reset [host]                # Clear browser data, learned state & cookies (--keep-cookies, --contracts, -i).
+donsetch browser reset [host]                # Reset browser state (prompts safely on TTY; flags: --contracts, --keep-cookies, --yes, -i).
 donsetch config show                         # Values and where each layer came from.
 donsetch doctor --deep                       # Live network, browser, and provider checks.
 donsetch status                              # Version, keys, proxies, and cache.

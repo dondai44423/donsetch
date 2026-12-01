@@ -134,26 +134,41 @@ pub async fn run(args: &[String]) {
 }
 
 pub fn help() {
-    println!(
-        "donsetch browser — tier 2: the owned browser that renders a walled page\n\n\
-USAGE\n  donsetch browser [status|manage|on|off|harvest [on|off]|install [--force]|warm|reset [host] [--keep-cookies] [--contracts] [--yes] [--interactive]]\n\n\
-  status              the switch, harvest mode, installed Bladebro, lanes, and\n                      what renders have learned per host (default)\n\
-  manage              open the interactive Browser Settings TUI (lanes, learned hosts,\n                      cookies, replay contracts, selective & full reset)\n\
-  on                  allow tier 2 (the default): a wall or a shell is rendered once\n\
-  off                 never start a browser for a fetch; the local engine is the whole system\n\
-  harvest [on|off]    enable or disable harvesting clearance cookies & API contracts\n                      from renders (off = ~0.7-2.4s faster renders matching raw\n                      Bladebro speed; on = later pages drop to sub-second plain HTTP)\n\
-  install [--force]   download & SHA-256-verify the native Bladebro companion binary\n                      (bundled automatically in releases and auto-installed when missing)\n\
-  warm                start one lane now, so the next escalation is milliseconds, not seconds\n\
-  reset [host]        stop lanes and clear browser data, learned ledger, and harvested\n                      cookies/contracts (or pass a host to reset only that host;\n                      prompts safely on a TTY when cookies would be deleted)\n\
-                      --keep-cookies   keep harvested/session cookies in v5/state.json\n\
-                      --contracts      clear only mined replay contracts (keeps cookies, renders & warm lanes)\n\
-                      --yes, -y        skip interactive confirmation prompt (for scripts/automation)\n\
-                      --interactive,-i open the interactive Browser Settings TUI\n\n\
-The browser navigates and reads: donsetch never clicks, types, injects a solver\n\
-or signs in, and a rendered challenge page is still reported as a wall. The lane\n\
-is a real browser with its own stealth, so a check it clears by itself is its\n\
-own work — inherited here, not implemented here.\n"
-    );
+    println!(concat!(
+        "donsetch browser — tier 2: the owned browser that renders a walled page\n\n",
+        "USAGE\n",
+        "  donsetch browser [status|manage|on|off|harvest [on|off]|install [--force]|warm|reset [host] [flags]]\n\n",
+        "SUBCOMMANDS\n",
+        "  status              the switch, harvest mode, installed Bladebro, lanes, and\n",
+        "                      what renders have learned per host (default)\n",
+        "  manage              open the interactive Browser Settings TUI (lanes, learned hosts,\n",
+        "                      cookies, replay contracts, selective & full reset)\n",
+        "  on                  allow tier 2 (the default): a wall or a shell is rendered once\n",
+        "  off                 never start a browser for a fetch; the local engine is the whole system\n",
+        "  harvest [on|off]    enable or disable harvesting clearance cookies & API contracts\n",
+        "                      from renders (off = ~0.7-2.4s faster renders matching raw\n",
+        "                      Bladebro speed; on = later pages drop to sub-second plain HTTP)\n",
+        "  install [--force]   download & SHA-256-verify the native Bladebro companion binary\n",
+        "                      (bundled automatically in releases and auto-installed when missing)\n",
+        "  warm                start one lane now, so the next escalation is milliseconds, not seconds\n",
+        "  reset [host]        stop lanes and clear browser data, learned ledger, and harvested\n",
+        "                      cookies/contracts (or pass a host to reset only that host;\n",
+        "                      prompts safely on a TTY when cookies would be deleted)\n",
+        "                        --keep-cookies   keep harvested/session cookies in v5/state.json\n",
+        "                        --contracts      clear only mined replay contracts (keeps cookies, renders & warm lanes)\n",
+        "                        --yes, -y        skip interactive confirmation prompt (for scripts/automation)\n",
+        "                        --interactive,-i open the interactive Browser Settings TUI\n\n",
+        "EXAMPLES\n",
+        "  donsetch browser manage                               # interactive Browser TUI (lanes, hosts, resets)\n",
+        "  donsetch browser reset www.reddit.com                 # interactive prompt when cookies exist\n",
+        "  donsetch browser reset www.reddit.com --contracts     # drop stale replay contracts, keep cookies\n",
+        "  donsetch browser reset www.reddit.com --keep-cookies  # reset host state, keep cookies\n",
+        "  donsetch browser reset www.reddit.com --yes           # scriptable full host reset (no prompt)\n\n",
+        "The browser navigates and reads: donsetch never clicks, types, injects a solver\n",
+        "or signs in, and a rendered challenge page is still reported as a wall. The lane\n",
+        "is a real browser with its own stealth, so a check it clears by itself is its\n",
+        "own work — inherited here, not implemented here.\n"
+    ));
 }
 
 /// `donsetch browser harvest [status]`: explain current mode and speed/learning trade-off.

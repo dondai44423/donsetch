@@ -4,6 +4,8 @@ Choose the route each tool uses, add a pool, and verify where requests leave. [B
 
 ## Start with one proxy
 
+> **Interactive option:** Run **`donsetch settings proxies`** to add/remove proxies, toggle fetch/crawl routing, run live exit-IP probes, or reset burned proxy/direct cooldowns from an interactive terminal UI.
+
 Replace the example host and credentials with your provider's values:
 
 ```bash

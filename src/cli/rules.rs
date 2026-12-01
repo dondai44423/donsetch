@@ -220,6 +220,10 @@ pub fn help() {
     println!("  screenshot.");
     println!();
     crate::cli::print_nav(&[
+        (
+            "donsetch settings rules",
+            "interactive rules editor & URL tester",
+        ),
         ("donsetch config show", "inspect active rules layer"),
         ("donsetch status", "active summary"),
     ]);

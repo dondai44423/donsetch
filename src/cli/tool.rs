@@ -868,7 +868,7 @@ pub fn print_top_help() {
     let mgmt: &[(&str, &str)] = &[
         (
             "settings",
-            "Interactive Control Center TUI & editor (toggles, keys, proxies, rules)",
+            "Interactive Control Center TUI & editor (`settings [tab]`: browser, search, keys, proxies, rules)",
         ),
         (
             "mcp",
@@ -900,7 +900,7 @@ pub fn print_top_help() {
         ),
         (
             "browser",
-            "Tier 2: the owned browser that renders a walled page (on, off, status, warm, reset)",
+            "Tier 2: owned browser for walled pages (manage, status, on, off, harvest, install, warm, reset)",
         ),
         (
             "stop",

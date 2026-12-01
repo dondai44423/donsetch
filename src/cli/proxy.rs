@@ -992,6 +992,10 @@ pub fn help() {
     );
     println!();
     cli::print_nav(&[
+        (
+            "donsetch settings proxies",
+            "interactive proxy & health TUI",
+        ),
         ("donsetch proxy check", "probe latency & exit IPs"),
         ("donsetch status", "active routing summary"),
     ]);

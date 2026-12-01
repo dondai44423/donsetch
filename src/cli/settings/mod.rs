@@ -576,11 +576,29 @@ pub fn help() {
     cli::print_section("Interactive Control Center");
     cli::print_opt(
         "(no arguments)",
-        "Open the interactive TUI (search, fetch, providers, proxies, browser hosts, MCP, rules, presets)",
+        "Open the full interactive TUI across all 8 tabs (use 1-8 / Tab to switch, / to search, ? for keys)",
     );
     cli::print_opt(
         "<tab> | --tab <tab>",
-        "Jump straight to a tab (search|fetch|providers|proxies|browser|server|rules|presets)",
+        "Jump straight to a tab: search | fetch | providers | proxies | browser | server | rules | presets",
+    );
+
+    cli::print_section("Built-In Interactive Controls (Inside the TUI)");
+    cli::print_opt(
+        "Browser tab",
+        "Warm/stop lanes, install Bladebro, inspect learned hosts (cookies, contracts, renders) & selectively reset",
+    );
+    cli::print_opt(
+        "Search & Fetch",
+        "Reset rested/burned search engine backoff and clear cached fetch pages while keeping cookies",
+    );
+    cli::print_opt(
+        "Keys & Proxies",
+        "Add/reset/remove BYOK keys & plugins, manage/probe proxies, and reset burned proxy health",
+    );
+    cli::print_opt(
+        "MCP & Rules",
+        "Connect AI agents (MCP), add/test per-host rules offline, and apply one-click presets",
     );
 
     cli::print_section("Scriptable Subcommands (Agents & Automation)");
@@ -614,6 +632,7 @@ pub fn help() {
     println!();
     cli::print_nav(&[
         ("donsetch settings", "launch TUI"),
+        ("donsetch settings browser", "browser lanes & learned hosts"),
         ("donsetch settings preset slow-network", "sequential search"),
         ("donsetch config show", "layered origin table"),
     ]);

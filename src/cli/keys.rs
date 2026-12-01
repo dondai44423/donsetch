@@ -965,6 +965,10 @@ pub fn help() {
     println!("    Any language works: shell, python, a compiled binary.");
     println!();
     super::print_nav(&[
+        (
+            "donsetch settings providers",
+            "interactive key & plugin TUI",
+        ),
         ("donsetch keys list", "inspect provider vault"),
         ("donsetch status", "active routing summary"),
     ]);
