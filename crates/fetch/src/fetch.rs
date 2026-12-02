@@ -620,6 +620,26 @@ impl Worker {
                 let (c, _) = self.state.contract_any(host, doc_url)?;
                 (host.to_string(), c)
             };
+        // Auto-heal stale photo-gallery/ad-strip contracts saved by earlier
+        // versions before sending a network request (#498).
+        if contract.is_media_gallery_contract() {
+            self.state
+                .drop_contract(&contract_host, &contract.identity, &contract.shape);
+            if self.persist {
+                if let Some(origin) = self
+                    .state
+                    .origins
+                    .get_mut(&contract_host)
+                    .map(Arc::make_mut)
+                {
+                    if origin.route.as_deref() == Some("replay") {
+                        origin.route = None;
+                    }
+                }
+                self.save_state();
+            }
+            return None;
+        }
         // The contract is bound to the identity that mined it: the document may
         // have been fetched by another client, but the app's own request is
         // replayed on the wire and jar that witnessed it.
@@ -1309,31 +1329,41 @@ impl Worker {
         // What the program stored is the identity's own state, bound to it.
         self.state
             .store_cookies(host, identity.name, lane.cookies.clone());
-        // Dual-Plane Fusion: when the rendered DOM is graphical/collapsed/partial
-        // (e.g. SVG dependency graphs, collapsed OpenAPI specs, or unmounted
-        // fragments), fuse verified 2xx data responses from the wire transcript.
-        let (produced_document, synth_note) = if !has_custom_predicates {
-            match crate::synthesize::fuse_dom_and_transcript(
-                &lane.document,
-                &response.url,
-                &lane.transcript,
-            ) {
-                Some(fused) => (fused.html, Some(fused.note)),
-                None => (lane.document.clone(), None),
-            }
-        } else {
-            (lane.document.clone(), None)
-        };
-        // The produced document is verified by the same contract a network
-        // document answers, with no header facts to lean on.
-        let content = crate::contract::verify_response(
+        // Verify what the page's own JS rendered first. Only invoke Dual-Plane
+        // Fusion when the rendered DOM itself failed the content contract or is
+        // still thin (< 600 chars, e.g. Canvas/SVG graphs or collapsed OpenAPI);
+        // fusing on an already-passing page injects background widgets/ads (#498).
+        let dom_content = crate::contract::verify_response(
             200,
             &[],
-            &produced_document,
+            &lane.document,
             &response.url,
             contract,
             generic,
         );
+        let (produced_document, synth_note, content) =
+            if !has_custom_predicates && (!dom_content.passed || dom_content.text_chars < 600) {
+                match crate::synthesize::fuse_dom_and_transcript(
+                    &lane.document,
+                    &response.url,
+                    &lane.transcript,
+                ) {
+                    Some(fused) => {
+                        let fused_content = crate::contract::verify_response(
+                            200,
+                            &[],
+                            &fused.html,
+                            &response.url,
+                            contract,
+                            generic,
+                        );
+                        (fused.html, Some(fused.note), fused_content)
+                    }
+                    None => (lane.document.clone(), None, dom_content),
+                }
+            } else {
+                (lane.document.clone(), None, dom_content)
+            };
         attempts.push(Attempt {
             identity: identity.name.to_string(),
             transport: "program".to_string(),
@@ -1381,14 +1411,16 @@ impl Worker {
                 .record(host, identity.name, "content", true, lane_ms);
         }
         // The first run that produces content is the witness; mine the request
-        // that assembled it so every later encounter answers without JS. The
-        // request URL is not printed: it may carry the app's own key.
-        let mined = crate::mine::mine(
-            &produced_document,
-            &response.url,
-            identity.name,
-            &lane.transcript,
-        );
+        // that assembled it so every later encounter answers without JS. Mine
+        // against the real rendered DOM (`lane.document`) whenever the DOM had
+        // its own substance (>= 400 chars) so transcript fusion cannot
+        // circularly self-confirm an unrendered background widget (#498).
+        let mine_target = if synth_note.is_some() && lane.text_chars < 400 {
+            &produced_document
+        } else {
+            &lane.document
+        };
+        let mined = crate::mine::mine(mine_target, &response.url, identity.name, &lane.transcript);
         let mined_note = mined.as_ref().map(|contract| {
             format!(
                 "mined replay contract ({:?}): {} ({} response, shape {}), at least {} items",

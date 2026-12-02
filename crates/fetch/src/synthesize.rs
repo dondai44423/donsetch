@@ -647,10 +647,37 @@ pub fn synthesize_json_payload(
 
     // A collection under a name this module does not know is still a page: a
     // wrapper object with an array of records (Bsky's labeler services) renders
-    // like the named wrappers above. Only scalar-only configuration objects are
-    // refused below.
-    for (_key, value) in map {
+    // like the named wrappers above. Skip bare media/ad-gallery strips (such as
+    // Getty/iStock sponsored image arrays) and scalar-only configuration objects.
+    for (key, value) in map {
+        let low_key = key.to_ascii_lowercase();
+        let is_media_key = matches!(
+            low_key.as_str(),
+            "images"
+                | "photos"
+                | "pictures"
+                | "media"
+                | "gallery"
+                | "thumbnails"
+                | "slides"
+                | "banners"
+                | "carousel"
+                | "assets"
+                | "creatives"
+                | "ads"
+                | "sponsored"
+        );
         if let Value::Array(items) = value {
+            if is_media_key
+                && items.iter().filter_map(Value::as_object).all(|obj| {
+                    obj.get("description").is_none()
+                        && obj.get("body").is_none()
+                        && obj.get("content").is_none()
+                        && obj.get("summary").is_none()
+                })
+            {
+                continue;
+            }
             if items.len() >= 3
                 && items.iter().all(Value::is_object)
                 && items
@@ -697,7 +724,7 @@ pub fn synthesize_json_payload(
                 | "markdown"
                 | "descriptionHtml"
                 | "values_schema"
-                | " security_report"
+                | "security_report"
         ) {
             continue;
         }

@@ -205,6 +205,19 @@ impl MinedContract {
         (items.len() >= self.min_items).then_some(items)
     }
 
+    /// True when this contract points at a linkless, detail-free image/photo
+    /// gallery or ad strip (such as Getty/iStock sponsored cards or park media
+    /// carousels) that should never replace a real HTML page on replay.
+    pub fn is_media_gallery_contract(&self) -> bool {
+        self.kind == BlueprintKind::Collection
+            && is_media_gallery_shape(
+                &self.array_path,
+                &self.item_keys,
+                self.url_field.as_ref(),
+                &self.detail_fields,
+            )
+    }
+
     /// Extract a full replay payload (`Collection`, `EntityJson`, or `HtmlFragment`)
     /// from a replayed HTTP response body. Returns `None` on any structural break.
     pub fn extract_payload(
@@ -214,6 +227,9 @@ impl MinedContract {
         document_url: &str,
         host: &str,
     ) -> Option<ReplayPayload> {
+        if self.is_media_gallery_contract() {
+            return None;
+        }
         match self.kind {
             BlueprintKind::Collection => {
                 let items = self.extract(body, request_url)?;
@@ -503,7 +519,7 @@ fn template(document_url: &str, entry: &TranscriptEntry) -> Option<Templated> {
         let candidate = if index == 0 {
             parameter_segment(segment) && distinctive(segment)
         } else {
-            distinctive(segment) || parameter_segment(segment)
+            parameter_segment(segment)
         };
         if candidate && component_substitutes(entry, document_url, body_text.as_deref(), segment) {
             path_shape.push("*".into());
@@ -682,6 +698,49 @@ fn parameter_segment(value: &str) -> bool {
             | "components"
             | "profile"
             | "users"
+            | "articles"
+            | "article"
+            | "photos"
+            | "photo"
+            | "images"
+            | "image"
+            | "media"
+            | "gallery"
+            | "products"
+            | "product"
+            | "categories"
+            | "category"
+            | "topics"
+            | "topic"
+            | "collections"
+            | "collection"
+            | "posts"
+            | "post"
+            | "news"
+            | "blog"
+            | "pages"
+            | "page"
+            | "stories"
+            | "story"
+            | "videos"
+            | "video"
+            | "parks"
+            | "park"
+            | "campgrounds"
+            | "campground"
+            | "locations"
+            | "location"
+            | "places"
+            | "place"
+            | "events"
+            | "event"
+            | "guides"
+            | "guide"
+            | "listings"
+            | "listing"
+            | "catalog"
+            | "explore"
+            | "discover"
     )
 }
 
@@ -866,8 +925,9 @@ fn arrays_of_objects<'a>(
 }
 
 /// Mine a contract from a lane run's produced document and wire transcript.
-/// `None` when no JSON response can be tied to what the document shows: an app
-/// that renders nothing from a data response has nothing to replay.
+/// `None` when no JSON/HTML response can be tied to a substantive share of what
+/// the document shows: a background photo gallery, telemetry call, or sidebar
+/// widget must never replace the real page on replay.
 pub fn mine(
     document: &str,
     document_url: &str,
@@ -878,26 +938,41 @@ pub fn mine(
 
     let parsed = Html::parse_document(&crate::contract::strip_noise(document));
     let text =
-        crate::contract::normalize(&parsed.root_element().text().collect::<Vec<_>>().join(" "));
-    let lower_text = text.to_lowercase();
+        crate::contract::normalize(&parsed.root_element().text().collect::<Vec<_>>().join(" "))
+            .to_lowercase();
+    let main_sel = Selector::parse("main, article, [role=\"main\"]").expect("static selector");
+    let main_text = crate::contract::normalize(
+        &parsed
+            .select(&main_sel)
+            .map(|el| el.text().collect::<Vec<_>>().join(" "))
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+    .to_lowercase();
+    // Only actual navigational hyperlinks (`<a href>`, `<area href>`), never
+    // `<img src>` / `<script src>` / `<iframe src>`: embedded media assets are
+    // not page links and must not qualify an unrendered photo gallery as content.
     let hrefs: BTreeSet<String> = parsed
-        .select(&Selector::parse("[href], [src]").expect("static selector"))
+        .select(&Selector::parse("a[href], area[href]").expect("static selector"))
         .filter_map(|element| {
             element
                 .value()
                 .attr("href")
-                .or_else(|| element.value().attr("src"))
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .map(|value| value.to_lowercase())
         })
         .collect();
-    let text = lower_text;
 
     let mut best: Option<(usize, usize, MinedContract)> = None;
     let mut best_singular: Option<(usize, MinedContract)> = None;
     for entry in transcript {
         if !(200..300).contains(&entry.status) {
+            continue;
+        }
+        if matches!(entry.kind.as_str(), "script" | "style")
+            || crate::hydrate::is_telemetry_url(&entry.url)
+        {
             continue;
         }
         let Some(body) = entry.body.as_deref() else {
@@ -929,7 +1004,7 @@ pub fn mine(
                     matched += 1;
                 }
             }
-            if matched == 0 {
+            if matched == 0 || (elements.len() >= 4 && matched < 2) {
                 continue;
             }
             let Some(contract) = contract_from(
@@ -939,6 +1014,7 @@ pub fn mine(
                 &array_path,
                 elements,
                 &text,
+                &main_text,
                 &hrefs,
             ) else {
                 continue;
@@ -1021,6 +1097,7 @@ fn mine_entity_or_fragment(
     let host = url::Url::parse(document_url).ok()?.host_str()?.to_string();
     let trimmed = body.trim();
     let now = crate::state::now_unix();
+    let doc_chars = lower_doc_text.chars().count();
 
     // Case 1: Parameterized HTML fragment endpoint (e.g. Angular Material docs).
     if trimmed.starts_with('<') && !trimmed.to_ascii_lowercase().starts_with("<!doctype") {
@@ -1029,7 +1106,9 @@ fn mine_entity_or_fragment(
         let frag_text =
             crate::contract::normalize(&parsed.root_element().text().collect::<Vec<_>>().join(" "));
         let chars = frag_text.chars().count();
-        if chars >= 180 {
+        // A tiny widget/banner fragment must never replace a large rendered page.
+        let covers_doc = doc_chars < 600 || chars * 4 >= doc_chars;
+        if chars >= 180 && covers_doc {
             let probe: String = frag_text.to_lowercase().chars().take(48).collect();
             if probe.len() >= 20 && lower_doc_text.contains(probe.trim()) {
                 return Some((
@@ -1086,14 +1165,28 @@ fn mine_entity_or_fragment(
     if !has_rich_prose && !has_metrics {
         return None;
     }
-    let matched_doc = (!title.is_empty()
+    let title_matched = !title.is_empty()
         && title.chars().count() >= 2
-        && lower_doc_text.contains(&title.to_lowercase()))
-        || obj.values().filter_map(Value::as_str).any(|s| {
+        && lower_doc_text.contains(&title.to_lowercase());
+    let matched_string_fields = obj
+        .values()
+        .filter_map(Value::as_str)
+        .filter(|s| {
             let s = s.trim();
             s.chars().count() >= 8 && lower_doc_text.contains(&s.to_lowercase())
-        });
+        })
+        .count();
+    let matched_doc = title_matched || matched_string_fields >= 1;
     if !matched_doc {
+        return None;
+    }
+    // On a substantial page, reject small auxiliary JSON widgets (e.g. weather
+    // or metadata cards) that only echo the page name and cover a sliver of it.
+    if doc_chars >= 600
+        && !(has_rich_prose
+            || (text_chars * 4 >= doc_chars
+                && (matched_string_fields >= 2 || (title_matched && matched_string_fields >= 1))))
+    {
         return None;
     }
     let item_keys: Vec<String> = obj.keys().take(32).cloned().collect();
@@ -1119,6 +1212,7 @@ fn mine_entity_or_fragment(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn contract_from(
     document_url: &str,
     identity: &str,
@@ -1126,6 +1220,7 @@ fn contract_from(
     array_path: &[String],
     elements: &[Value],
     text: &str,
+    main_text: &str,
     hrefs: &BTreeSet<String>,
 ) -> Option<MinedContract> {
     let templated = template(document_url, entry)?;
@@ -1296,6 +1391,76 @@ fn contract_from(
             item_keys.retain(|key| object.contains_key(key));
         }
     }
+    if item_keys.is_empty() {
+        let root_key = title_field.first()?;
+        item_keys.insert(root_key.clone());
+    }
+    let item_keys_vec: Vec<String> = item_keys.into_iter().take(32).collect();
+
+    // Refuse linkless, detail-free photo-gallery / sponsored image-strip arrays
+    // (such as Getty/iStock creative strips or campground media galleries):
+    // replaying bare captions as `# replay <host>` destroys the real page.
+    if is_media_gallery_shape(
+        array_path,
+        &item_keys_vec,
+        url_field.as_ref(),
+        &detail_fields,
+    ) {
+        return None;
+    }
+
+    // Ground the chosen `title_field` + `detail_fields` in the document's visible
+    // text and require substantive coverage on real pages: a single matching leaf
+    // or a small gallery/sidebar widget must never hijack a full rendered page.
+    let mut title_text_hits = 0usize;
+    let mut matched_doc_strings: BTreeSet<String> = BTreeSet::new();
+    let mut matched_main_strings: BTreeSet<String> = BTreeSet::new();
+    for element in elements {
+        let Some(object) = element.as_object() else {
+            continue;
+        };
+        let value = Value::Object(object.clone());
+        if let Some(raw_title) = string_at(&value, &title_field) {
+            let norm = crate::contract::normalize(&plain(raw_title.trim())).to_lowercase();
+            if norm.chars().count() >= 4 && text.contains(&norm) {
+                title_text_hits += 1;
+                if main_text.contains(&norm) {
+                    matched_main_strings.insert(norm.clone());
+                }
+                matched_doc_strings.insert(norm);
+            }
+        }
+        for df in &detail_fields {
+            if let Some(raw_detail) = string_at(&value, df) {
+                let norm = crate::contract::normalize(&plain(raw_detail.trim())).to_lowercase();
+                if norm.chars().count() >= 6 && text.contains(&norm) {
+                    if main_text.contains(&norm) {
+                        matched_main_strings.insert(norm.clone());
+                    }
+                    matched_doc_strings.insert(norm);
+                }
+            }
+        }
+    }
+    if title_text_hits == 0 {
+        return None;
+    }
+    let doc_chars = text.chars().count();
+    let main_chars = main_text.chars().count();
+    let matched_doc_chars: usize = matched_doc_strings.iter().map(|s| s.chars().count()).sum();
+    let matched_main_chars: usize = matched_main_strings.iter().map(|s| s.chars().count()).sum();
+    if doc_chars >= 400 {
+        if matched_doc_chars < 150 {
+            return None;
+        }
+        if main_chars >= 400 {
+            if matched_main_chars * 4 < main_chars {
+                return None;
+            }
+        } else if matched_doc_chars * 4 < doc_chars {
+            return None;
+        }
+    }
 
     let min_items = matched_objects.clamp(1, 3);
     let sample: Vec<String> = elements
@@ -1330,7 +1495,7 @@ fn contract_from(
         body: templated.body,
         body_b64: templated.body_b64,
         array_path: array_path.to_vec(),
-        item_keys: item_keys.into_iter().take(32).collect(),
+        item_keys: item_keys_vec,
         url_field,
         title_field,
         detail_fields,
@@ -1342,6 +1507,77 @@ fn contract_from(
         last_ok_unix: 0,
         failures: 0,
     })
+}
+
+/// True when a `Collection` contract represents a linkless, detail-free media
+/// gallery or sponsored image strip rather than a primary page collection.
+pub(crate) fn is_media_gallery_shape(
+    array_path: &[String],
+    item_keys: &[String],
+    url_field: Option<&Vec<String>>,
+    detail_fields: &[Vec<String>],
+) -> bool {
+    if url_field.is_some() || !detail_fields.is_empty() {
+        return false;
+    }
+    let media_array_name = array_path
+        .last()
+        .map(|k| k.to_ascii_lowercase())
+        .is_some_and(|k| {
+            matches!(
+                k.as_str(),
+                "images"
+                    | "photos"
+                    | "pictures"
+                    | "media"
+                    | "gallery"
+                    | "thumbnails"
+                    | "slides"
+                    | "banners"
+                    | "carousel"
+                    | "assets"
+                    | "creatives"
+                    | "ads"
+                    | "sponsored"
+            )
+        });
+    let has_media_key = item_keys.iter().any(|k| {
+        matches!(
+            k.to_ascii_lowercase().as_str(),
+            "display_sizes"
+                | "display_set"
+                | "referral_destinations"
+                | "thumbnails"
+                | "thumbnail"
+                | "image_url"
+                | "image_urls"
+                | "aspect_ratio"
+                | "natural_width"
+                | "natural_height"
+                | "photographer"
+                | "alt_text"
+                | "srcset"
+                | "blur_hash"
+        )
+    });
+    let has_content_key = item_keys.iter().any(|k| {
+        matches!(
+            k.to_ascii_lowercase().as_str(),
+            "body"
+                | "content"
+                | "description"
+                | "summary"
+                | "excerpt"
+                | "text"
+                | "price"
+                | "salary"
+                | "location"
+                | "author"
+                | "markdown"
+                | "readme"
+        )
+    });
+    (media_array_name || has_media_key) && !has_content_key
 }
 
 /// True when most values at this path are URLs: a field of links is never a
@@ -1684,5 +1920,124 @@ mod tests {
         )
         .expect("mined literal");
         assert_eq!(bsky_mined.shape, "/profile/bsky.app");
+    }
+
+    #[test]
+    fn issue_498_rejects_photo_gallery_low_coverage_widgets_and_img_src_only_matches() {
+        // 1. Real Unsplash/Getty creative strip payload: linkless media array
+        //    even if captions and <img src> appear on the page.
+        let getty_body = r#"{"images":[
+            {"id":"1","title":"Dramatic sky aerial wide angle drone view of Iceland Aldeyjarfoss waterfall","display_sizes":[{"uri":"https://media.istockphoto.com/1.jpg"}],"referral_destinations":[{"uri":"https://istock.example/1"}]},
+            {"id":"2","title":"Beautiful Nauyaca Falls waterfall at the river Rio Baru in Costa Rica","display_sizes":[{"uri":"https://media.istockphoto.com/2.jpg"}],"referral_destinations":[{"uri":"https://istock.example/2"}]},
+            {"id":"3","title":"Lakshapana Waterfall in Sri Lanka with Misty Rocks and Lush Forest","display_sizes":[{"uri":"https://media.istockphoto.com/3.jpg"}],"referral_destinations":[{"uri":"https://istock.example/3"}]}
+        ]}"#;
+        let unsplash_doc = r#"<html><head><title>500+ Waterfall Images | Unsplash</title></head><body>
+            <h1>500+ Waterfall Images [Stunning!]</h1>
+            <p>Download the perfect waterfall pictures. Find over 100+ of the best free waterfall images. Free for commercial use. No attribution required. Copyright-free photography curated by photographers worldwide.</p>
+            <img src="https://media.istockphoto.com/1.jpg" alt="Dramatic sky aerial wide angle drone view of Iceland Aldeyjarfoss waterfall">
+            <aside>
+              <p>Dramatic sky aerial wide angle drone view of Iceland Aldeyjarfoss waterfall</p>
+              <p>Beautiful Nauyaca Falls waterfall at the river Rio Baru in Costa Rica</p>
+              <p>Lakshapana Waterfall in Sri Lanka with Misty Rocks and Lush Forest</p>
+            </aside>
+        </body></html>"#;
+        let getty_entry = entry(
+            "GET",
+            "https://unsplash.com/ngetty/v3/search/images/creative?phrase=waterfall&page_size=8",
+            getty_body,
+            None,
+        );
+        assert!(
+            mine(
+                unsplash_doc,
+                "https://unsplash.com/s/photos/waterfall",
+                "chrome-win",
+                &[getty_entry],
+            )
+            .is_none(),
+            "sponsored photo-gallery strip must never be mined as the page contract"
+        );
+
+        // 2. State-park / campground page with substantial <main> prose plus a
+        //    small photo carousel or related-alerts widget (< 25% of main text).
+        let park_prose = "Yosemite Valley Upper Pines Campground offers 238 tent and RV sites open year-round with flush toilets, drinking water, food lockers, and shuttle access to trailheads. Reservations release five months in advance at 7 am Pacific time. Quiet hours run from 10 pm to 6 am and generators are limited to posted daytime windows. ".repeat(6);
+        let park_doc = format!(
+            "<html><body><main><h1>Upper Pines Campground</h1><p>{park_prose}</p></main>\
+             <aside><a href=\"https://parks.example/alert/1\">Bear locker reminder for campers</a>\
+             <a href=\"https://parks.example/alert/2\">River crossing bridge open</a></aside></body></html>"
+        );
+        let widget_body = r#"{"alerts":[
+            {"title":"Bear locker reminder for campers","url":"https://parks.example/alert/1","detail":"Store all scented items."},
+            {"title":"River crossing bridge open","url":"https://parks.example/alert/2","detail":"Footbridge inspected weekly."}
+        ]}"#;
+        let widget_entry = entry(
+            "GET",
+            "https://parks.example/api/alerts?park=upper-pines",
+            widget_body,
+            None,
+        );
+        assert!(
+            mine(
+                &park_doc,
+                "https://parks.example/campgrounds/upper-pines",
+                "chrome",
+                &[widget_entry],
+            )
+            .is_none(),
+            "low-coverage sidebar widget must never replace a substantial campground page"
+        );
+
+        // 3. Auxiliary weather EntityJson widget on a large park page must be rejected.
+        let weather_body = r#"{"name":"Upper Pines Campground","description":"Sunny with light afternoon breeze","temp":74,"humidity":32,"wind":"5 mph"}"#;
+        let weather_entry = entry(
+            "GET",
+            "https://parks.example/api/weather/upper-pines",
+            weather_body,
+            None,
+        );
+        assert!(
+            mine(
+                &park_doc,
+                "https://parks.example/campgrounds/upper-pines",
+                "chrome",
+                &[weather_entry],
+            )
+            .is_none(),
+            "small auxiliary EntityJson widget must not replace a large page"
+        );
+
+        // 4. Negative test: a real Collection SPA whose items actually make up
+        //    the <main> content MUST still be mined and parameterized cleanly.
+        let mut jobs_json = Vec::new();
+        let mut jobs_html = String::from("<html><body><main><h1>Linear Open Roles</h1><ul>");
+        for i in 1..=8 {
+            let title = format!("Senior Systems Engineer Track {i} — Distributed Storage");
+            let loc = format!("San Francisco or Remote Europe ({i})");
+            let url = format!("https://jobs.ashbyhq.com/linear/role-{i}");
+            jobs_json.push(format!(
+                r#"{{"title":"{title}","location":"{loc}","url":"{url}"}}"#
+            ));
+            jobs_html.push_str(&format!(
+                "<li><a href=\"{url}\">{title}</a><span>{loc}</span></li>"
+            ));
+        }
+        jobs_html.push_str("</ul></main></body></html>");
+        let jobs_body = format!(r#"{{"jobPostings":[{}]}}"#, jobs_json.join(","));
+        let jobs_entry = entry(
+            "POST",
+            "https://jobs.ashbyhq.com/api/non-user-graphql?op=ApiJobBoardWithTeams",
+            &jobs_body,
+            Some(r#"{"variables":{"organizationHostedJobsPageName":"linear"}}"#),
+        );
+        let mined = mine(
+            &jobs_html,
+            "https://jobs.ashbyhq.com/linear",
+            "plain",
+            &[jobs_entry],
+        )
+        .expect("legitimate high-coverage job board collection must still mine");
+        assert_eq!(mined.kind, BlueprintKind::Collection);
+        assert_eq!(mined.array_path, vec!["jobPostings".to_string()]);
+        assert_eq!(mined.url_field, Some(vec!["url".to_string()]));
     }
 }

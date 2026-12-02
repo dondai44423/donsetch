@@ -315,3 +315,147 @@ fn isolated_cookie_and_contract_proofs_reject_spa_shells_and_never_pollute_live_
         "prove_contract must never pollute live jar"
     );
 }
+
+#[test]
+fn issue_498_content_lane_ignores_photo_gallery_and_stale_gallery_contract_auto_heals() {
+    let dir = std::env::temp_dir().join(format!("donsetch-498-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::env::set_var("V5_STATE", dir.join("state.json"));
+
+    let gallery_hits = Arc::new(AtomicUsize::new(0));
+    let gh = Arc::clone(&gallery_hits);
+
+    let shell = r#"<!doctype html><html><head><title>Upper Pines Campground Guide</title></head>
+<body><main id="app"></main><script src="/app.js"></script></body></html>"#;
+    let app_js = r#"
+var root = document.getElementById('app');
+var h1 = document.createElement('h1');
+h1.textContent = 'Upper Pines Campground Guide';
+root.appendChild(h1);
+for (var i = 0; i < 6; i++) {
+  var p = document.createElement('p');
+  p.textContent = 'Upper Pines Campground sits at 4,000 feet in Yosemite Valley with 238 reservable sites, food lockers, flush restrooms, and free valley shuttle service. Section ' + i + '.';
+  root.appendChild(p);
+}
+fetch('/ngetty/v3/search/images/creative?phrase=waterfall').then(function (r) { return r.json(); });
+"#;
+    let getty_json = r#"{"images":[
+        {"id":"1","title":"Dramatic sky aerial drone view of Aldeyjarfoss waterfall","display_sizes":[{"uri":"https://cdn.example/1.jpg"}],"referral_destinations":[{"uri":"https://cdn.example/r1"}]},
+        {"id":"2","title":"Beautiful Nauyaca Falls waterfall in Costa Rica forest","display_sizes":[{"uri":"https://cdn.example/2.jpg"}],"referral_destinations":[{"uri":"https://cdn.example/r2"}]},
+        {"id":"3","title":"Lakshapana Waterfall in Sri Lanka with misty rocks","display_sizes":[{"uri":"https://cdn.example/3.jpg"}],"referral_destinations":[{"uri":"https://cdn.example/r3"}]}
+    ]}"#;
+
+    let server = Server::start(move |req| match req.path.as_str() {
+        "/s/photos/waterfall" => Reply::ok(shell),
+        "/app.js" => Reply::Full {
+            status: 200,
+            headers: vec![("Content-Type".into(), "text/javascript".into())],
+            body: app_js.as_bytes().to_vec(),
+        },
+        p if p.starts_with("/ngetty/") => {
+            gh.fetch_add(1, Ordering::SeqCst);
+            Reply::Full {
+                status: 200,
+                headers: vec![("Content-Type".into(), "application/json".into())],
+                body: getty_json.as_bytes().to_vec(),
+            }
+        }
+        _ => Reply::Full {
+            status: 404,
+            headers: Vec::new(),
+            body: b"not found".to_vec(),
+        },
+    });
+
+    let mut worker = Worker::new(true);
+    let url = server.url("/s/photos/waterfall");
+
+    // Read 1: V8 renders the real campground guide; background Getty strip must
+    // neither be fused into Read 1 nor mined as a replay contract.
+    let first = worker.fetch(&url, &options());
+    assert_eq!(first.class, Class::Content, "{:?}", first.failures);
+    assert_eq!(first.transport, "program");
+    let first_html = first.body.as_deref().unwrap_or("");
+    assert!(
+        first_html.contains("Upper Pines Campground sits at 4,000 feet"),
+        "Read 1 should keep real rendered page, got: {first_html}"
+    );
+    assert!(
+        !first_html.contains("Aldeyjarfoss"),
+        "Read 1 must not be polluted with background Getty captions"
+    );
+    assert!(
+        !first
+            .evidence
+            .iter()
+            .any(|e| e.contains("mined replay contract")),
+        "background photo gallery must not be mined: {:?}",
+        first.evidence
+    );
+
+    // Read 2: MUST return the real page again, NEVER `# replay 127.0.0.1`.
+    let second = worker.fetch(&url, &options());
+    assert_eq!(second.class, Class::Content);
+    assert_ne!(
+        second.transport, "replay",
+        "Read 2 must not replay a background photo gallery"
+    );
+    assert!(second
+        .body
+        .as_deref()
+        .unwrap_or("")
+        .contains("Upper Pines Campground sits at 4,000 feet"));
+
+    // Simulate upgrading from v5.7.3-5.7.6 with a poisoned gallery contract
+    // already stored on disk: replay_contract must auto-drop it with ZERO
+    // network calls to the gallery endpoint.
+    let host = url::Url::parse(&url)
+        .unwrap()
+        .host_str()
+        .unwrap()
+        .to_string();
+    let poisoned = crate::mine::MinedContract {
+        kind: crate::mine::BlueprintKind::Collection,
+        host: host.clone(),
+        identity: "chrome-local".into(),
+        shape: "/s/photos/*".into(),
+        method: "GET".into(),
+        url: server.url("/ngetty/v3/search/images/creative?phrase={{0}}"),
+        array_path: vec!["images".into()],
+        item_keys: vec![
+            "display_sizes".into(),
+            "id".into(),
+            "referral_destinations".into(),
+            "title".into(),
+        ],
+        title_field: vec!["title".into()],
+        detail_fields: Vec::new(),
+        url_field: None,
+        min_items: 3,
+        ..Default::default()
+    };
+    let hits_before_heal = gallery_hits.load(Ordering::SeqCst);
+    let session = crate::Session::new(true);
+    session.learn_contract(poisoned);
+    let mut healed_worker = Worker::new(true);
+    let healed = healed_worker.fetch(&url, &options());
+    assert_eq!(healed.class, Class::Content);
+    assert_ne!(
+        healed.transport, "replay",
+        "stale poisoned gallery contract must auto-heal instead of serving replay"
+    );
+    assert!(healed
+        .body
+        .as_deref()
+        .unwrap_or("")
+        .contains("Upper Pines Campground sits at 4,000 feet"));
+    // Gallery was only hit by the V8 page itself during the healed fetch (1 hit),
+    // never by replay_contract before the page load (which would be 2 hits).
+    assert_eq!(
+        gallery_hits.load(Ordering::SeqCst),
+        hits_before_heal + 1,
+        "stale gallery contract must drop before sending a replay HTTP request"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

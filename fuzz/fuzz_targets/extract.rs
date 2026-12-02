@@ -71,7 +71,7 @@ fuzz_target!(|data: &[u8]| {
                 }
             }
         }
-        let incomplete = ex.partial.as_ref().map(|p| p.reason);
+        let incomplete = ex.partial.as_ref().map(|p| p.reason.as_ref());
         let _ = donsetch::extract::view::render(&ex.markdown, &view, incomplete);
     }
 
