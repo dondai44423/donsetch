@@ -225,6 +225,49 @@ pub fn reload_plan(page_budget: Duration) -> String {
     Value::Array(steps).to_string()
 }
 
+/// Append an optional `cookies` step to a render plan, so the lane's cookies
+/// come back from the render command itself. Returns the new plan and that
+/// step's 1-based number, for [`cookie_step_cookies`].
+///
+/// Used only by the one-command render (see `ONE_COMMAND_RENDER` in the
+/// parent module). The step is optional: a cookie read that fails never
+/// stops the run and so never costs the render.
+pub fn with_cookie_step(plan: &str) -> (String, usize) {
+    let mut steps = match serde_json::from_str::<Value>(plan) {
+        Ok(Value::Array(steps)) => steps,
+        // Plans come from this module and are always arrays.
+        _ => return (plan.to_string(), 0),
+    };
+    // Last, so it reads the jar after every redirect and the post-wait DOM.
+    steps.push(serde_json::json!({ "action": "cookies", "optional": true, "slim": true }));
+    let step = steps.len();
+    (Value::Array(steps).to_string(), step)
+}
+
+/// The cookies listed by step `step` of a `bladebro run --json` result, when
+/// that step is the plan's last and it ran. `None` when the result carries no
+/// such step (the run stopped earlier), so the caller can tell "no cookies"
+/// (`Some(empty)`) from "not read".
+pub fn cookie_step_cookies(
+    text: &str,
+    step: usize,
+) -> Option<Vec<donsetch_fetch::state::StoredCookie>> {
+    if step == 0 {
+        return None;
+    }
+    let envelope: Value = serde_json::from_str(text).ok()?;
+    let body = envelope.get("text").and_then(Value::as_str)?;
+    let marker = format!("step {step}: ");
+    // The step marker always opens a line; the earlier steps' output never
+    // contains a raw newline followed by it (the DOM line is JSON-escaped).
+    let start = if body.starts_with(&marker) {
+        0
+    } else {
+        body.rfind(&format!("\n{marker}"))? + 1
+    };
+    Some(super::harvest::parse_cookies(&body[start + marker.len()..]))
+}
+
 /// Whether a first-pass render landed on a transient challenge interstitial
 /// that a single browser reload on the same lane can clear (e.g. Cloudflare /
 /// Turnstile / JS challenge), rather than a terminal refusal (404/410/429/5xx,
@@ -778,6 +821,49 @@ mod tests {
         assert_eq!(force_steps.len(), 5);
         assert_eq!(force_steps[0]["url"], "about:blank");
         assert_eq!(force_steps[1]["url"], "https://a.test/x");
+    }
+
+    #[test]
+    fn the_cookie_step_is_appended_last_and_optional() {
+        let base = plan(
+            "https://a.test/x",
+            page_budget(Duration::from_secs(40)),
+            false,
+        );
+        let (with, step) = with_cookie_step(&base);
+        let steps: Value = serde_json::from_str(&with).unwrap();
+        let steps = steps.as_array().unwrap();
+        assert_eq!(step, 5);
+        assert_eq!(steps.len(), 5);
+        assert_eq!(steps[4]["action"], "cookies");
+        assert_eq!(steps[4]["optional"], true, "a failed cookie read must not stop the render");
+        assert_eq!(steps[3]["action"], "eval", "the render's own steps are unchanged");
+
+        let (reload, reload_step) = with_cookie_step(&reload_plan(Duration::from_secs(20)));
+        assert_eq!(reload_step, 5);
+        assert_eq!(serde_json::from_str::<Value>(&reload).unwrap()[4]["action"], "cookies");
+    }
+
+    #[test]
+    fn cookies_are_read_from_the_cookie_step_of_a_real_result() {
+        // Captured from bladebro v4.9.0 on Windows, 2026-12-04 (httpbin.org).
+        let text = r#"{"is_error":false,"ok":true,"text":"step 1: outcome: navigated → https://httpbin.org/cookies\nstep 2: see (77 chars):\n```\n{\n  \"cookies\": {\n    \"a\": \"1\"\n  }\n}\n```\nstep 3: js → result: \"{\\\"u\\\":\\\"https://httpbin.org/cookies\\\"}\"\nnote: the script returned a STRING containing JSON (parses as object{1}) - parse the value once more, or return the object directly from the script\nstep 4: a=1 domain=httpbin.org secure\nprobe=1 domain=httpbin.org secure\nb=x=y domain=httpbin.org secure\n\n⚠ url params: the final URL does not carry the requested query parameter(s) (dropped: a, b) — the site rewrote the request, so do not assume those filters or options were applied"}"#;
+        let cookies = cookie_step_cookies(text, 4).expect("step 4 ran");
+        let names: Vec<_> = cookies.iter().map(|c| (c.name.as_str(), c.value.as_str())).collect();
+        assert_eq!(names, [("a", "1"), ("probe", "1"), ("b", "x=y")]);
+        assert!(cookies.iter().all(|c| c.domain.as_deref() == Some("httpbin.org") && c.secure));
+    }
+
+    #[test]
+    fn a_missing_or_empty_cookie_step_is_told_apart() {
+        let empty = r#"{"ok":true,"text":"step 1: outcome: already here\nstep 2: (no cookies)"}"#;
+        assert_eq!(cookie_step_cookies(empty, 2).map(|c| c.len()), Some(0));
+        // The run stopped before the cookie step: not read, not "no cookies".
+        assert!(cookie_step_cookies(empty, 3).is_none());
+        // Step 1's marker must not match inside "step 12: ".
+        let many = r#"{"ok":true,"text":"step 12: k=v domain=a.test"}"#;
+        assert!(cookie_step_cookies(many, 1).is_none());
+        assert!(cookie_step_cookies(many, 0).is_none());
     }
 
     #[test]
