@@ -21,6 +21,7 @@
 </p>
 
 <p align="center">
+  <a href="#sponsors">Sponsors</a> ·
   <a href="#see-it-in-action">Demo</a> ·
   <a href="#start-here">Install</a> ·
   <a href="#four-tools-one-process">Tools</a> ·
@@ -36,6 +37,20 @@
 Find a source, read the useful part, follow a link, check a claim. DonSeTch gives agents that web loop over MCP or from your terminal, with about 2,000 tokens of tool schemas.
 
 **Page reads launch no browser by default.** Real client profiles, learned routes, and embedded V8 handle the fetch, and search never needs a model download or a browser. When a site answers the local engine with nothing but a wall or an empty shell, one owned [Bladebro](https://github.com/dondai44423/bladebro) browser renders that page once and the result is judged exactly like any other read — a rendered challenge page is still a wall. `donsetch browser off` keeps the local engine as the whole system.
+
+## Sponsors
+
+<p align="center">
+  <a href="https://www.rapidproxy.io/?ref=dons">
+    <img src="assets/sponsors/rapidproxy-banner.jpg" alt="RapidProxy — 90M+ residential IPs across 195+ countries, non-expiring traffic, built for web scraping." width="100%">
+  </a>
+</p>
+
+**[RapidProxy](https://www.rapidproxy.io/?ref=dons)** provides 90M+ residential IPs across 195+ countries, with sticky and rotating sessions, HTTP(S)/SOCKS5 and high concurrency. Assign a separate session per account for cleaner IP isolation. Traffic never expires, with flexible geo-targeting and 99.99% uptime.
+
+Get 10% off with code **`RAPID10`** — **[Try RapidProxy →](https://www.rapidproxy.io/?ref=dons)**
+
+<sub>Want to support DonSeTch? <a href="#sponsorship">Become a sponsor</a> (5 top-of-README slots max).</sub>
 
 ## See it in action
 
