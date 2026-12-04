@@ -10,6 +10,40 @@
 
 - **One browser window per tier-2 render on Windows (temporary workaround):** Bladebro on Windows does not keep a lane's daemon alive after the command that started it, so every Bladebro command launched its own Chrome, and a render that ran up to three commands (`state tabs`, `run`, `state cookies`) opened up to three browser windows. On Windows a render is now a single `bladebro run` command: no browser-start ping, no DevTools sensor, cookies read by a `cookies` step appended to the render and reload plans, and no tab parking against an exited browser. A forced render of a React page went from 3 Chrome launches and 19.3 s to 1 launch and 7.2 s. Mined API-contract harvest is unavailable on Windows until Bladebro keeps its daemon alive (it never attached there before either); Linux and macOS are unchanged.
 
+## [5.7.7] - 2026-12-02
+
+### Fixed
+
+- **Prevent background photo galleries and low-coverage widgets from hijacking pages as `# replay <host>` (#498):**
+  - **Grounded, coverage-gated contract mining (`crates/fetch/src/mine.rs`):** restricted link matching to actual navigational links (`a[href], area[href]`, ignoring `<img src>` / `<script src>` / `<iframe src>`), skipped script/style and telemetry/analytics transcript entries, required the chosen `title_field` to appear in visible text, enforced minimum visible-text coverage (`>= 25%` of `<main>` or document text and `>= 150` matched chars on pages `>= 400` chars, plus `>= 2` matched items on 4+ item arrays) for `Collection` contracts, and added proportional coverage / multi-field grounding gates for `HtmlFragment` and `EntityJson`.
+  - **Reject bare media galleries & auto-heal stale state:** refused linkless, detail-free photo-gallery / sponsored image-strip arrays (such as Unsplash/Getty creative strips or park media carousels) in both `mine.rs` and `synthesize.rs`, and auto-dropped any pre-existing media-gallery contract in `v5/state.json` inside `replay_contract` before making a network call.
+  - **Stop circular transcript-fusion self-confirmation (`crates/fetch/src/fetch.rs`):** verified the V8-rendered DOM first so `fuse_dom_and_transcript` no longer injects background widgets into pages that already pass the contract with `>= 600` chars, and mined against the real rendered DOM whenever it has `>= 400` chars of its own substance.
+  - **Preserve cookie-unlocked full HTML in Tier-2 browser harvest (`src/fetch/browser/harvest.rs`):** skipped mining a `route = "replay"` contract when harvested cookies alone already unlocked the full HTML document as `Class::Content` + `ContentOk`.
+  - **Contract shape & extraction polish:** expanded `parameter_segment` route-prefix exclusions (`articles`, `photos`, `images`, `products`, `categories`, `parks`, `campgrounds`, etc.) across all path depths, guarded empty `item_keys` intersections, fixed a leading-space typo in `synthesize.rs`'s `security_report` skip list, and fixed the `fuzz/fuzz_targets/extract.rs` `Cow<'_, str>` type mismatch that broke the nightly `fuzz (extract)` CI job.
+
+## [5.7.6] - 2026-12-02
+
+### Changed
+
+- **Separated `donsetch mcp` (server only) from `donsetch setup` (#497):**
+  - `donsetch mcp` now always starts the MCP server daemon (stdio or Streamable HTTP) — never opening the config editor on a terminal. When started in stdio mode on a terminal, it prints a single stderr hint (`serving MCP on stdio; press Ctrl-C to stop. To connect an AI agent, run \`donsetch setup\`.`) and keeps serving.
+  - `donsetch setup` is now the primary command for interactive agent setup and `connect` / `remove` / `status` / `snippet` / `test`, with separate, focused `donsetch mcp --help` and `donsetch setup --help` screens. Existing `donsetch mcp connect|remove|status|snippet|test|setup` commands remain as working aliases with a stderr deprecation notice (keeping `--json` stdout pure).
+
+### Added
+
+- **Safe, confirmed writes, customized-entry diff protection, and automatic backups in `donsetch setup` (#497):**
+  - **Every write in the setup TUI confirms first:** `Space` no longer writes on the agent list; `Enter` opens a scrollable confirmation modal naming the config path, whether `donsetch` is being added or replaced, and the exact entry to write (`y` confirms, `n`/`Esc` cancels; `Enter`/`Space` cannot confirm). `a` previews every affected agent and file in one batch confirmation modal, and `x`/`d`/`Delete` confirms before removing.
+  - **Customized-entry protection & true no-ops:** identical existing entries are a no-op (no prompt, no backup, no write; empty `"env": {}` objects matching identical command/args are treated as unchanged). When an existing `donsetch` entry differs across any of the 9 harnesses (JSON, OpenCode v1/v2 `environment`, Oh My Pi `disabledServers`, Hermes YAML, Codex TOML `[mcp_servers.donsetch.env]`/subtables, or Pi `settings.json`), the TUI shows the old vs new entry, flags binary changes (`This entry currently runs X; replace it with Y?`), and lists every dropped env var, extra arg, key, or subtable. Non-interactive `donsetch setup connect` leaves differing entries untouched, prints the full diff, and exits non-zero unless `--replace` (or `--force`) is passed.
+  - **Automatic per-session backups & symlink preservation:** before the first write to any existing config file in a session, DonSeTch copies it to a sibling `<name>.donsetch-backup-<YYYYMMDD-HHMMSS>` file (preserving `0600` permissions on sensitive configs, keeping dotfiles symlinks intact, flagging JSONC comment reformatting before write, and printing the backup path in CLI output, `--json`, TUI toasts, and post-TUI exit summary).
+
+### Fixed
+
+- **CLI safety & edge-case fixes across management commands:**
+  - `--help` / `-h` on any subcommand (`donsetch keys clear --help`, `donsetch proxy clear --help`, `donsetch settings reset --help`, `donsetch setup connect --help`, `donsetch mcp --http --help`) now prints help safely instead of executing destructive actions, starting the server, or failing on missing positionals.
+  - `donsetch mcp --stdio` and `--supervised` now override `[transport] kind = "http"` in `donsetch.toml` / `DONSETCH_TRANSPORT__KIND=http` (fixing `donsetch setup test` when HTTP transport is configured), and `donsetch setup test` now surfaces child stderr startup errors when a handshake fails.
+  - `donsetch setup --project` / `--npx` / `--use-path` / `--command` now pass flags to interactive setup instead of failing with `unknown subcommand`, `donsetch setup <agent>` shorthand validates flags through `cli::args::Spec`, and `donsetch setup connect all --json` always emits one valid JSON document even on partial conflicts/errors.
+  - Fixed Hermes YAML block editing swallowing trailing sibling/footer comments and Codex TOML stripping swallowing trailing `[[array_of_tables]]` sections or missing single-quoted `[mcp_servers.'donsetch'.*]` subtables.
+
 ## [5.7.5] - 2026-12-01
 
 ### Added

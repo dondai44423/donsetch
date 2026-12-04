@@ -23,6 +23,8 @@ fn load_and_install_config(args: &[String]) -> &'static config::DonsetchConfig {
     let c = &mut loaded.config;
     if args.iter().any(|a| a == "--http") {
         c.transport.kind = config::TransportKind::Http;
+    } else if args.iter().any(|a| a == "--stdio" || a == "--supervised") {
+        c.transport.kind = config::TransportKind::Stdio;
     }
     if let Some(h) = get_arg_value(args, "--host") {
         c.transport.host = h;
@@ -246,6 +248,7 @@ async fn run() {
         "config"
             | "settings"
             | "setting"
+            | "setup"
             | "help"
             | "--help"
             | "-h"
@@ -306,10 +309,12 @@ async fn run() {
         }
         "setup" => cli::mcp_setup::run_cli(&args).await,
         "mcp" => {
-            let is_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-            let is_http_cfg = config::cfg().transport.kind == config::TransportKind::Http;
-            if cli::mcp_setup::is_setup_invocation(&args, is_tty, is_http_cfg) {
+            if cli::mcp_setup::is_setup_invocation(&args) {
                 cli::mcp_setup::run_cli(&args).await;
+                return;
+            }
+            if args.iter().skip(2).any(|a| a == "-h" || a == "--help") {
+                cli::mcp_setup::mcp_help();
                 return;
             }
             cli::args::Spec::new(
@@ -355,6 +360,11 @@ async fn run() {
                      --features http, or use a prebuilt binary that includes it."
                 );
                 std::process::exit(1);
+            }
+            if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+                donsetch::diag!(
+                    "[mcp] serving MCP on stdio; press Ctrl-C to stop. To connect an AI agent, run `donsetch setup`."
+                );
             }
             if args.iter().any(|a| a == "--supervised") {
                 // v3 crash-only design: `--supervised` spawns a child
@@ -476,7 +486,8 @@ async fn route_help(cmd: &str) {
         "update" | "-u" | "--update" => cli::update::help(),
         "rollback" | "--rollback" => cli::rollback::help(),
         "version" | "-v" | "-V" | "--version" => cli::version::help(),
-        "mcp" | "setup" => cli::mcp_setup::help(),
+        "mcp" => cli::mcp_setup::mcp_help(),
+        "setup" => cli::mcp_setup::setup_help(),
         "tools" => {
             cli::print_header(
                 &format!("{} Tools", donsetch::DISPLAY_NAME),

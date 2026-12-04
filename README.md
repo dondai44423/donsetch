@@ -21,6 +21,7 @@
 </p>
 
 <p align="center">
+  <a href="#sponsors">Sponsors</a> ·
   <a href="#see-it-in-action">Demo</a> ·
   <a href="#start-here">Install</a> ·
   <a href="#four-tools-one-process">Tools</a> ·
@@ -37,6 +38,20 @@ Find a source, read the useful part, follow a link, check a claim. DonSeTch give
 
 **Page reads launch no browser by default.** Real client profiles, learned routes, and embedded V8 handle the fetch, and search never needs a model download or a browser. When a site answers the local engine with nothing but a wall or an empty shell, one owned [Bladebro](https://github.com/dondai44423/bladebro) browser renders that page once and the result is judged exactly like any other read — a rendered challenge page is still a wall. `donsetch browser off` keeps the local engine as the whole system.
 
+## Sponsors
+
+<p align="center">
+  <a href="https://www.rapidproxy.io/?ref=dons">
+    <img src="assets/sponsors/rapidproxy-banner.jpg" alt="RapidProxy — 90M+ residential IPs across 195+ countries, non-expiring traffic, built for web scraping." width="100%">
+  </a>
+</p>
+
+**[RapidProxy](https://www.rapidproxy.io/?ref=dons)** provides 90M+ residential IPs across 195+ countries, with sticky and rotating sessions, HTTP(S)/SOCKS5 and high concurrency. Assign a separate session per account for cleaner IP isolation. Traffic never expires, with flexible geo-targeting and 99.99% uptime.
+
+Get 10% off with code **`RAPID10`** — **[Try RapidProxy →](https://www.rapidproxy.io/?ref=dons)**
+
+<sub>Want to support DonSeTch? <a href="#sponsorship">Become a sponsor</a> (5 top-of-README slots max).</sub>
+
 ## See it in action
 
 A 54-second demo of an agent searching the web and reading sources with DonSeTch in OpenCode.
@@ -49,21 +64,21 @@ https://github.com/user-attachments/assets/8762aaec-8553-4ebb-8a2a-0eb56bc3adf4
 
 ```bash
 npm install -g donsetch
-donsetch mcp
+donsetch setup
 ```
 
-The first `donsetch` command downloads a SHA256-verified release binary (including the native Bladebro tier-2 companion) and opens the interactive MCP setup UI. No install scripts to approve and no Rust toolchain needed. Linux, macOS, and Windows are supported.
+The first `donsetch` command downloads a SHA256-verified release binary (including the native Bladebro tier-2 companion) and opens the interactive agent setup UI. No install scripts to approve and no Rust toolchain needed. Linux, macOS, and Windows are supported.
 
 | Platform / Agent | Install or connect |
 |---|---|
-| **Interactive MCP Setup** *(all supported agents)* | `donsetch mcp` *(or `donsetch setup`)* |
-| **Hermes Agent** *(`~/.hermes/config.yaml`)* | `donsetch mcp connect hermes` |
-| **OpenCode** *(`~/.config/opencode/opencode.json`)* | `donsetch mcp connect opencode` |
-| **Oh My Pi (`omp`)** *(`~/.omp/agent/mcp.json`)* | `donsetch mcp connect omp` |
-| **Pi** *(native extension)* | `pi install npm:donsetch` *(or `donsetch mcp connect pi`)* |
-| **Claude Code (CLI)** *(`~/.claude.json`)* | `donsetch mcp connect claude-code` |
-| **Claude Desktop (App)** *(macOS / Windows incl. Store MSIX / Linux)* | `donsetch mcp connect claude-desktop` |
-| **Codex (CLI & Desktop App)** *(`~/.codex/config.toml`)* | `donsetch mcp connect codex` |
+| **Interactive Agent Setup** *(all supported agents)* | `donsetch setup` *(or `donsetch settings server`)* |
+| **Hermes Agent** *(`~/.hermes/config.yaml`)* | `donsetch setup connect hermes` |
+| **OpenCode** *(`~/.config/opencode/opencode.json`)* | `donsetch setup connect opencode` |
+| **Oh My Pi (`omp`)** *(`~/.omp/agent/mcp.json`)* | `donsetch setup connect omp` |
+| **Pi** *(native extension)* | `pi install npm:donsetch` *(or `donsetch setup connect pi`)* |
+| **Claude Code (CLI)** *(`~/.claude.json`)* | `donsetch setup connect claude-code` |
+| **Claude Desktop (App)** *(macOS / Windows incl. Store MSIX / Linux)* | `donsetch setup connect claude-desktop` |
+| **Codex (CLI & Desktop App)** *(`~/.codex/config.toml`)* | `donsetch setup connect codex` |
 | **DeepSeek Harness** *(native plugin)* | `dsh plugin --profile web add github:dondai44423/donsetch-dsh` |
 | **Homebrew** *(macOS / Linux)* | `brew tap dondai44423/donsetch && brew install donsetch` |
 | **Docker** *(GHCR, amd64/arm64)* | `docker run -i --rm --init ghcr.io/dondai44423/donsetch:latest` |
@@ -74,29 +89,29 @@ Pi and DeepSeek Harness register native tools directly. For source builds, platf
 
 #### Automatic setup *(recommended)*
 
-Run **`donsetch mcp`** in your terminal to open the interactive setup UI: pick your AI agent with arrow keys and press `Enter` to auto-configure it safely (all existing settings, comments, and other MCP servers are preserved), or press `t` to run a live MCP handshake self-test.
+Run **`donsetch setup`** in your terminal to open the interactive setup UI: pick your AI agent with arrow keys and press `Enter` to review and confirm changes before anything is written (`Space` does nothing, customized entries show an old/new diff and what would be lost, identical entries are a no-op, and every existing file is backed up to `<name>.donsetch-backup-<timestamp>` first), or press `t` to run a live MCP handshake self-test.
 
 Or connect in a single non-interactive command (works on Linux, macOS, and Windows):
 
 ```bash
-donsetch mcp connect hermes          # Hermes Agent (~/.hermes/config.yaml)
-donsetch mcp connect opencode        # OpenCode (auto-detects v1 / v2 opencode.json)
-donsetch mcp connect omp             # Oh My Pi (~/.omp/agent/mcp.json)
-donsetch mcp connect pi              # Pi (native extension)
-donsetch mcp connect claude-code     # Claude Code CLI (~/.claude.json)
-donsetch mcp connect claude-desktop  # Claude Desktop app (incl. Windows Store MSIX)
-donsetch mcp connect codex           # Codex CLI & Desktop app (~/.codex/config.toml)
-donsetch mcp connect cursor          # Cursor (~/.cursor/mcp.json)
-donsetch mcp connect all             # Auto-connect every detected agent on this machine
+donsetch setup connect hermes          # Hermes Agent (~/.hermes/config.yaml)
+donsetch setup connect opencode        # OpenCode (auto-detects v1 / v2 opencode.json)
+donsetch setup connect omp             # Oh My Pi (~/.omp/agent/mcp.json)
+donsetch setup connect pi              # Pi (native extension)
+donsetch setup connect claude-code     # Claude Code CLI (~/.claude.json)
+donsetch setup connect claude-desktop  # Claude Desktop app (incl. Windows Store MSIX)
+donsetch setup connect codex           # Codex CLI & Desktop app (~/.codex/config.toml)
+donsetch setup connect cursor          # Cursor (~/.cursor/mcp.json)
+donsetch setup connect all             # Auto-connect every detected agent on this machine
 ```
 
-Useful flags: `--project` (write workspace-local config instead of global), `--npx` (use `npx -y donsetch` with no global install), `--dry-run` (preview before writing), `donsetch mcp remove <agent>` (clean uninstall), `donsetch mcp status` (see what is detected and connected), and `donsetch mcp test` (verify live JSON-RPC handshake and all 4 tools). Restart your agent after connecting.
+Useful flags: `--replace` / `--force` (overwrite a customized existing `donsetch` entry — without this, differing entries are left untouched with a full old/new diff and non-zero exit), `--project` (write workspace-local config instead of global), `--npx` (use `npx -y donsetch` with no global install), `--dry-run` (preview before writing), `donsetch setup remove <agent>` (clean uninstall with backup), `donsetch setup status` (see what is detected and connected), and `donsetch setup test` (verify live JSON-RPC handshake and all 4 tools). Restart your agent after connecting.
 
-*(When spawned by an MCP host over piped stdio, or with `--supervised` / `--stdio` / `--http`, `donsetch mcp` runs the MCP server daemon directly with zero terminal UI.)*
+*(`donsetch mcp` always starts the MCP server daemon — never the config editor. When started directly in a terminal, it prints a one-line hint pointing to `donsetch setup` on stderr and keeps serving on stdio.)*
 
 #### Manual setup *(any MCP client)*
 
-Prefer to edit your config by hand or using another MCP host? Run **`donsetch mcp snippet [agent]`** to print a ready-to-paste block with your binary's exact path, or paste one of the blocks below and restart your client:
+Prefer to edit your config by hand or using another MCP host? Run **`donsetch setup snippet [agent]`** to print a ready-to-paste block with your binary's exact path, or paste one of the blocks below and restart your client:
 
 **Standard MCP JSON** *(Claude Code, Claude Desktop, Oh My Pi, Cursor, VS Code, Windsurf, `.mcp.json`)*:
 
@@ -143,7 +158,7 @@ command = "donsetch"
 args = ["mcp", "--supervised"]
 ```
 
-`--supervised` restarts the stdio daemon automatically after a crash. On macOS/Windows desktop apps whose GUI `PATH` does not include npm/Homebrew bin folders, `donsetch mcp` pins the binary's full path automatically (or pass `"command": "npx", "args": ["-y", "donsetch", "mcp", "--supervised"]`).
+`--supervised` restarts the stdio daemon automatically after a crash. On macOS/Windows desktop apps whose GUI `PATH` does not include npm/Homebrew bin folders, `donsetch setup` pins the binary's full path automatically (or pass `"command": "npx", "args": ["-y", "donsetch", "mcp", "--supervised"]`).
 
 Need an HTTP endpoint? Run `donsetch mcp --http --port 8765` and connect to `http://localhost:8765/mcp`. [HTTP setup and authentication →](docs/setup.md#http-transport)
 

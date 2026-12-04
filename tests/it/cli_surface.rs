@@ -228,6 +228,7 @@ fn the_two_help_routes_cannot_drift() {
         "stop",
         "config",
         "mcp",
+        "setup",
         "tools",
     ] {
         let routed = sb.run(&["help", cmd]);
@@ -591,4 +592,135 @@ fn browser_harvest_cli_toggles_and_documents_tradeoff() {
     let rh_out = stdout(&reset_host);
     assert!(rh_out.contains("example.com"), "{rh_out}");
     assert!(rh_out.contains("kept warm"), "{rh_out}");
+}
+
+#[test]
+fn subcommand_help_flags_never_execute_destructive_actions() {
+    let sb = Sandbox::new("subcmd-help-safety");
+    for argv in [
+        &["keys", "clear", "--help"][..],
+        &["proxy", "clear", "--help"][..],
+        &["settings", "reset", "--help"][..],
+        &["setup", "connect", "--help"][..],
+        &["setup", "remove", "-h"][..],
+        &["mcp", "--http", "--help"][..],
+        &["mcp", "--supervised", "-h"][..],
+    ] {
+        let out = sb.run(argv);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "help flag on {argv:?} must exit 0, stderr={}",
+            stderr(&out)
+        );
+        assert!(
+            !stdout(&out).trim().is_empty(),
+            "help flag on {argv:?} must print help text"
+        );
+    }
+}
+
+#[test]
+fn setup_connect_replace_guard_backups_and_deprecated_mcp_aliases() {
+    let sb = Sandbox::new("setup-safety");
+    let fake_home = sb.root.join("fake-home");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    let claude_json = fake_home.join(".claude.json");
+    let initial = r#"{
+  "mcpServers": {
+    "donsetch": {
+      "type": "stdio",
+      "command": "/stable/donsetch",
+      "args": ["mcp", "--supervised"],
+      "env": {
+        "DONSETCH_CACHE_DIR": "/stable/cache"
+      }
+    }
+  }
+}
+"#;
+    std::fs::write(&claude_json, initial).unwrap();
+
+    let env = [
+        ("HOME", fake_home.to_str().unwrap()),
+        ("USERPROFILE", fake_home.to_str().unwrap()),
+        ("CLAUDE_CONFIG_DIR", fake_home.to_str().unwrap()),
+    ];
+
+    // 1. Without --replace: exits non-zero, prints diff, leaves file untouched with zero backups.
+    let conflict = sb.run_with(
+        &[
+            "setup",
+            "connect",
+            "claude-code",
+            "--command",
+            "/new/donsetch5",
+        ],
+        &env,
+    );
+    assert_eq!(conflict.status.code(), Some(1), "conflict must exit 1");
+    let err_txt = stderr(&conflict);
+    assert!(err_txt.contains("/stable/donsetch"), "{err_txt}");
+    assert!(err_txt.contains("DONSETCH_CACHE_DIR"), "{err_txt}");
+    assert!(err_txt.contains("--replace"), "{err_txt}");
+    assert_eq!(std::fs::read_to_string(&claude_json).unwrap(), initial);
+
+    // 2. With --replace --json: backs up original, writes new entry, returns valid JSON with backup_path.
+    let replaced = sb.run_with(
+        &[
+            "setup",
+            "connect",
+            "claude-code",
+            "--command",
+            "/new/donsetch5",
+            "--replace",
+            "--json",
+        ],
+        &env,
+    );
+    assert_eq!(
+        replaced.status.code(),
+        Some(0),
+        "replace must exit 0: {}",
+        stderr(&replaced)
+    );
+    let doc: serde_json::Value = serde_json::from_str(stdout(&replaced).trim()).unwrap();
+    assert_eq!(doc["ok"], true, "{doc}");
+    assert_eq!(doc["results"][0]["action"], "replaced", "{doc}");
+    let backup_path = doc["results"][0]["backup_path"]
+        .as_str()
+        .expect("backup_path must be returned");
+    assert_eq!(std::fs::read_to_string(backup_path).unwrap(), initial);
+
+    // 3. Re-running with the same command (no --replace) is a true no-op: exits 0, no new backup.
+    let noop = sb.run_with(
+        &[
+            "setup",
+            "connect",
+            "claude-code",
+            "--command",
+            "/new/donsetch5",
+            "--json",
+        ],
+        &env,
+    );
+    assert_eq!(noop.status.code(), Some(0), "{}", stderr(&noop));
+    let noop_doc: serde_json::Value = serde_json::from_str(stdout(&noop).trim()).unwrap();
+    assert_eq!(noop_doc["results"][0]["action"], "unchanged", "{noop_doc}");
+    assert!(noop_doc["results"][0].get("backup_path").is_none());
+
+    // 4. `donsetch setup --project` accepts leading flags instead of failing with unknown subcommand.
+    let proj = sb.run_with(&["setup", "--project"], &env);
+    assert_eq!(proj.status.code(), Some(0), "{}", stderr(&proj));
+
+    // 5. Deprecated `donsetch mcp status --json` prints deprecation notice on stderr and pure JSON on stdout.
+    let dep = sb.run_with(&["mcp", "status", "--json"], &env);
+    assert_eq!(dep.status.code(), Some(0), "{}", stderr(&dep));
+    assert!(
+        stderr(&dep).contains("deprecated") && stderr(&dep).contains("donsetch setup status"),
+        "expected deprecation note on stderr, got: {}",
+        stderr(&dep)
+    );
+    let dep_doc: serde_json::Value = serde_json::from_str(stdout(&dep).trim()).unwrap();
+    assert!(dep_doc["harnesses"].is_array(), "{dep_doc}");
 }

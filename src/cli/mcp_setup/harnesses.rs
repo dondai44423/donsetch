@@ -12,9 +12,13 @@
 //! - Cursor (`~/.cursor/mcp.json` / `.cursor/mcp.json`)
 //! - Generic Project `.mcp.json` (`./.mcp.json`)
 
+use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -498,10 +502,233 @@ pub struct ActionOutcome {
     pub harness: HarnessId,
     pub action: &'static str,
     pub config_path: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backup_path: Option<PathBuf>,
     pub summary: String,
     pub restart_hint: &'static str,
     pub dry_run: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub preview: Option<String>,
+}
+
+/// Detailed differences between an existing `donsetch` entry and the clean entry
+/// setup would write.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EntryDiff {
+    /// Present when the existing entry runs a different program/executable
+    /// (or remote URL instead of a local command).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binary_change: Option<(String, String)>,
+    /// Human-readable bullets naming every setting, env var, arg, key, or
+    /// subtable that will be dropped or changed by replacing the entry.
+    pub dropped: Vec<String>,
+    /// Formatted representation of the existing `donsetch` entry.
+    pub current_entry: String,
+    /// Formatted representation of the clean replacement entry.
+    pub new_entry: String,
+}
+
+/// What connecting a harness will do before any file is touched.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PlanKind {
+    /// No `donsetch` entry exists yet; setup will add it (creating the file if absent).
+    Add,
+    /// An existing `donsetch` entry differs from what setup would write.
+    Replace(EntryDiff),
+    /// Existing `donsetch` entry already matches identically — true no-op.
+    Unchanged,
+}
+
+/// Pre-write inspection plan for connecting one harness.
+#[derive(Debug, Clone, Serialize)]
+pub struct ConnectPlan {
+    pub harness: HarnessId,
+    pub slug: &'static str,
+    pub name: &'static str,
+    pub format: &'static str,
+    pub scope: Scope,
+    pub config_path: PathBuf,
+    pub file_exists: bool,
+    /// True when an existing JSON/JSONC file contains `//` or `/*` comments
+    /// that JSON pretty-printing will drop (the original is kept in the backup).
+    pub has_jsonc_comments: bool,
+    pub kind: PlanKind,
+    /// Clean entry block that will be written.
+    pub new_entry: String,
+    /// Full updated file content (used for `--dry-run` and writing).
+    #[serde(skip_serializing)]
+    pub full_preview: String,
+}
+
+/// Pre-write inspection plan for removing DonSeTch from one harness.
+#[derive(Debug, Clone, Serialize)]
+pub struct DisconnectPlan {
+    pub harness: HarnessId,
+    pub slug: &'static str,
+    pub name: &'static str,
+    pub format: &'static str,
+    pub scope: Scope,
+    pub config_path: PathBuf,
+    pub file_exists: bool,
+    pub present: bool,
+    pub has_jsonc_comments: bool,
+    /// Existing `donsetch` entry that will be removed, when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_entry: Option<String>,
+    /// Notable details about the entry being removed (custom env vars, binary, etc.).
+    pub notes: Vec<String>,
+    /// Full updated file content (used for `--dry-run` and writing).
+    #[serde(skip_serializing)]
+    pub full_preview: Option<String>,
+}
+
+/// Result of attempting a connect operation with replace-guard semantics.
+#[derive(Debug, Clone)]
+pub enum ConnectResult {
+    /// Either a write succeeded, `--dry-run` previewed, or the entry was already identical.
+    Applied(ActionOutcome),
+    /// Existing entry differed and `replace` was false — file left untouched.
+    Conflict(ConnectPlan),
+}
+
+/// Tracks config files already backed up during one CLI command or TUI session
+/// so each modified file gets at most one original pre-session backup copy
+/// (`<name>.donsetch-backup-<YYYYMMDD-HHMMSS>`).
+#[derive(Debug, Default, Clone)]
+pub struct BackupSession {
+    backed_up: HashMap<PathBuf, PathBuf>,
+}
+
+impl BackupSession {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Return the backup path recorded for `path` in this session, if any.
+    pub fn backup_for(&self, path: &Path) -> Option<&PathBuf> {
+        self.backed_up.get(path)
+    }
+
+    /// Copy `path` to a sibling `<name>.donsetch-backup-<timestamp>` file before
+    /// the first write to `path` in this session.
+    ///
+    /// Returns `Ok(None)` when `path` does not yet exist on disk. Fails loudly
+    /// (aborting the write) if `path` exists or is a broken symlink and cannot
+    /// be backed up safely.
+    pub fn ensure_backup(
+        &mut self,
+        path: &Path,
+        sensitive: bool,
+    ) -> Result<Option<PathBuf>, String> {
+        if let Some(existing) = self.backed_up.get(path) {
+            return Ok(Some(existing.clone()));
+        }
+
+        // Distinguish missing file from broken symlink so we never clobber a
+        // dangling dotfiles link silently.
+        let sym_meta = match fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(format!(
+                    "cannot inspect {} before backup: {e}",
+                    path.display()
+                ));
+            }
+        };
+        if sym_meta.file_type().is_symlink() && !path.exists() {
+            return Err(format!(
+                "{}: broken symlink (left untouched)",
+                path.display()
+            ));
+        }
+
+        let bytes = fs::read(path)
+            .map_err(|e| format!("cannot read {} to create backup: {e}", path.display()))?;
+
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            let orig_mode = fs::metadata(path)
+                .map(|m| m.permissions().mode() & 0o777)
+                .unwrap_or(if sensitive { 0o600 } else { 0o644 });
+            if sensitive { 0o600 } else { orig_mode | 0o200 }
+        };
+        #[cfg(not(unix))]
+        let _ = sensitive;
+
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config");
+        let ts = utc_backup_timestamp();
+
+        let mut attempt = 0u32;
+        loop {
+            let candidate_name = if attempt == 0 {
+                format!("{file_name}.donsetch-backup-{ts}")
+            } else {
+                format!("{file_name}.donsetch-backup-{ts}-{}", attempt + 1)
+            };
+            let backup_path = path.with_file_name(candidate_name);
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(mode);
+            }
+            match opts.open(&backup_path) {
+                Ok(mut f) => {
+                    if let Err(e) = f.write_all(&bytes).and_then(|_| f.flush()) {
+                        let _ = fs::remove_file(&backup_path);
+                        return Err(format!(
+                            "cannot write backup {}: {e} (original left untouched)",
+                            backup_path.display()
+                        ));
+                    }
+                    self.backed_up
+                        .insert(path.to_path_buf(), backup_path.clone());
+                    return Ok(Some(backup_path));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 99 => {
+                    attempt += 1;
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "cannot create backup {}: {e} (original left untouched)",
+                        backup_path.display()
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// Format current UTC wall-clock time as `YYYYMMDD-HHMMSS` without external deps.
+fn utc_backup_timestamp() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let sod = secs % 86_400;
+    let hh = sod / 3600;
+    let mm = (sod % 3600) / 60;
+    let ss = sod % 60;
+    // Howard Hinnant's civil-from-days algorithm (UTC Gregorian calendar).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}{m:02}{d:02}-{hh:02}{mm:02}{ss:02}")
 }
 
 /// Inspect every supported harness for `(env, scope)`.
@@ -669,7 +896,316 @@ fn inspect_registration(id: HarnessId, path: &Path) -> (bool, Option<String>, Op
     }
 }
 
+/// Inspect what connecting `id` would do without modifying any files on disk.
+pub fn plan_connect(
+    env: &EnvPaths,
+    id: HarnessId,
+    scope: Scope,
+    cmd: &McpCommand,
+) -> Result<ConnectPlan, String> {
+    let effective_scope = if id.supports_project_scope() {
+        scope
+    } else {
+        Scope::Global
+    };
+    let config_path = env.config_path(id, effective_scope);
+    let file_exists = config_path.exists();
+
+    if id == HarnessId::Pi {
+        return plan_connect_pi(&config_path, file_exists, effective_scope);
+    }
+
+    let existing = read_existing_or_empty(&config_path)?;
+    let has_comments = matches!(
+        id,
+        HarnessId::OpenCode
+            | HarnessId::OhMyPi
+            | HarnessId::ClaudeCode
+            | HarnessId::ClaudeDesktop
+            | HarnessId::Cursor
+            | HarnessId::McpJson
+    ) && jsonc_has_comments(&existing);
+
+    let (kind, new_entry, full_preview) = match id {
+        HarnessId::Hermes => plan_hermes_connect(&existing, cmd),
+        HarnessId::Codex => plan_codex_connect(&existing, cmd)?,
+        HarnessId::OpenCode => plan_opencode_connect(&existing, cmd)?,
+        HarnessId::OhMyPi => plan_omp_connect(&existing, cmd)?,
+        HarnessId::ClaudeCode => plan_standard_json_connect(&existing, cmd, true)?,
+        HarnessId::ClaudeDesktop | HarnessId::Cursor | HarnessId::McpJson => {
+            plan_standard_json_connect(&existing, cmd, false)?
+        }
+        HarnessId::Pi => unreachable!(),
+    };
+
+    Ok(ConnectPlan {
+        harness: id,
+        slug: id.slug(),
+        name: id.display_name(),
+        format: id.format_label(),
+        scope: effective_scope,
+        config_path,
+        file_exists,
+        has_jsonc_comments: has_comments,
+        kind,
+        new_entry,
+        full_preview,
+    })
+}
+
+/// Inspect what removing DonSeTch from `id` would do without modifying disk.
+pub fn plan_disconnect(
+    env: &EnvPaths,
+    id: HarnessId,
+    scope: Scope,
+) -> Result<DisconnectPlan, String> {
+    let effective_scope = if id.supports_project_scope() {
+        scope
+    } else {
+        Scope::Global
+    };
+    let config_path = env.config_path(id, effective_scope);
+    let file_exists = config_path.exists();
+
+    if !file_exists {
+        return Ok(DisconnectPlan {
+            harness: id,
+            slug: id.slug(),
+            name: id.display_name(),
+            format: id.format_label(),
+            scope: effective_scope,
+            config_path,
+            file_exists: false,
+            present: false,
+            has_jsonc_comments: false,
+            current_entry: None,
+            notes: Vec::new(),
+            full_preview: None,
+        });
+    }
+
+    let existing = read_existing_or_empty(&config_path)?;
+    if id == HarnessId::Pi {
+        return plan_disconnect_pi(&config_path, effective_scope, &existing);
+    }
+
+    let has_comments = matches!(
+        id,
+        HarnessId::OpenCode
+            | HarnessId::OhMyPi
+            | HarnessId::ClaudeCode
+            | HarnessId::ClaudeDesktop
+            | HarnessId::Cursor
+            | HarnessId::McpJson
+    ) && jsonc_has_comments(&existing);
+
+    let (present, current_entry, notes, full_preview) = match id {
+        HarnessId::Hermes => {
+            let (updated, removed) = remove_hermes_yaml(&existing);
+            if !removed {
+                (false, None, Vec::new(), None)
+            } else {
+                let (raw, entry_notes) = extract_hermes_donsetch_summary(&existing);
+                (true, raw, entry_notes, Some(updated))
+            }
+        }
+        HarnessId::Codex => {
+            let (updated, removed) = remove_codex_toml(&existing)?;
+            if !removed {
+                (false, None, Vec::new(), None)
+            } else {
+                let (raw, entry_notes) = extract_codex_donsetch_summary(&existing);
+                (true, raw, entry_notes, Some(updated))
+            }
+        }
+        HarnessId::OpenCode => {
+            let root = parse_json_object(&existing, &config_path)?;
+            let existing_val = root
+                .get("mcp")
+                .and_then(Value::as_object)
+                .and_then(|m| {
+                    m.get("servers")
+                        .and_then(Value::as_object)
+                        .and_then(|s| s.get("donsetch"))
+                        .or_else(|| m.get("donsetch"))
+                })
+                .cloned();
+            let (updated, removed) = remove_opencode_json(&existing)?;
+            if !removed {
+                (false, None, Vec::new(), None)
+            } else {
+                let raw = existing_val
+                    .as_ref()
+                    .and_then(|v| serde_json::to_string_pretty(v).ok());
+                let entry_notes = existing_val
+                    .as_ref()
+                    .map(|v| summarize_entry_customizations(v, true))
+                    .unwrap_or_default();
+                (true, raw, entry_notes, Some(updated))
+            }
+        }
+        HarnessId::OhMyPi
+        | HarnessId::ClaudeCode
+        | HarnessId::ClaudeDesktop
+        | HarnessId::Cursor
+        | HarnessId::McpJson => {
+            let root = parse_json_object(&existing, &config_path)?;
+            let existing_val = root
+                .get("mcpServers")
+                .and_then(Value::as_object)
+                .and_then(|s| s.get("donsetch"))
+                .cloned();
+            let (updated, removed) = remove_standard_mcp_json(&existing)?;
+            if !removed {
+                (false, None, Vec::new(), None)
+            } else {
+                let raw = existing_val
+                    .as_ref()
+                    .and_then(|v| serde_json::to_string_pretty(v).ok());
+                let entry_notes = existing_val
+                    .as_ref()
+                    .map(|v| summarize_entry_customizations(v, false))
+                    .unwrap_or_default();
+                (true, raw, entry_notes, Some(updated))
+            }
+        }
+        HarnessId::Pi => unreachable!(),
+    };
+
+    Ok(DisconnectPlan {
+        harness: id,
+        slug: id.slug(),
+        name: id.display_name(),
+        format: id.format_label(),
+        scope: effective_scope,
+        config_path,
+        file_exists: true,
+        present,
+        has_jsonc_comments: has_comments,
+        current_entry,
+        notes,
+        full_preview,
+    })
+}
+
+/// Connect (install or update) DonSeTch in the chosen harness config with
+/// replace-guard and session backup support.
+///
+/// - Identical existing entry -> `ConnectResult::Applied` with `action: "unchanged"`
+///   (no backup, no write).
+/// - Differing existing entry when `!replace && !dry_run` -> `ConnectResult::Conflict(plan)`
+///   (file left untouched, no backup, no write).
+/// - New entry, or differing entry with `replace: true` -> backs up existing file
+///   (once per session) and writes atomically.
+pub fn connect_with_options(
+    env: &EnvPaths,
+    id: HarnessId,
+    scope: Scope,
+    cmd: &McpCommand,
+    dry_run: bool,
+    replace: bool,
+    backups: &mut BackupSession,
+) -> Result<ConnectResult, String> {
+    let plan = plan_connect(env, id, scope, cmd)?;
+
+    if matches!(plan.kind, PlanKind::Unchanged) {
+        return Ok(ConnectResult::Applied(ActionOutcome {
+            harness: id,
+            action: "unchanged",
+            config_path: plan.config_path.clone(),
+            backup_path: None,
+            summary: format!(
+                "{} is already up to date ({}) — no changes written",
+                id.display_name(),
+                plan.config_path.display()
+            ),
+            restart_hint: id.restart_hint(),
+            dry_run,
+            preview: None,
+        }));
+    }
+
+    if dry_run {
+        let action_word = match &plan.kind {
+            PlanKind::Add => "add",
+            PlanKind::Replace(_) => "replace",
+            PlanKind::Unchanged => "keep",
+        };
+        return Ok(ConnectResult::Applied(ActionOutcome {
+            harness: id,
+            action: "preview",
+            config_path: plan.config_path,
+            backup_path: None,
+            summary: format!(
+                "Dry run — would {action_word} DonSeTch in {} (no files written)",
+                id.display_name()
+            ),
+            restart_hint: id.restart_hint(),
+            dry_run: true,
+            preview: Some(plan.full_preview),
+        }));
+    }
+
+    if matches!(plan.kind, PlanKind::Replace(_)) && !replace {
+        return Ok(ConnectResult::Conflict(plan));
+    }
+
+    apply_connect_plan(env, &plan, backups).map(ConnectResult::Applied)
+}
+
+/// Apply an already-inspected [`ConnectPlan`] (used after TUI confirmation or
+/// when `--replace` is granted). Always backs up an existing file first.
+pub fn apply_connect_plan(
+    env: &EnvPaths,
+    plan: &ConnectPlan,
+    backups: &mut BackupSession,
+) -> Result<ActionOutcome, String> {
+    if matches!(plan.kind, PlanKind::Unchanged) {
+        return Ok(ActionOutcome {
+            harness: plan.harness,
+            action: "unchanged",
+            config_path: plan.config_path.clone(),
+            backup_path: None,
+            summary: format!(
+                "{} is already up to date ({}) — no changes written",
+                plan.name,
+                plan.config_path.display()
+            ),
+            restart_hint: plan.harness.restart_hint(),
+            dry_run: false,
+            preview: None,
+        });
+    }
+
+    if plan.harness == HarnessId::Pi {
+        return apply_connect_pi(env, plan, backups);
+    }
+
+    let sensitive = matches!(plan.harness, HarnessId::ClaudeCode | HarnessId::Codex);
+    let backup_path = backups.ensure_backup(&plan.config_path, sensitive)?;
+    atomic_write_config(&plan.config_path, &plan.full_preview, sensitive)?;
+
+    let action = match plan.kind {
+        PlanKind::Replace(_) => "replaced",
+        PlanKind::Add if plan.file_exists => "updated",
+        PlanKind::Add => "connected",
+        PlanKind::Unchanged => "unchanged",
+    };
+    Ok(ActionOutcome {
+        harness: plan.harness,
+        action,
+        config_path: plan.config_path.clone(),
+        backup_path,
+        summary: format!("Configured {} at {}", plan.name, plan.config_path.display()),
+        restart_hint: plan.harness.restart_hint(),
+        dry_run: false,
+        preview: None,
+    })
+}
+
 /// Connect (install or update) DonSeTch in the chosen harness config.
+/// Refuses to overwrite a differing existing entry unless `replace` is requested
+/// via [`connect_with_options`].
 pub fn connect(
     env: &EnvPaths,
     id: HarnessId,
@@ -677,55 +1213,104 @@ pub fn connect(
     cmd: &McpCommand,
     dry_run: bool,
 ) -> Result<ActionOutcome, String> {
-    let effective_scope = if id.supports_project_scope() {
-        scope
-    } else {
-        Scope::Global
-    };
-    let config_path = env.config_path(id, effective_scope);
-
-    if id == HarnessId::Pi {
-        return connect_pi(env, &config_path, dry_run);
+    let mut backups = BackupSession::new();
+    match connect_with_options(env, id, scope, cmd, dry_run, false, &mut backups)? {
+        ConnectResult::Applied(out) => Ok(out),
+        ConnectResult::Conflict(plan) => Err(format!(
+            "{} already has a different `donsetch` entry at {}; pass --replace to overwrite",
+            plan.name,
+            plan.config_path.display()
+        )),
     }
+}
 
-    let existing = read_existing_or_empty(&config_path)?;
-    let updated = match id {
-        HarnessId::Hermes => upsert_hermes_yaml(&existing, cmd),
-        HarnessId::Codex => upsert_codex_toml(&existing, cmd)?,
-        HarnessId::OpenCode => upsert_opencode_json(&existing, cmd, detect_opencode_v2(&existing))?,
-        HarnessId::OhMyPi => upsert_omp_json(&existing, cmd)?,
-        HarnessId::ClaudeCode => upsert_standard_mcp_json(&existing, cmd, true)?,
-        HarnessId::ClaudeDesktop | HarnessId::Cursor | HarnessId::McpJson => {
-            upsert_standard_mcp_json(&existing, cmd, false)?
-        }
-        HarnessId::Pi => unreachable!(),
-    };
+/// Remove DonSeTch from the chosen harness config with session backup support.
+pub fn disconnect_with_options(
+    env: &EnvPaths,
+    id: HarnessId,
+    scope: Scope,
+    dry_run: bool,
+    backups: &mut BackupSession,
+) -> Result<ActionOutcome, String> {
+    let plan = plan_disconnect(env, id, scope)?;
+    if !plan.present {
+        let summary = if !plan.file_exists {
+            format!(
+                "{} has no config file at {}",
+                id.display_name(),
+                plan.config_path.display()
+            )
+        } else {
+            format!("DonSeTch was not registered in {}", id.display_name())
+        };
+        return Ok(ActionOutcome {
+            harness: id,
+            action: "unchanged",
+            config_path: plan.config_path,
+            backup_path: None,
+            summary,
+            restart_hint: id.restart_hint(),
+            dry_run,
+            preview: None,
+        });
+    }
 
     if dry_run {
         return Ok(ActionOutcome {
             harness: id,
-            action: "preview",
-            config_path,
-            summary: format!("Dry run — no files written for {}", id.display_name()),
+            action: "preview-remove",
+            config_path: plan.config_path,
+            backup_path: None,
+            summary: format!("Dry run — would remove DonSeTch from {}", id.display_name()),
             restart_hint: id.restart_hint(),
             dry_run: true,
-            preview: Some(updated),
+            preview: plan.full_preview,
         });
     }
 
-    let sensitive = matches!(id, HarnessId::ClaudeCode | HarnessId::Codex);
-    atomic_write_config(&config_path, &updated, sensitive)?;
-    let existed = !existing.trim().is_empty();
+    apply_disconnect_plan(&plan, backups)
+}
+
+/// Apply an already-inspected [`DisconnectPlan`]. Always backs up the existing file first.
+pub fn apply_disconnect_plan(
+    plan: &DisconnectPlan,
+    backups: &mut BackupSession,
+) -> Result<ActionOutcome, String> {
+    if !plan.present {
+        return Ok(ActionOutcome {
+            harness: plan.harness,
+            action: "unchanged",
+            config_path: plan.config_path.clone(),
+            backup_path: None,
+            summary: format!("DonSeTch was not registered in {}", plan.name),
+            restart_hint: plan.harness.restart_hint(),
+            dry_run: false,
+            preview: None,
+        });
+    }
+
+    if plan.harness == HarnessId::Pi {
+        return apply_disconnect_pi(plan, backups);
+    }
+
+    let updated = plan
+        .full_preview
+        .as_deref()
+        .ok_or_else(|| format!("missing removal preview for {}", plan.name))?;
+    let sensitive = matches!(plan.harness, HarnessId::ClaudeCode | HarnessId::Codex);
+    let backup_path = backups.ensure_backup(&plan.config_path, sensitive)?;
+    atomic_write_config(&plan.config_path, updated, sensitive)?;
     Ok(ActionOutcome {
-        harness: id,
-        action: if existed { "updated" } else { "connected" },
-        config_path: config_path.clone(),
+        harness: plan.harness,
+        action: "removed",
+        config_path: plan.config_path.clone(),
+        backup_path,
         summary: format!(
-            "Configured {} at {}",
-            id.display_name(),
-            config_path.display()
+            "Removed DonSeTch from {} ({})",
+            plan.name,
+            plan.config_path.display()
         ),
-        restart_hint: id.restart_hint(),
+        restart_hint: plan.harness.restart_hint(),
         dry_run: false,
         preview: None,
     })
@@ -738,85 +1323,8 @@ pub fn disconnect(
     scope: Scope,
     dry_run: bool,
 ) -> Result<ActionOutcome, String> {
-    let effective_scope = if id.supports_project_scope() {
-        scope
-    } else {
-        Scope::Global
-    };
-    let config_path = env.config_path(id, effective_scope);
-
-    if id == HarnessId::Pi {
-        return disconnect_pi(&config_path, dry_run);
-    }
-
-    if !config_path.exists() {
-        return Ok(ActionOutcome {
-            harness: id,
-            action: "unchanged",
-            config_path: config_path.clone(),
-            summary: format!(
-                "{} has no config file at {}",
-                id.display_name(),
-                config_path.display()
-            ),
-            restart_hint: id.restart_hint(),
-            dry_run,
-            preview: None,
-        });
-    }
-
-    let existing = read_existing_or_empty(&config_path)?;
-    let (updated, removed) = match id {
-        HarnessId::Hermes => remove_hermes_yaml(&existing),
-        HarnessId::Codex => remove_codex_toml(&existing)?,
-        HarnessId::OpenCode => remove_opencode_json(&existing)?,
-        HarnessId::OhMyPi
-        | HarnessId::ClaudeCode
-        | HarnessId::ClaudeDesktop
-        | HarnessId::Cursor
-        | HarnessId::McpJson => remove_standard_mcp_json(&existing)?,
-        HarnessId::Pi => unreachable!(),
-    };
-
-    if !removed {
-        return Ok(ActionOutcome {
-            harness: id,
-            action: "unchanged",
-            config_path,
-            summary: format!("DonSeTch was not registered in {}", id.display_name()),
-            restart_hint: id.restart_hint(),
-            dry_run,
-            preview: None,
-        });
-    }
-
-    if dry_run {
-        return Ok(ActionOutcome {
-            harness: id,
-            action: "preview-remove",
-            config_path,
-            summary: format!("Dry run — would remove DonSeTch from {}", id.display_name()),
-            restart_hint: id.restart_hint(),
-            dry_run: true,
-            preview: Some(updated),
-        });
-    }
-
-    let sensitive = matches!(id, HarnessId::ClaudeCode | HarnessId::Codex);
-    atomic_write_config(&config_path, &updated, sensitive)?;
-    Ok(ActionOutcome {
-        harness: id,
-        action: "removed",
-        config_path: config_path.clone(),
-        summary: format!(
-            "Removed DonSeTch from {} ({})",
-            id.display_name(),
-            config_path.display()
-        ),
-        restart_hint: id.restart_hint(),
-        dry_run: false,
-        preview: None,
-    })
+    let mut backups = BackupSession::new();
+    disconnect_with_options(env, id, scope, dry_run, &mut backups)
 }
 
 /// Generate a clean manual copy-paste snippet for a harness.
@@ -897,47 +1405,13 @@ pub fn manual_snippet(id: HarnessId, cmd: &McpCommand, existing_hint: Option<&st
 
 // ── Pi native extension ──────────────────────────────────────────────────────
 
-fn connect_pi(
-    env: &EnvPaths,
+fn plan_connect_pi(
     settings_path: &Path,
-    dry_run: bool,
-) -> Result<ActionOutcome, String> {
-    if dry_run {
-        return Ok(ActionOutcome {
-            harness: HarnessId::Pi,
-            action: "preview",
-            config_path: settings_path.to_path_buf(),
-            summary: "Dry run — would install native Pi extension `npm:donsetch`".to_string(),
-            restart_hint: HarnessId::Pi.restart_hint(),
-            dry_run: true,
-            preview: Some("pi install npm:donsetch".to_string()),
-        });
-    }
-
-    // Only invoke the global `pi` CLI when targeting the user's real home dir
-    // (isolated temp EnvPaths in tests edit `settings.json` directly).
-    let real_pi_dir = EnvPaths::detect().pi_agent_dir;
-    if env.pi_agent_dir == real_pi_dir && command_on_path("pi") {
-        let output = Command::new("pi")
-            .args(["install", "npm:donsetch"])
-            .output();
-        if let Ok(out) = output
-            && out.status.success()
-        {
-            return Ok(ActionOutcome {
-                harness: HarnessId::Pi,
-                action: "connected",
-                config_path: settings_path.to_path_buf(),
-                summary: "Installed native Pi extension via `pi install npm:donsetch`".to_string(),
-                restart_hint: HarnessId::Pi.restart_hint(),
-                dry_run: false,
-                preview: None,
-            });
-        }
-    }
-
-    // Fallback / offline path: register `npm:donsetch` cleanly in `settings.json`.
+    file_exists: bool,
+    scope: Scope,
+) -> Result<ConnectPlan, String> {
     let existing = read_existing_or_empty(settings_path)?;
+    let has_comments = jsonc_has_comments(&existing);
     let mut root = parse_json_object(&existing, settings_path)?;
     let packages = root
         .entry("packages")
@@ -948,19 +1422,113 @@ fn connect_pi(
             settings_path.display()
         )
     })?;
-    let already = arr.iter().any(is_pi_donsetch_entry);
-    if !already {
-        arr.push(json!("npm:donsetch"));
+
+    let matching: Vec<Value> = arr
+        .iter()
+        .filter(|v| is_pi_donsetch_entry(v))
+        .cloned()
+        .collect();
+    let desired = json!("npm:donsetch");
+    let kind = if matching.is_empty() {
+        arr.push(desired.clone());
+        PlanKind::Add
+    } else if matching.len() == 1 && matching[0] == desired {
+        PlanKind::Unchanged
+    } else {
+        let mut dropped = Vec::new();
+        for m in &matching {
+            if let Value::String(s) = m {
+                dropped.push(format!("package specifier: {s} -> npm:donsetch"));
+            } else if let Value::Object(obj) = m {
+                let extra: Vec<String> = obj
+                    .keys()
+                    .filter(|k| k.as_str() != "source" && k.as_str() != "package")
+                    .cloned()
+                    .collect();
+                if extra.is_empty() {
+                    dropped.push("object package entry replaced with \"npm:donsetch\"".into());
+                } else {
+                    dropped.push(format!("dropped package options: {}", extra.join(", ")));
+                }
+            }
+        }
+        let current_entry = if matching.len() == 1 {
+            serde_json::to_string_pretty(&matching[0]).unwrap_or_default()
+        } else {
+            serde_json::to_string_pretty(&Value::Array(matching)).unwrap_or_default()
+        };
+        arr.retain(|v| !is_pi_donsetch_entry(v));
+        arr.push(desired.clone());
+        PlanKind::Replace(EntryDiff {
+            binary_change: None,
+            dropped,
+            current_entry,
+            new_entry: "\"npm:donsetch\"".to_string(),
+        })
+    };
+
+    let full_preview = format_pretty_json(Value::Object(root))?;
+    Ok(ConnectPlan {
+        harness: HarnessId::Pi,
+        slug: HarnessId::Pi.slug(),
+        name: HarnessId::Pi.display_name(),
+        format: HarnessId::Pi.format_label(),
+        scope,
+        config_path: settings_path.to_path_buf(),
+        file_exists,
+        has_jsonc_comments: has_comments,
+        kind,
+        new_entry: "\"npm:donsetch\"  (or `pi install npm:donsetch`)".to_string(),
+        full_preview,
+    })
+}
+
+fn apply_connect_pi(
+    env: &EnvPaths,
+    plan: &ConnectPlan,
+    backups: &mut BackupSession,
+) -> Result<ActionOutcome, String> {
+    let settings_path = &plan.config_path;
+    let backup_path = backups.ensure_backup(settings_path, false)?;
+
+    // Only invoke the global `pi` CLI when targeting the user's real home dir
+    // (isolated temp EnvPaths in tests edit `settings.json` directly) and when
+    // adding fresh (replacing a customized entry edits settings.json directly).
+    let real_pi_dir = EnvPaths::detect().pi_agent_dir;
+    if matches!(plan.kind, PlanKind::Add)
+        && env.pi_agent_dir == real_pi_dir
+        && command_on_path("pi")
+    {
+        let output = Command::new("pi")
+            .args(["install", "npm:donsetch"])
+            .output();
+        if let Ok(out) = output
+            && out.status.success()
+        {
+            return Ok(ActionOutcome {
+                harness: HarnessId::Pi,
+                action: "connected",
+                config_path: settings_path.clone(),
+                backup_path,
+                summary: "Installed native Pi extension via `pi install npm:donsetch`".to_string(),
+                restart_hint: HarnessId::Pi.restart_hint(),
+                dry_run: false,
+                preview: None,
+            });
+        }
     }
-    let updated = format!(
-        "{}\n",
-        serde_json::to_string_pretty(&Value::Object(root)).map_err(|e| e.to_string())?
-    );
-    atomic_write_config(settings_path, &updated, false)?;
+
+    atomic_write_config(settings_path, &plan.full_preview, false)?;
+    let action = match plan.kind {
+        PlanKind::Replace(_) => "replaced",
+        PlanKind::Add if plan.file_exists => "updated",
+        _ => "connected",
+    };
     Ok(ActionOutcome {
         harness: HarnessId::Pi,
-        action: if already { "updated" } else { "connected" },
-        config_path: settings_path.to_path_buf(),
+        action,
+        config_path: settings_path.clone(),
+        backup_path,
         summary: format!("Registered `npm:donsetch` in {}", settings_path.display()),
         restart_hint: HarnessId::Pi.restart_hint(),
         dry_run: false,
@@ -968,18 +1536,69 @@ fn connect_pi(
     })
 }
 
-fn disconnect_pi(settings_path: &Path, dry_run: bool) -> Result<ActionOutcome, String> {
-    if dry_run {
-        return Ok(ActionOutcome {
+fn plan_disconnect_pi(
+    settings_path: &Path,
+    scope: Scope,
+    existing: &str,
+) -> Result<DisconnectPlan, String> {
+    let has_comments = jsonc_has_comments(existing);
+    let mut root = parse_json_object(existing, settings_path)?;
+    let mut removed_entries: Vec<Value> = Vec::new();
+    if let Some(arr) = root.get_mut("packages").and_then(Value::as_array_mut) {
+        let mut kept = Vec::with_capacity(arr.len());
+        for v in arr.drain(..) {
+            if is_pi_donsetch_entry(&v) {
+                removed_entries.push(v);
+            } else {
+                kept.push(v);
+            }
+        }
+        *arr = kept;
+    }
+    if removed_entries.is_empty() {
+        return Ok(DisconnectPlan {
             harness: HarnessId::Pi,
-            action: "preview-remove",
+            slug: HarnessId::Pi.slug(),
+            name: HarnessId::Pi.display_name(),
+            format: HarnessId::Pi.format_label(),
+            scope,
             config_path: settings_path.to_path_buf(),
-            summary: "Dry run — would remove `npm:donsetch` from Pi".to_string(),
-            restart_hint: HarnessId::Pi.restart_hint(),
-            dry_run: true,
-            preview: Some("pi remove npm:donsetch".to_string()),
+            file_exists: true,
+            present: false,
+            has_jsonc_comments: has_comments,
+            current_entry: None,
+            notes: Vec::new(),
+            full_preview: None,
         });
     }
+    let current_entry = if removed_entries.len() == 1 {
+        serde_json::to_string_pretty(&removed_entries[0]).ok()
+    } else {
+        serde_json::to_string_pretty(&Value::Array(removed_entries)).ok()
+    };
+    let updated = format_pretty_json(Value::Object(root))?;
+    Ok(DisconnectPlan {
+        harness: HarnessId::Pi,
+        slug: HarnessId::Pi.slug(),
+        name: HarnessId::Pi.display_name(),
+        format: HarnessId::Pi.format_label(),
+        scope,
+        config_path: settings_path.to_path_buf(),
+        file_exists: true,
+        present: true,
+        has_jsonc_comments: has_comments,
+        current_entry,
+        notes: Vec::new(),
+        full_preview: Some(updated),
+    })
+}
+
+fn apply_disconnect_pi(
+    plan: &DisconnectPlan,
+    backups: &mut BackupSession,
+) -> Result<ActionOutcome, String> {
+    let settings_path = &plan.config_path;
+    let backup_path = backups.ensure_backup(settings_path, false)?;
 
     let real_pi_dir = EnvPaths::detect().pi_agent_dir;
     if settings_path.parent() == Some(real_pi_dir.as_path()) && command_on_path("pi") {
@@ -990,7 +1609,8 @@ fn disconnect_pi(settings_path: &Path, dry_run: bool) -> Result<ActionOutcome, S
             return Ok(ActionOutcome {
                 harness: HarnessId::Pi,
                 action: "removed",
-                config_path: settings_path.to_path_buf(),
+                config_path: settings_path.clone(),
+                backup_path,
                 summary: "Removed native Pi extension via `pi remove npm:donsetch`".to_string(),
                 restart_hint: HarnessId::Pi.restart_hint(),
                 dry_run: false,
@@ -999,51 +1619,334 @@ fn disconnect_pi(settings_path: &Path, dry_run: bool) -> Result<ActionOutcome, S
         }
     }
 
-    if !settings_path.exists() {
-        return Ok(ActionOutcome {
-            harness: HarnessId::Pi,
-            action: "unchanged",
-            config_path: settings_path.to_path_buf(),
-            summary: "DonSeTch was not registered in Pi".to_string(),
-            restart_hint: HarnessId::Pi.restart_hint(),
-            dry_run: false,
-            preview: None,
-        });
-    }
-
-    let existing = read_existing_or_empty(settings_path)?;
-    let mut root = parse_json_object(&existing, settings_path)?;
-    let mut removed = false;
-    if let Some(arr) = root.get_mut("packages").and_then(Value::as_array_mut) {
-        let before = arr.len();
-        arr.retain(|v| !is_pi_donsetch_entry(v));
-        removed = arr.len() != before;
-    }
-    if !removed {
-        return Ok(ActionOutcome {
-            harness: HarnessId::Pi,
-            action: "unchanged",
-            config_path: settings_path.to_path_buf(),
-            summary: "DonSeTch was not registered in Pi".to_string(),
-            restart_hint: HarnessId::Pi.restart_hint(),
-            dry_run: false,
-            preview: None,
-        });
-    }
-    let updated = format!(
-        "{}\n",
-        serde_json::to_string_pretty(&Value::Object(root)).map_err(|e| e.to_string())?
-    );
-    atomic_write_config(settings_path, &updated, false)?;
+    let updated = plan
+        .full_preview
+        .as_deref()
+        .ok_or_else(|| "missing removal preview for Pi".to_string())?;
+    atomic_write_config(settings_path, updated, false)?;
     Ok(ActionOutcome {
         harness: HarnessId::Pi,
         action: "removed",
-        config_path: settings_path.to_path_buf(),
+        config_path: settings_path.clone(),
+        backup_path,
         summary: format!("Removed `npm:donsetch` from {}", settings_path.display()),
         restart_hint: HarnessId::Pi.restart_hint(),
         dry_run: false,
         preview: None,
     })
+}
+
+// ── Per-format planning & entry diff helpers ─────────────────────────────────
+
+fn json_entries_equivalent(existing: &Value, desired: &Value) -> bool {
+    if existing == desired {
+        return true;
+    }
+    // Treat an empty `"env": {}` or `"environment": {}` object (as written by
+    // `claude mcp add`) as equivalent to omitting it when every other field matches.
+    if let (Value::Object(ex), Value::Object(des)) = (existing, desired) {
+        let mut normalized = ex.clone();
+        for env_key in ["env", "environment"] {
+            if !des.contains_key(env_key)
+                && normalized
+                    .get(env_key)
+                    .and_then(Value::as_object)
+                    .is_some_and(Map::is_empty)
+            {
+                normalized.remove(env_key);
+            }
+        }
+        return normalized == *des;
+    }
+    false
+}
+
+fn short_json_value(v: &Value) -> String {
+    let raw = serde_json::to_string(v).unwrap_or_else(|_| "...".into());
+    if raw.len() > 72 {
+        let mut cut = 69;
+        while cut > 0 && !raw.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        format!("{}...", &raw[..cut])
+    } else {
+        raw
+    }
+}
+
+fn extract_prog_and_args(entry: &Value, opencode_array_cmd: bool) -> (Option<String>, Vec<String>) {
+    if opencode_array_cmd {
+        if let Some(arr) = entry.get("command").and_then(Value::as_array) {
+            let strs: Vec<String> = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect();
+            if let Some((first, rest)) = strs.split_first() {
+                return (Some(first.clone()), rest.to_vec());
+            }
+        }
+        return (None, Vec::new());
+    }
+    let prog = entry
+        .get("command")
+        .and_then(Value::as_str)
+        .map(String::from);
+    let args = entry
+        .get("args")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    (prog, args)
+}
+
+fn diff_json_entries(existing: &Value, desired: &Value, opencode_array_cmd: bool) -> EntryDiff {
+    let (old_prog, old_args) = extract_prog_and_args(existing, opencode_array_cmd);
+    let (new_prog, new_args) = extract_prog_and_args(desired, opencode_array_cmd);
+
+    let mut binary_change = None;
+    if let (Some(op), Some(np)) = (&old_prog, &new_prog) {
+        if op != np {
+            binary_change = Some((op.clone(), np.clone()));
+        }
+    } else if let (Some(url), Some(np)) = (
+        existing.get("url").and_then(Value::as_str),
+        new_prog.as_ref(),
+    ) {
+        binary_change = Some((format!("url:{url}"), np.clone()));
+    }
+
+    let mut dropped = Vec::new();
+    if old_args != new_args {
+        dropped.push(format!("args: {old_args:?} -> {new_args:?}"));
+    }
+
+    if let (Value::Object(ex), Value::Object(des)) = (existing, desired) {
+        for env_key in ["env", "environment"] {
+            if let Some(ev) = ex.get(env_key) {
+                if let Some(obj) = ev.as_object() {
+                    if !obj.is_empty() {
+                        let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+                        keys.sort_unstable();
+                        dropped.push(format!("{env_key}: {}", keys.join(", ")));
+                    }
+                } else {
+                    dropped.push(format!("{env_key}: {}", short_json_value(ev)));
+                }
+            }
+        }
+
+        let mut other_keys: Vec<&String> = ex.keys().collect();
+        other_keys.sort();
+        for k in other_keys {
+            if matches!(k.as_str(), "command" | "args" | "env" | "environment") {
+                continue;
+            }
+            let old_v = &ex[k];
+            match des.get(k) {
+                None => dropped.push(format!("dropped key: {k} ({})", short_json_value(old_v))),
+                Some(new_v) if new_v != old_v => dropped.push(format!(
+                    "{k}: {} -> {}",
+                    short_json_value(old_v),
+                    short_json_value(new_v)
+                )),
+                _ => {}
+            }
+        }
+
+        if dropped.is_empty() && binary_change.is_none() {
+            let mut added_keys: Vec<&String> = des.keys().collect();
+            added_keys.sort();
+            for k in added_keys {
+                if !ex.contains_key(k) {
+                    dropped.push(format!("adds key: {k} ({})", short_json_value(&des[k])));
+                }
+            }
+        }
+    }
+
+    EntryDiff {
+        binary_change,
+        dropped,
+        current_entry: serde_json::to_string_pretty(existing).unwrap_or_default(),
+        new_entry: serde_json::to_string_pretty(desired).unwrap_or_default(),
+    }
+}
+
+fn summarize_entry_customizations(existing: &Value, opencode_array_cmd: bool) -> Vec<String> {
+    let mut notes = Vec::new();
+    let (prog, _) = extract_prog_and_args(existing, opencode_array_cmd);
+    if let Some(p) = prog {
+        notes.push(format!("command: {p}"));
+    } else if let Some(u) = existing.get("url").and_then(Value::as_str) {
+        notes.push(format!("url: {u}"));
+    }
+    if let Some(obj) = existing.as_object() {
+        for env_key in ["env", "environment"] {
+            if let Some(env_obj) = obj.get(env_key).and_then(Value::as_object)
+                && !env_obj.is_empty()
+            {
+                let mut keys: Vec<&str> = env_obj.keys().map(String::as_str).collect();
+                keys.sort_unstable();
+                notes.push(format!("{env_key}: {}", keys.join(", ")));
+            }
+        }
+    }
+    notes
+}
+
+fn plan_standard_json_connect(
+    existing: &str,
+    cmd: &McpCommand,
+    include_stdio_type: bool,
+) -> Result<(PlanKind, String, String), String> {
+    let root = parse_json_object(existing, Path::new("mcp config"))?;
+    let mut desired_map = Map::new();
+    if include_stdio_type {
+        desired_map.insert("type".to_string(), json!("stdio"));
+    }
+    desired_map.insert("command".to_string(), json!(cmd.program));
+    desired_map.insert("args".to_string(), json!(cmd.args));
+    let desired = Value::Object(desired_map);
+    let new_entry = serde_json::to_string_pretty(&desired).unwrap_or_default();
+
+    let existing_entry = root
+        .get("mcpServers")
+        .and_then(Value::as_object)
+        .and_then(|s| s.get("donsetch"));
+
+    let kind = match existing_entry {
+        None => PlanKind::Add,
+        Some(old) if json_entries_equivalent(old, &desired) => PlanKind::Unchanged,
+        Some(old) => PlanKind::Replace(diff_json_entries(old, &desired, false)),
+    };
+
+    let full_preview = if matches!(kind, PlanKind::Unchanged) {
+        existing.to_string()
+    } else {
+        upsert_standard_mcp_json(existing, cmd, include_stdio_type)?
+    };
+    Ok((kind, new_entry, full_preview))
+}
+
+fn plan_omp_connect(
+    existing: &str,
+    cmd: &McpCommand,
+) -> Result<(PlanKind, String, String), String> {
+    let root = parse_json_object(existing, Path::new("mcp.json"))?;
+    let desired = json!({
+        "command": cmd.program,
+        "args": cmd.args,
+        "enabled": true,
+        "timeout": 300000
+    });
+    let new_entry = serde_json::to_string_pretty(&desired).unwrap_or_default();
+    let existing_entry = root
+        .get("mcpServers")
+        .and_then(Value::as_object)
+        .and_then(|s| s.get("donsetch"));
+    let is_disabled = root
+        .get("disabledServers")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("donsetch")));
+
+    let kind = match existing_entry {
+        None => PlanKind::Add,
+        Some(old) if json_entries_equivalent(old, &desired) && !is_disabled => PlanKind::Unchanged,
+        Some(old) => {
+            let mut diff = diff_json_entries(old, &desired, false);
+            if is_disabled {
+                diff.dropped
+                    .push("re-enable: removes \"donsetch\" from disabledServers".to_string());
+            }
+            PlanKind::Replace(diff)
+        }
+    };
+
+    let full_preview = if matches!(kind, PlanKind::Unchanged) {
+        existing.to_string()
+    } else {
+        upsert_omp_json(existing, cmd)?
+    };
+    Ok((kind, new_entry, full_preview))
+}
+
+fn plan_opencode_connect(
+    existing: &str,
+    cmd: &McpCommand,
+) -> Result<(PlanKind, String, String), String> {
+    let root = parse_json_object(existing, Path::new("opencode.json"))?;
+    let use_v2 = detect_opencode_v2(existing);
+    let desired = json!({
+        "type": "local",
+        "command": cmd.full_argv()
+    });
+    let new_entry = serde_json::to_string_pretty(&desired).unwrap_or_default();
+
+    let v2_entry = root
+        .get("mcp")
+        .and_then(Value::as_object)
+        .and_then(|m| m.get("servers"))
+        .and_then(Value::as_object)
+        .and_then(|s| s.get("donsetch"));
+    let v1_entry = root
+        .get("mcp")
+        .and_then(Value::as_object)
+        .and_then(|m| m.get("donsetch"))
+        .filter(|v| v.is_object());
+    let existing_entry = if use_v2 {
+        v2_entry.or(v1_entry)
+    } else {
+        v1_entry.or(v2_entry)
+    };
+
+    let kind = match existing_entry {
+        None => PlanKind::Add,
+        Some(old) if json_entries_equivalent(old, &desired) => PlanKind::Unchanged,
+        Some(old) => PlanKind::Replace(diff_json_entries(old, &desired, true)),
+    };
+
+    let full_preview = if matches!(kind, PlanKind::Unchanged) {
+        existing.to_string()
+    } else {
+        upsert_opencode_json(existing, cmd, use_v2)?
+    };
+    Ok((kind, new_entry, full_preview))
+}
+
+/// Detect whether raw JSONC text contains `//` or `/*` comments outside strings.
+pub(crate) fn jsonc_has_comments(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    while i < bytes.len() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if bytes[i] == b'\\' {
+                esc = true;
+            } else if bytes[i] == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && (bytes[i + 1] == b'/' || bytes[i + 1] == b'*')
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn is_pi_donsetch_entry(v: &Value) -> bool {
@@ -1299,7 +2202,7 @@ fn parse_json_object(raw: &str, path: &Path) -> Result<Map<String, Value>, Strin
             path.display()
         )),
         Err(e) => Err(format!(
-            "{}: existing file is not valid JSON ({e}); fix it first or paste the manual snippet (`donsetch mcp snippet`)",
+            "{}: existing file is not valid JSON ({e}); fix it first or paste the manual snippet (`donsetch setup snippet`)",
             path.display()
         )),
     }
@@ -1501,11 +2404,335 @@ fn find_yaml_child_block(
                 }
                 end += 1;
             }
+            // Do not swallow trailing blank lines or comments at sibling/top-level
+            // indentation that belong to the next server or top-level section.
+            while end > i + 1 {
+                let prev = lines[end - 1];
+                if prev.trim().is_empty()
+                    || (prev.trim_start().starts_with('#') && yaml_indent(prev) <= ind)
+                {
+                    end -= 1;
+                } else {
+                    break;
+                }
+            }
             return Some((i, end, ind));
         }
         i += 1;
     }
     None
+}
+
+#[derive(Debug, Default)]
+struct ParsedHermesEntry {
+    command: Option<String>,
+    args: Option<Vec<String>>,
+    env_keys: Vec<String>,
+    other_keys: Vec<(String, String)>,
+    has_inner_comments: bool,
+}
+
+fn parse_yaml_inline_list(raw: &str) -> Option<Vec<String>> {
+    let t = raw.trim();
+    let inner = t.strip_prefix('[')?.strip_suffix(']')?.trim();
+    if inner.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut items = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut esc = false;
+    for ch in inner.chars() {
+        if let Some(q) = quote {
+            cur.push(ch);
+            if esc {
+                esc = false;
+            } else if q == '"' && ch == '\\' {
+                esc = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            cur.push(ch);
+        } else if ch == ',' {
+            let tok = cur.trim();
+            if !tok.is_empty() {
+                items.push(yaml_unquote(tok));
+            }
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    let tok = cur.trim();
+    if !tok.is_empty() {
+        items.push(yaml_unquote(tok));
+    }
+    Some(items)
+}
+
+fn strip_yaml_inline_comment(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut esc = false;
+    for i in 0..bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if esc {
+                esc = false;
+            } else if q == b'"' && b == b'\\' {
+                esc = true;
+            } else if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+            return raw[..i].trim_end();
+        }
+    }
+    raw.trim()
+}
+
+fn parse_hermes_entry_lines(block_lines: &[&str], block_indent: usize) -> ParsedHermesEntry {
+    let mut parsed = ParsedHermesEntry::default();
+    let mut i = 1usize; // skip `donsetch:` header
+    let mut child_indent: Option<usize> = None;
+
+    while i < block_lines.len() {
+        let l = block_lines[i];
+        let trimmed = l.trim();
+        if trimmed.is_empty() {
+            i += 1;
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            parsed.has_inner_comments = true;
+            i += 1;
+            continue;
+        }
+        let ind = yaml_indent(l);
+        let key_ind = *child_indent.get_or_insert(ind);
+        if ind > key_ind {
+            i += 1;
+            continue;
+        }
+        let Some((raw_k, raw_v)) = trimmed.split_once(':') else {
+            i += 1;
+            continue;
+        };
+        let key = yaml_unquote(raw_k);
+        let val_no_comment = strip_yaml_inline_comment(raw_v);
+        if raw_v.len() != val_no_comment.len() && raw_v.contains('#') {
+            parsed.has_inner_comments = true;
+        }
+        match key.as_str() {
+            "command" => {
+                parsed.command = Some(yaml_unquote(val_no_comment));
+                i += 1;
+            }
+            "args" => {
+                if let Some(list) = parse_yaml_inline_list(val_no_comment) {
+                    parsed.args = Some(list);
+                    i += 1;
+                } else {
+                    let mut items = Vec::new();
+                    let mut j = i + 1;
+                    while j < block_lines.len() {
+                        let nl = block_lines[j];
+                        let nt = nl.trim();
+                        if nt.is_empty() {
+                            j += 1;
+                            continue;
+                        }
+                        if nt.starts_with('#') {
+                            parsed.has_inner_comments = true;
+                            j += 1;
+                            continue;
+                        }
+                        if yaml_indent(nl) <= ind && !nt.starts_with('-') {
+                            break;
+                        }
+                        if let Some(item) = nt.strip_prefix('-') {
+                            items.push(yaml_unquote(strip_yaml_inline_comment(item)));
+                        } else if yaml_indent(nl) <= ind {
+                            break;
+                        }
+                        j += 1;
+                    }
+                    parsed.args = Some(items);
+                    i = j;
+                }
+            }
+            "env" => {
+                if val_no_comment.starts_with('{') && val_no_comment.ends_with('}') {
+                    let inner = val_no_comment[1..val_no_comment.len() - 1].trim();
+                    for pair in inner.split(',') {
+                        if let Some((ek, _)) = pair.split_once(':') {
+                            let k = yaml_unquote(ek);
+                            if !k.is_empty() {
+                                parsed.env_keys.push(k);
+                            }
+                        }
+                    }
+                    i += 1;
+                } else {
+                    let mut j = i + 1;
+                    while j < block_lines.len() {
+                        let nl = block_lines[j];
+                        let nt = nl.trim();
+                        if nt.is_empty() {
+                            j += 1;
+                            continue;
+                        }
+                        if nt.starts_with('#') {
+                            parsed.has_inner_comments = true;
+                            j += 1;
+                            continue;
+                        }
+                        if yaml_indent(nl) <= ind {
+                            break;
+                        }
+                        if let Some((ek, _)) = nt.split_once(':') {
+                            let k = yaml_unquote(ek);
+                            if !k.is_empty() {
+                                parsed.env_keys.push(k);
+                            }
+                        }
+                        j += 1;
+                    }
+                    i = j;
+                }
+            }
+            other => {
+                let mut j = i + 1;
+                let mut sub_count = 0usize;
+                while j < block_lines.len() {
+                    let nl = block_lines[j];
+                    let nt = nl.trim();
+                    if nt.is_empty() {
+                        j += 1;
+                        continue;
+                    }
+                    if nt.starts_with('#') {
+                        parsed.has_inner_comments = true;
+                        j += 1;
+                        continue;
+                    }
+                    if yaml_indent(nl) <= ind {
+                        break;
+                    }
+                    sub_count += 1;
+                    j += 1;
+                }
+                let val_desc = if !val_no_comment.is_empty() {
+                    val_no_comment.to_string()
+                } else if sub_count > 0 {
+                    format!("{sub_count} nested line(s)")
+                } else {
+                    "block".to_string()
+                };
+                parsed.other_keys.push((other.to_string(), val_desc));
+                i = j;
+            }
+        }
+    }
+    let _ = block_indent;
+    parsed.env_keys.sort();
+    parsed
+}
+
+fn plan_hermes_connect(existing: &str, cmd: &McpCommand) -> (PlanKind, String, String) {
+    let clean = strip_bom(existing);
+    let lines: Vec<&str> = clean.lines().collect();
+    let new_entry_default = render_hermes_donsetch_lines(2, cmd).join("\n");
+
+    let existing_block = find_yaml_block(&lines, "mcp_servers")
+        .and_then(|(ms_s, ms_e)| find_yaml_child_block(&lines, ms_s, ms_e, "donsetch"));
+
+    let Some((d_start, d_end, ind)) = existing_block else {
+        return (
+            PlanKind::Add,
+            new_entry_default,
+            upsert_hermes_yaml(existing, cmd),
+        );
+    };
+
+    let block_slice = &lines[d_start..d_end];
+    let parsed = parse_hermes_entry_lines(block_slice, ind);
+    let new_entry = render_hermes_donsetch_lines(ind, cmd).join("\n");
+
+    let cmd_matches = parsed.command.as_deref() == Some(cmd.program.as_str());
+    let args_matches = parsed.args.as_deref() == Some(cmd.args.as_slice());
+    if cmd_matches
+        && args_matches
+        && parsed.env_keys.is_empty()
+        && parsed.other_keys.is_empty()
+        && !parsed.has_inner_comments
+    {
+        return (PlanKind::Unchanged, new_entry, existing.to_string());
+    }
+
+    let mut binary_change = None;
+    if let Some(old_prog) = &parsed.command {
+        if old_prog != &cmd.program {
+            binary_change = Some((old_prog.clone(), cmd.program.clone()));
+        }
+    } else if let Some((_, url)) = parsed.other_keys.iter().find(|(k, _)| k == "url") {
+        binary_change = Some((format!("url:{url}"), cmd.program.clone()));
+    }
+
+    let mut dropped = Vec::new();
+    if !args_matches {
+        let old_args = parsed.args.unwrap_or_default();
+        dropped.push(format!("args: {old_args:?} -> {:?}", cmd.args));
+    }
+    if !parsed.env_keys.is_empty() {
+        dropped.push(format!("env: {}", parsed.env_keys.join(", ")));
+    }
+    for (k, v) in &parsed.other_keys {
+        dropped.push(format!("dropped key: {k} ({v})"));
+    }
+    if parsed.has_inner_comments {
+        dropped.push("inline comments inside `donsetch:` block".to_string());
+    }
+
+    let diff = EntryDiff {
+        binary_change,
+        dropped,
+        current_entry: block_slice.join("\n"),
+        new_entry: new_entry.clone(),
+    };
+    (
+        PlanKind::Replace(diff),
+        new_entry,
+        upsert_hermes_yaml(existing, cmd),
+    )
+}
+
+fn extract_hermes_donsetch_summary(existing: &str) -> (Option<String>, Vec<String>) {
+    let clean = strip_bom(existing);
+    let lines: Vec<&str> = clean.lines().collect();
+    let Some((d_start, d_end, ind)) = find_yaml_block(&lines, "mcp_servers")
+        .and_then(|(ms_s, ms_e)| find_yaml_child_block(&lines, ms_s, ms_e, "donsetch"))
+    else {
+        return (None, Vec::new());
+    };
+    let slice = &lines[d_start..d_end];
+    let parsed = parse_hermes_entry_lines(slice, ind);
+    let mut notes = Vec::new();
+    if let Some(p) = parsed.command {
+        notes.push(format!("command: {p}"));
+    }
+    if !parsed.env_keys.is_empty() {
+        notes.push(format!("env: {}", parsed.env_keys.join(", ")));
+    }
+    (Some(slice.join("\n")), notes)
 }
 
 fn inspect_hermes_yaml(text: &str) -> (bool, Option<String>, Option<String>) {
@@ -1678,6 +2905,19 @@ fn is_toml_table_header(line: &str) -> Option<&str> {
     None
 }
 
+/// True for any TOML section header (`[table]` or `[[array_of_tables]]`).
+fn is_toml_any_section_header(line: &str) -> bool {
+    let t = line.trim();
+    if t.starts_with("[[") {
+        if let Some(end) = t.find("]]") {
+            let after = t[end + 2..].trim();
+            return after.is_empty() || after.starts_with('#');
+        }
+        return false;
+    }
+    is_toml_table_header(line).is_some()
+}
+
 fn is_codex_donsetch_header(header: &str) -> bool {
     let norm: String = header
         .chars()
@@ -1688,52 +2928,46 @@ fn is_codex_donsetch_header(header: &str) -> bool {
         || norm == "mcp_servers.'donsetch'"
         || norm.starts_with("mcp_servers.donsetch.")
         || norm.starts_with("mcp_servers.\"donsetch\".")
+        || norm.starts_with("mcp_servers.'donsetch'.")
+}
+
+fn is_codex_donsetch_subtable_header(header: &str) -> bool {
+    let norm: String = header
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    norm.starts_with("mcp_servers.donsetch.")
+        || norm.starts_with("mcp_servers.\"donsetch\".")
+        || norm.starts_with("mcp_servers.'donsetch'.")
+}
+
+fn parse_toml_value(text: &str) -> Result<Value, String> {
+    if text.trim().is_empty() {
+        return Ok(Value::Object(Map::new()));
+    }
+    let cfg = ::config::Config::builder()
+        .add_source(::config::File::from_str(text, ::config::FileFormat::Toml))
+        .build()
+        .map_err(|e| e.to_string())?;
+    cfg.try_deserialize::<Value>().map_err(|e| e.to_string())
 }
 
 fn validate_toml_syntax(text: &str) -> Result<(), String> {
-    if text.trim().is_empty() {
-        return Ok(());
-    }
-    ::config::Config::builder()
-        .add_source(::config::File::from_str(text, ::config::FileFormat::Toml))
-        .build()
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+    parse_toml_value(text).map(|_| ())
 }
 
 fn inspect_codex_toml(text: &str) -> (bool, Option<String>, Option<String>) {
-    if let Err(e) = validate_toml_syntax(text) {
-        return (false, None, Some(format!("invalid TOML: {e}")));
-    }
-    let lines: Vec<&str> = text.lines().collect();
-    let mut in_donsetch = false;
-    let mut found = false;
-    let mut command: Option<String> = None;
-    let mut disabled = false;
-    for l in lines {
-        if let Some(hdr) = is_toml_table_header(l) {
-            in_donsetch = is_codex_donsetch_header(hdr);
-            if in_donsetch {
-                found = true;
-            }
-            continue;
-        }
-        if in_donsetch {
-            let t = l.trim();
-            if let Some(rest) = t.strip_prefix("command")
-                && let Some(val) = rest.trim_start().strip_prefix('=')
-            {
-                command = Some(yaml_unquote(val.split('#').next().unwrap_or("")));
-            } else if let Some(rest) = t.strip_prefix("enabled")
-                && let Some(val) = rest.trim_start().strip_prefix('=')
-                && val.trim().starts_with("false")
-            {
-                disabled = true;
-            }
-        }
-    }
+    let parsed = match parse_toml_value(text) {
+        Ok(v) => v,
+        Err(e) => return (false, None, Some(format!("invalid TOML: {e}"))),
+    };
+    let Some(entry) = parsed.pointer("/mcp_servers/donsetch") else {
+        return (false, None, None);
+    };
+    let command = summarize_json_entry(entry);
+    let disabled = entry.get("enabled").and_then(Value::as_bool) == Some(false);
     let warn = disabled.then(|| "present in config.toml with `enabled = false`".to_string());
-    (found, command, warn)
+    (true, command, warn)
 }
 
 fn render_codex_block(cmd: &McpCommand) -> String {
@@ -1755,7 +2989,7 @@ pub(crate) fn upsert_codex_toml(existing: &str, cmd: &McpCommand) -> Result<Stri
     if !clean.trim().is_empty() {
         validate_toml_syntax(clean).map_err(|e| {
             format!(
-                "existing config.toml is not valid TOML ({e}); fix it first or paste `donsetch mcp snippet codex`"
+                "existing config.toml is not valid TOML ({e}); fix it first or paste `donsetch setup snippet codex`"
             )
         })?;
     }
@@ -1791,27 +3025,171 @@ pub(crate) fn remove_codex_toml(existing: &str) -> Result<(String, bool), String
     Ok((updated, true))
 }
 
-fn strip_codex_donsetch_tables(text: &str) -> (String, bool) {
-    let mut out: Vec<&str> = Vec::new();
-    let mut skipping = false;
-    let mut removed = false;
-    for line in text.lines() {
-        if let Some(hdr) = is_toml_table_header(line) {
-            if is_codex_donsetch_header(hdr) {
-                skipping = true;
-                removed = true;
-                continue;
-            }
-            skipping = false;
-        }
-        if !skipping {
-            out.push(line);
+fn is_inline_mcp_servers_donsetch_line(line: &str) -> bool {
+    let t = line.trim_start();
+    for prefix in ["donsetch", "\"donsetch\"", "'donsetch'"] {
+        if let Some(rest) = t.strip_prefix(prefix)
+            && rest.trim_start().starts_with('=')
+        {
+            return true;
         }
     }
-    (out.join("\n"), removed)
+    false
+}
+
+/// Partition `text` into `(kept_text, removed_blocks, subtable_headers, had_inner_comments)`.
+fn partition_codex_donsetch(text: &str) -> (String, Vec<String>, Vec<String>, bool) {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut kept: Vec<&str> = Vec::with_capacity(lines.len());
+    let mut removed_blocks: Vec<String> = Vec::new();
+    let mut subtables: Vec<String> = Vec::new();
+    let mut had_inner_comments = false;
+
+    let mut i = 0usize;
+    let mut in_mcp_servers_parent = false;
+
+    while i < lines.len() {
+        let line = lines[i];
+        if let Some(hdr) = is_toml_table_header(line) {
+            if is_codex_donsetch_header(hdr) {
+                if is_codex_donsetch_subtable_header(hdr) {
+                    subtables.push(format!("[{hdr}]"));
+                }
+                in_mcp_servers_parent = false;
+                let start = i;
+                let mut end = i + 1;
+                while end < lines.len() && !is_toml_any_section_header(lines[end]) {
+                    end += 1;
+                }
+                // Keep trailing blank lines and comments immediately preceding the
+                // next section header so comments decorating the next table stay intact.
+                let mut block_end = end;
+                while block_end > start + 1 {
+                    let prev = lines[block_end - 1].trim();
+                    if prev.is_empty() || prev.starts_with('#') {
+                        block_end -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                let block_slice = &lines[start..block_end];
+                for bl in &block_slice[1..] {
+                    if bl.trim().starts_with('#') {
+                        had_inner_comments = true;
+                    }
+                }
+                removed_blocks.push(block_slice.join("\n"));
+                // Preserve any trailing comments (belonging to the next table)
+                // and a single blank separator if kept isn't empty.
+                for tail in &lines[block_end..end] {
+                    if !tail.trim().is_empty() {
+                        kept.push(*tail);
+                    }
+                }
+                i = end;
+                continue;
+            }
+            let norm: String = hdr.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+            in_mcp_servers_parent = norm == "mcp_servers";
+            kept.push(line);
+            i += 1;
+            continue;
+        }
+        if is_toml_any_section_header(line) {
+            in_mcp_servers_parent = false;
+            kept.push(line);
+            i += 1;
+            continue;
+        }
+        if in_mcp_servers_parent && is_inline_mcp_servers_donsetch_line(line) {
+            removed_blocks.push(line.to_string());
+            i += 1;
+            continue;
+        }
+        kept.push(line);
+        i += 1;
+    }
+
+    (
+        kept.join("\n"),
+        removed_blocks,
+        subtables,
+        had_inner_comments,
+    )
+}
+
+fn strip_codex_donsetch_tables(text: &str) -> (String, bool) {
+    let (kept, removed_blocks, _, _) = partition_codex_donsetch(text);
+    (kept, !removed_blocks.is_empty())
+}
+
+fn plan_codex_connect(
+    existing: &str,
+    cmd: &McpCommand,
+) -> Result<(PlanKind, String, String), String> {
+    let clean = strip_bom(existing);
+    let parsed = if clean.trim().is_empty() {
+        Value::Object(Map::new())
+    } else {
+        parse_toml_value(clean).map_err(|e| {
+            format!(
+                "existing config.toml is not valid TOML ({e}); fix it first or paste `donsetch setup snippet codex`"
+            )
+        })?
+    };
+
+    let new_entry = render_codex_block(cmd);
+    let Some(old_val) = parsed.pointer("/mcp_servers/donsetch") else {
+        let full = upsert_codex_toml(existing, cmd)?;
+        return Ok((PlanKind::Add, new_entry, full));
+    };
+
+    let (_, removed_blocks, subtables, had_inner_comments) = partition_codex_donsetch(clean);
+    let desired = json!({
+        "command": cmd.program,
+        "args": cmd.args
+    });
+
+    if json_entries_equivalent(old_val, &desired) && subtables.is_empty() && !had_inner_comments {
+        return Ok((PlanKind::Unchanged, new_entry, existing.to_string()));
+    }
+
+    let mut diff = diff_json_entries(old_val, &desired, false);
+    for st in subtables {
+        diff.dropped.push(format!("dropped subtable: {st}"));
+    }
+    if had_inner_comments {
+        diff.dropped
+            .push("inline comments inside [mcp_servers.donsetch]".to_string());
+    }
+    if !removed_blocks.is_empty() {
+        diff.current_entry = removed_blocks.join("\n\n");
+    }
+    diff.new_entry = new_entry.clone();
+    let full = upsert_codex_toml(existing, cmd)?;
+    Ok((PlanKind::Replace(diff), new_entry, full))
+}
+
+fn extract_codex_donsetch_summary(existing: &str) -> (Option<String>, Vec<String>) {
+    let clean = strip_bom(existing);
+    let (_, removed_blocks, subtables, _) = partition_codex_donsetch(clean);
+    let raw = (!removed_blocks.is_empty()).then(|| removed_blocks.join("\n\n"));
+    let mut notes = parse_toml_value(clean)
+        .ok()
+        .and_then(|v| {
+            v.pointer("/mcp_servers/donsetch")
+                .map(|e| summarize_entry_customizations(e, false))
+        })
+        .unwrap_or_default();
+    for st in subtables {
+        notes.push(format!("subtable: {st}"));
+    }
+    (raw, notes)
 }
 
 // ── File I/O helpers ─────────────────────────────────────────────────────────
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn strip_bom(s: &str) -> &str {
     s.strip_prefix('\u{feff}').unwrap_or(s)
@@ -1825,56 +3203,84 @@ fn read_existing_or_empty(path: &Path) -> Result<String, String> {
     }
 }
 
-/// Atomically write a config file, creating parent directories and preserving
-/// restrictive permissions (`0600` on Unix) for sensitive client configs.
+/// Atomically write a config file, creating parent directories, preserving
+/// symlinks (writing through to the resolved target so dotfiles symlinks stay
+/// intact), and preserving restrictive permissions (`0600` on Unix) for
+/// sensitive client configs.
 pub(crate) fn atomic_write_config(
     path: &Path,
     content: &str,
     sensitive: bool,
 ) -> Result<(), String> {
-    if let Some(parent) = path.parent()
+    // If `path` is a symlink (e.g. stowed dotfiles), write atomically to its
+    // resolved target so `rename` does not sever the symlink.
+    let target = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => fs::canonicalize(path)
+            .map_err(|e| format!("{}: broken symlink ({e}); left untouched", path.display()))?,
+        _ => path.to_path_buf(),
+    };
+
+    if let Some(parent) = target.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)
             .map_err(|e| format!("cannot create directory {}: {e}", parent.display()))?;
     }
 
-    let file_name = path
+    let file_name = target
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("config");
-    let tmp = path.with_file_name(format!(".{file_name}.donsetch.{}.tmp", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = target.with_file_name(format!(
+        ".{file_name}.donsetch.{}.{seq}.tmp",
+        std::process::id()
+    ));
 
     #[cfg(unix)]
-    let existing_mode = fs::metadata(path).ok().map(|m| {
+    let existing_mode = fs::metadata(&target).ok().map(|m| {
         use std::os::unix::fs::PermissionsExt;
         m.permissions().mode()
     });
 
-    fs::write(&tmp, content.as_bytes())
-        .map_err(|e| format!("cannot write temporary file {}: {e}", tmp.display()))?;
-
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let mode = existing_mode.unwrap_or(if sensitive { 0o600 } else { 0o644 });
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&tmp)
+            .map_err(|e| format!("cannot create temporary file {}: {e}", tmp.display()))?;
+        if let Err(e) = f.write_all(content.as_bytes()).and_then(|_| f.flush()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!(
+                "cannot write temporary file {}: {e}",
+                tmp.display()
+            ));
+        }
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode));
     }
     #[cfg(not(unix))]
-    let _ = sensitive;
+    {
+        let _ = sensitive;
+        fs::write(&tmp, content.as_bytes())
+            .map_err(|e| format!("cannot write temporary file {}: {e}", tmp.display()))?;
+    }
 
-    if let Err(err) = fs::rename(&tmp, path) {
+    if let Err(err) = fs::rename(&tmp, &target) {
         #[cfg(windows)]
         {
             // On Windows, `rename` can fail if the target already exists and
             // is held or needs replacement: fall back to copy + remove tmp.
-            if fs::write(path, content.as_bytes()).is_ok() {
+            if fs::write(&target, content.as_bytes()).is_ok() {
                 let _ = fs::remove_file(&tmp);
                 return Ok(());
             }
         }
         let _ = fs::remove_file(&tmp);
-        return Err(format!("cannot update {}: {err}", path.display()));
+        return Err(format!("cannot update {}: {err}", target.display()));
     }
     Ok(())
 }
@@ -1974,7 +3380,10 @@ mod tests {
 
         let (connected, cmd, warn) = inspect_codex_toml(&updated);
         assert!(connected);
-        assert_eq!(cmd.as_deref(), Some(r"C:\Tools\donsetch.exe"));
+        assert_eq!(
+            cmd.as_deref(),
+            Some(r"C:\Tools\donsetch.exe mcp --supervised")
+        );
         assert!(warn.is_none());
 
         // Updating replaces existing block + subtables cleanly.
@@ -2089,6 +3498,347 @@ mod tests {
         .expect_err("malformed JSON must be refused");
         assert!(err.contains("not valid JSON"), "got: {err}");
         assert_eq!(fs::read_to_string(&p).unwrap(), "{ broken json !!!");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn customized_claude_side_by_side_entry_is_protected_and_diffed() {
+        let (root, env) = temp_env(TargetOs::Windows);
+        let p = env.config_path(HarnessId::ClaudeCode, Scope::Global);
+        let original = r#"{
+  "mcpServers": {
+    "donsetch": {
+      "type": "stdio",
+      "command": "C:\\tools\\donsetch\\donsetch.exe",
+      "args": ["mcp", "--supervised"],
+      "env": {
+        "DONSETCH_CACHE_DIR": "C:\\Users\\Me\\AppData\\Local\\donsetch",
+        "DONSETCH_FETCH__PDF_MAX_MB": "25"
+      }
+    },
+    "donsetch5": {
+      "type": "stdio",
+      "command": "C:\\tools\\donsetch5\\donsetch.exe",
+      "args": ["mcp", "--supervised"],
+      "env": {
+        "DONSETCH_CACHE_DIR": "C:\\Users\\Me\\AppData\\Local\\donsetch5"
+      }
+    }
+  }
+}
+"#;
+        fs::write(&p, original).unwrap();
+        let new_cmd = sample_cmd(r"C:\tools\donsetch5\donsetch.exe");
+        let mut backups = BackupSession::new();
+
+        // Without --replace: MUST return Conflict and leave file completely untouched with zero backups.
+        match connect_with_options(
+            &env,
+            HarnessId::ClaudeCode,
+            Scope::Global,
+            &new_cmd,
+            false,
+            false,
+            &mut backups,
+        )
+        .unwrap()
+        {
+            ConnectResult::Conflict(plan) => match plan.kind {
+                PlanKind::Replace(diff) => {
+                    assert_eq!(
+                        diff.binary_change,
+                        Some((
+                            r"C:\tools\donsetch\donsetch.exe".into(),
+                            r"C:\tools\donsetch5\donsetch.exe".into()
+                        ))
+                    );
+                    assert!(
+                        diff.dropped.iter().any(|d| d.contains("DONSETCH_CACHE_DIR")
+                            && d.contains("DONSETCH_FETCH__PDF_MAX_MB")),
+                        "expected env vars in dropped list: {:?}",
+                        diff.dropped
+                    );
+                }
+                other => panic!("expected Replace, got {other:?}"),
+            },
+            ConnectResult::Applied(o) => panic!("must not overwrite without replace: {o:?}"),
+        }
+        assert_eq!(fs::read_to_string(&p).unwrap(), original);
+        assert!(backups.backup_for(&p).is_none());
+
+        // With --replace: backs up original verbatim, replaces `donsetch`, preserves `donsetch5`.
+        let applied = match connect_with_options(
+            &env,
+            HarnessId::ClaudeCode,
+            Scope::Global,
+            &new_cmd,
+            false,
+            true,
+            &mut backups,
+        )
+        .unwrap()
+        {
+            ConnectResult::Applied(out) => out,
+            ConnectResult::Conflict(_) => panic!("replace=true must apply"),
+        };
+        assert_eq!(applied.action, "replaced");
+        let bp = applied.backup_path.expect("backup must be created");
+        assert_eq!(fs::read_to_string(&bp).unwrap(), original);
+        let rewritten: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(
+            rewritten["mcpServers"]["donsetch"]["command"],
+            r"C:\tools\donsetch5\donsetch.exe"
+        );
+        assert!(rewritten["mcpServers"]["donsetch5"].is_object());
+
+        // Re-running with identical config is a true no-op (no write, no second backup).
+        let mut backups2 = BackupSession::new();
+        let noop = match connect_with_options(
+            &env,
+            HarnessId::ClaudeCode,
+            Scope::Global,
+            &new_cmd,
+            false,
+            false,
+            &mut backups2,
+        )
+        .unwrap()
+        {
+            ConnectResult::Applied(out) => out,
+            ConnectResult::Conflict(_) => panic!("identical entry must be no-op"),
+        };
+        assert_eq!(noop.action, "unchanged");
+        assert!(noop.backup_path.is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn codex_toml_preserves_array_tables_trailing_comments_and_reports_env_subtable_loss() {
+        let (root, env) = temp_env(TargetOs::Linux);
+        let p = env.config_path(HarnessId::Codex, Scope::Global);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let original = r#"model = "gpt-5"
+
+[mcp_servers.donsetch]
+command = "/old/donsetch"
+args = ["mcp", "--supervised", "--extra"]
+startup_timeout_sec = 30
+
+[mcp_servers.donsetch.env]
+DONSETCH_CACHE_DIR = "/custom/cache"
+
+# Preserved comment before array table
+[[profiles]]
+name = "work"
+"#;
+        fs::write(&p, original).unwrap();
+
+        let plan = plan_connect(
+            &env,
+            HarnessId::Codex,
+            Scope::Global,
+            &sample_cmd("/new/donsetch"),
+        )
+        .unwrap();
+        match &plan.kind {
+            PlanKind::Replace(diff) => {
+                assert_eq!(
+                    diff.binary_change,
+                    Some(("/old/donsetch".into(), "/new/donsetch".into()))
+                );
+                assert!(
+                    diff.dropped
+                        .iter()
+                        .any(|d| d.contains("DONSETCH_CACHE_DIR")),
+                    "{:?}",
+                    diff.dropped
+                );
+                assert!(
+                    diff.dropped
+                        .iter()
+                        .any(|d| d.contains("[mcp_servers.donsetch.env]")),
+                    "{:?}",
+                    diff.dropped
+                );
+                assert!(
+                    diff.dropped
+                        .iter()
+                        .any(|d| d.contains("startup_timeout_sec")),
+                    "{:?}",
+                    diff.dropped
+                );
+            }
+            other => panic!("expected Replace, got {other:?}"),
+        }
+
+        // Replacing must keep `[[profiles]]` AND its preceding comment intact!
+        let mut backups = BackupSession::new();
+        let applied = apply_connect_plan(&env, &plan, &mut backups).unwrap();
+        assert!(applied.backup_path.is_some());
+        let after = fs::read_to_string(&p).unwrap();
+        assert!(
+            after.contains("# Preserved comment before array table"),
+            "{after}"
+        );
+        assert!(after.contains("[[profiles]]"), "{after}");
+        assert!(after.contains("name = \"work\""), "{after}");
+        assert!(!after.contains("DONSETCH_CACHE_DIR"), "{after}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hermes_yaml_preserves_sibling_comments_and_detects_env_and_noop() {
+        let (root, env) = temp_env(TargetOs::Linux);
+        let p = env.config_path(HarnessId::Hermes, Scope::Global);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let original = r#"mcp_servers:
+  donsetch:
+    command: "/old/donsetch"
+    args: ["mcp", "--supervised"]
+    env:
+      DONSETCH_CACHE_DIR: "/tmp/hermes-cache"
+
+  # Comment belonging to github server
+  github:
+    command: "npx"
+    args: ["-y", "github-mcp"]
+
+# Footer comment
+toolsets: [web]
+"#;
+        fs::write(&p, original).unwrap();
+        let new_cmd = sample_cmd("/new/donsetch");
+        let plan = plan_connect(&env, HarnessId::Hermes, Scope::Global, &new_cmd).unwrap();
+        match &plan.kind {
+            PlanKind::Replace(diff) => {
+                assert_eq!(
+                    diff.binary_change,
+                    Some(("/old/donsetch".into(), "/new/donsetch".into()))
+                );
+                assert!(
+                    diff.dropped
+                        .iter()
+                        .any(|d| d.contains("DONSETCH_CACHE_DIR")),
+                    "{:?}",
+                    diff.dropped
+                );
+            }
+            other => panic!("expected Replace, got {other:?}"),
+        }
+
+        let mut backups = BackupSession::new();
+        apply_connect_plan(&env, &plan, &mut backups).unwrap();
+        let after = fs::read_to_string(&p).unwrap();
+        assert!(
+            after.contains("# Comment belonging to github server"),
+            "{after}"
+        );
+        assert!(after.contains("# Footer comment"), "{after}");
+        assert!(after.contains("github:"), "{after}");
+
+        // Second plan with same command is a true no-op.
+        let plan2 = plan_connect(&env, HarnessId::Hermes, Scope::Global, &new_cmd).unwrap();
+        assert!(
+            matches!(plan2.kind, PlanKind::Unchanged),
+            "{:?}",
+            plan2.kind
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn jsonc_comments_are_flagged_and_identical_empty_env_is_noop() {
+        let (root, env) = temp_env(TargetOs::Linux);
+        let p = env.config_path(HarnessId::OpenCode, Scope::Global);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let jsonc = "{\n  // keep me in backup\n  \"mcp\": {\n    \"servers\": {\n      \"donsetch\": {\n        \"type\": \"local\",\n        \"command\": [\"/bin/donsetch\", \"mcp\", \"--supervised\"],\n        \"environment\": {\n          \"DONSETCH_CACHE_DIR\": \"/tmp/oc\"\n        }\n      }\n    }\n  }\n}\n";
+        fs::write(&p, jsonc).unwrap();
+
+        let plan = plan_connect(
+            &env,
+            HarnessId::OpenCode,
+            Scope::Global,
+            &sample_cmd("/bin/donsetch"),
+        )
+        .unwrap();
+        assert!(plan.has_jsonc_comments);
+        match &plan.kind {
+            PlanKind::Replace(diff) => {
+                assert!(
+                    diff.dropped
+                        .iter()
+                        .any(|d| d.contains("DONSETCH_CACHE_DIR")),
+                    "{:?}",
+                    diff.dropped
+                );
+            }
+            other => panic!("expected Replace, got {other:?}"),
+        }
+
+        // Claude Code with empty `"env": {}` and identical command/args is treated as no-op.
+        let cp = env.config_path(HarnessId::ClaudeCode, Scope::Global);
+        fs::write(
+            &cp,
+            r#"{"mcpServers":{"donsetch":{"type":"stdio","command":"/bin/donsetch","args":["mcp","--supervised"],"env":{}}}}"#,
+        )
+        .unwrap();
+        let cplan = plan_connect(
+            &env,
+            HarnessId::ClaudeCode,
+            Scope::Global,
+            &sample_cmd("/bin/donsetch"),
+        )
+        .unwrap();
+        assert!(matches!(cplan.kind, PlanKind::Unchanged));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_config_stays_a_symlink_and_backup_sits_next_to_link() {
+        use std::os::unix::fs::symlink;
+        let (root, env) = temp_env(TargetOs::Linux);
+        let dotfiles = root.join("dotfiles");
+        fs::create_dir_all(&dotfiles).unwrap();
+        let real_file = dotfiles.join("claude.json");
+        fs::write(&real_file, "{}\n").unwrap();
+
+        let link_path = env.config_path(HarnessId::ClaudeCode, Scope::Global);
+        symlink(&real_file, &link_path).unwrap();
+
+        let mut backups = BackupSession::new();
+        let res = connect_with_options(
+            &env,
+            HarnessId::ClaudeCode,
+            Scope::Global,
+            &sample_cmd("/bin/donsetch"),
+            false,
+            false,
+            &mut backups,
+        )
+        .unwrap();
+        let out = match res {
+            ConnectResult::Applied(o) => o,
+            ConnectResult::Conflict(_) => panic!("fresh add should apply"),
+        };
+        assert!(
+            fs::symlink_metadata(&link_path)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "atomic write must preserve dotfiles symlink"
+        );
+        let bp = out.backup_path.expect("backup expected");
+        assert_eq!(
+            bp.parent(),
+            link_path.parent(),
+            "backup sits next to link, not inside dotfiles"
+        );
+        assert!(
+            fs::read_to_string(&real_file)
+                .unwrap()
+                .contains("/bin/donsetch")
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

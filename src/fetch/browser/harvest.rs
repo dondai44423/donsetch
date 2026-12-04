@@ -247,7 +247,13 @@ pub async fn run(
             report.note = format!("{} cookies kept", rendered.cookies.len());
         }
     }
-    if let Some(contract) = mine(rendered, identity) {
+    // Only mine a replay contract when plain HTTP with the harvested cookies
+    // did NOT already unlock the real HTML document (#498): when cookies alone
+    // pass `Class::Content` + `ContentOk`, keeping the full HTML read avoids
+    // replacing real pages with a `# replay <host>` subset and saves a proof hop.
+    if !report.cookies_kept
+        && let Some(contract) = mine(rendered, identity)
+    {
         let summary = describe(&contract);
         let proof = layer
             .prove_contract(proof_url, &contract, &rendered.cookies, proof_timeout)
@@ -256,23 +262,14 @@ pub async fn run(
             // If HTML cookie proof failed (e.g. unhydrated SPA shell) yet the
             // mined API contract needed the browser's CSRF/clearance cookies,
             // commit those cookies alongside the contract so replay carries them.
-            if !report.cookies_kept && proof.sent_cookie && !rendered.cookies.is_empty() {
+            if proof.sent_cookie && !rendered.cookies.is_empty() {
                 layer.learn_cookies(&proof_host, identity, rendered.cookies.clone());
             }
             layer.learn_contract(contract.clone());
             report.contract = Some(contract);
-            report.note = if report.note.is_empty() {
-                format!("contract proven: {summary}")
-            } else {
-                format!("{}; contract proven: {summary}", report.note)
-            };
+            report.note = format!("contract proven: {summary}");
         } else {
-            let msg = format!("contract mined but broke local proof: {summary}");
-            report.note = if report.note.is_empty() {
-                msg
-            } else {
-                format!("{}; {msg}", report.note)
-            };
+            report.note = format!("contract mined but broke local proof: {summary}");
         }
     }
     if report.note.is_empty() {

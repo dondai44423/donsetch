@@ -1,13 +1,10 @@
-//! `donsetch mcp` interactive setup wizard, one-command harness auto-connect,
-//! manual snippets, and live MCP stdio handshake self-test.
+//! `donsetch setup` interactive agent setup wizard, one-command harness
+//! auto-connect, manual snippets, and live MCP stdio handshake self-test.
 //!
-//! When an MCP client spawns `donsetch mcp` (or `donsetch mcp --supervised`),
-//! stdin/stdout are pipes (not a TTY), so `is_setup_invocation` returns `false`
-//! and the stdio MCP server starts with zero extra output.
-//!
-//! When a human runs bare `donsetch mcp` in an interactive terminal (or
-//! `donsetch setup` / `donsetch mcp setup|connect|remove|status|snippet|test`),
-//! this module takes over and guides them cleanly.
+//! `donsetch mcp` is strictly the MCP server daemon (stdio or HTTP) — even when
+//! started in a terminal. Setup lives under `donsetch setup` (with deprecated
+//! `donsetch mcp connect|remove|status|snippet|test|setup` aliases that print a
+//! one-line deprecation notice to stderr).
 
 pub mod harnesses;
 pub mod tui;
@@ -22,7 +19,10 @@ use serde_json::{Value, json};
 use crate::DISPLAY_NAME;
 use crate::cli;
 
-use harnesses::{ActionOutcome, CommandStyle, EnvPaths, HarnessId, McpCommand, Scope};
+use harnesses::{
+    ActionOutcome, BackupSession, CommandStyle, ConnectPlan, ConnectResult, EnvPaths, HarnessId,
+    McpCommand, PlanKind, Scope,
+};
 
 const SETUP_SUBCOMMANDS: &[&str] = &[
     "setup",
@@ -37,53 +37,62 @@ const SETUP_SUBCOMMANDS: &[&str] = &[
     "test",
 ];
 
-/// Decide whether `donsetch mcp ...` should run the setup/management surface
-/// rather than launching the MCP protocol daemon.
+/// Decide whether `donsetch mcp ...` was called with an explicit (deprecated)
+/// setup subcommand rather than as the MCP server daemon.
 ///
-/// Safety invariant: piped stdio (`!is_tty`), `--supervised`, `--stdio`,
-/// `--http`, `--host`, `--port`, or `transport.kind = "http"` ALWAYS launch
-/// the server daemon unless an explicit setup subcommand was named.
-pub fn is_setup_invocation(args: &[String], is_tty: bool, is_http_config: bool) -> bool {
-    let sub = args.get(2).map(String::as_str);
-    if let Some(s) = sub
-        && SETUP_SUBCOMMANDS.contains(&s)
-    {
-        return true;
-    }
-    let has_server_flag = args.iter().skip(2).any(|a| {
-        matches!(
-            a.as_str(),
-            "--http" | "--supervised" | "--stdio" | "--host" | "--port"
-        ) || a.starts_with("--host=")
-            || a.starts_with("--port=")
-    });
-    if has_server_flag || is_http_config {
-        return false;
-    }
-    sub.is_none() && is_tty
+/// Safety invariant: bare `donsetch mcp` (with or without a terminal) and any
+/// server transport flag (`--supervised`, `--stdio`, `--http`, `--host`,
+/// `--port`) ALWAYS run the MCP server daemon and NEVER open the config editor.
+pub fn is_setup_invocation(args: &[String]) -> bool {
+    args.get(2)
+        .map(String::as_str)
+        .is_some_and(|s| SETUP_SUBCOMMANDS.contains(&s))
 }
 
-/// Entry point for `donsetch setup` and setup-mode `donsetch mcp ...`.
+/// Entry point for `donsetch setup` and deprecated `donsetch mcp <setup-subcmd>` aliases.
 pub async fn run_cli(args: &[String]) {
     cli::init();
-    let invoked_as_setup = args.get(1).map(String::as_str) == Some("setup");
-    let sub = args.get(2).map(String::as_str).unwrap_or("setup");
-    let rest_start = if args
-        .get(2)
-        .is_some_and(|s| SETUP_SUBCOMMANDS.contains(&s.as_str()))
+    let invoked_as_mcp = args.get(1).map(String::as_str) == Some("mcp");
+    let invoked_as_setup = !invoked_as_mcp;
+
+    // `--help` / `-h` anywhere under `donsetch setup ...` or deprecated
+    // `donsetch mcp <setup-subcmd> --help` prints setup help safely instead of
+    // erroring on a missing positional or executing a write.
+    if args.iter().skip(2).any(|a| a == "-h" || a == "--help")
+        || matches!(args.get(2).map(String::as_str), Some("help"))
     {
-        3
-    } else {
-        2
+        setup_help();
+        return;
+    }
+
+    let raw_arg2 = args.get(2).map(String::as_str);
+    // `donsetch setup --project` / `--npx` / `--use-path` / `--command PATH`
+    // passes flags directly to the interactive setup entry point.
+    let (sub, rest_start) = match raw_arg2 {
+        None => ("setup", 2),
+        Some(s) if SETUP_SUBCOMMANDS.contains(&s) => (s, 3),
+        Some(s) if invoked_as_setup && s.starts_with('-') => ("setup", 2),
+        Some(s) => (s, 2),
     };
     let rest = args.get(rest_start..).unwrap_or(&[]);
 
+    if invoked_as_mcp {
+        if sub == "setup" {
+            crate::diag!(
+                "note: `donsetch mcp setup` is deprecated — use `donsetch setup` instead."
+            );
+        } else {
+            crate::diag!(
+                "note: `donsetch mcp {sub}` is deprecated — use `donsetch setup {sub}` instead."
+            );
+        }
+    }
+
     match sub {
-        "help" | "-h" | "--help" => help(),
         "setup" => {
             cli::args::Spec::new(
-                "mcp setup",
-                "donsetch mcp [setup] [--project] [--use-path] [--npx] [--command PATH]",
+                "setup",
+                "donsetch setup [--project | --global] [--use-path | --npx | --command PATH]",
                 &["--project", "--global", "--use-path", "--npx"],
             )
             .with_valued(&["--command"])
@@ -93,19 +102,13 @@ pub async fn run_cli(args: &[String]) {
             run_interactive_or_summary(scope, style);
         }
         "connect" | "add" => {
-            cli::args::Spec::new(
-                "mcp connect",
-                "donsetch mcp connect <harness|all> [--project] [--use-path] [--npx] [--command PATH] [--dry-run] [--json]",
-                &["--project", "--global", "--use-path", "--npx", "--dry-run", "--json", "--all"],
-            )
-            .with_valued(&["--command"])
-            .reject(rest);
+            connect_spec().reject(rest);
             cmd_connect(rest);
         }
         "remove" | "disconnect" => {
             cli::args::Spec::new(
-                "mcp remove",
-                "donsetch mcp remove <harness> [--project] [--dry-run] [--json]",
+                "setup remove",
+                "donsetch setup remove <agent> [--project] [--dry-run] [--json]",
                 &["--project", "--global", "--dry-run", "--json"],
             )
             .reject(rest);
@@ -113,8 +116,8 @@ pub async fn run_cli(args: &[String]) {
         }
         "status" | "list" | "ls" => {
             cli::args::Spec::new(
-                "mcp status",
-                "donsetch mcp status [--project] [--json]",
+                "setup status",
+                "donsetch setup status [--project] [--json]",
                 &["--project", "--global", "--json"],
             )
             .reject(rest);
@@ -122,8 +125,8 @@ pub async fn run_cli(args: &[String]) {
         }
         "snippet" => {
             cli::args::Spec::new(
-                "mcp snippet",
-                "donsetch mcp snippet [harness] [--project] [--use-path] [--npx] [--command PATH] [--http]",
+                "setup snippet",
+                "donsetch setup snippet [agent] [--project] [--use-path] [--npx] [--command PATH] [--http]",
                 &["--project", "--global", "--use-path", "--npx", "--http"],
             )
             .with_valued(&["--command"])
@@ -131,25 +134,45 @@ pub async fn run_cli(args: &[String]) {
             cmd_snippet(rest);
         }
         "test" => {
-            cli::args::Spec::new("mcp test", "donsetch mcp test [--json]", &["--json"])
+            cli::args::Spec::new("setup test", "donsetch setup test [--json]", &["--json"])
                 .reject(rest);
             cmd_test(rest);
         }
         other => {
-            // If a user ran `donsetch setup hermes` as a shorthand, accept it cleanly!
+            // Shorthand: `donsetch setup hermes [--replace] [--dry-run] ...`
             if invoked_as_setup && (other == "all" || HarnessId::parse(other).is_some()) {
+                connect_spec().reject(&args[2..]);
                 cmd_connect(&args[2..]);
                 return;
             }
-            crate::diag!("donsetch mcp: unknown subcommand '{other}'");
+            crate::diag!("donsetch setup: unknown subcommand '{other}'");
             if let Some(tip) = cli::args::suggest(other, SETUP_SUBCOMMANDS) {
                 crate::diag!("  tip: a similar subcommand exists: '{tip}'");
             }
             crate::diag!("");
-            help();
+            setup_help();
             std::process::exit(1);
         }
     }
+}
+
+fn connect_spec() -> cli::args::Spec<'static> {
+    cli::args::Spec::new(
+        "setup connect",
+        "donsetch setup connect <agent|all> [--project] [--use-path] [--npx] [--command PATH] [--replace | --force] [--dry-run] [--json]",
+        &[
+            "--project",
+            "--global",
+            "--use-path",
+            "--npx",
+            "--replace",
+            "--force",
+            "--dry-run",
+            "--json",
+            "--all",
+        ],
+    )
+    .with_valued(&["--command"])
 }
 
 fn parse_scope(args: &[String]) -> Scope {
@@ -204,12 +227,12 @@ fn run_interactive_or_summary(scope: Scope, style: CommandStyle) {
         match tui::run(scope, style) {
             Ok(changes) => print_post_tui_summary(&changes),
             Err(e) => {
-                crate::diag!("donsetch mcp: interactive UI unavailable ({e}); showing status:");
-                cmd_status(&[]);
+                crate::diag!("donsetch setup: interactive UI unavailable ({e}); showing status:");
+                cmd_status_with_scope(scope, false);
             }
         }
     } else {
-        cmd_status(&[]);
+        cmd_status_with_scope(scope, false);
     }
 }
 
@@ -218,7 +241,7 @@ fn print_post_tui_summary(changes: &[ActionOutcome]) {
         println!(
             "  {} No MCP configs changed. Run {} anytime to connect an AI agent.",
             cli::dim("\u{25B8}"),
-            cli::cyan("donsetch mcp")
+            cli::cyan("donsetch setup")
         );
         return;
     }
@@ -235,21 +258,66 @@ fn print_post_tui_summary(changes: &[ActionOutcome]) {
             cli::icon_pass()
         };
         println!("  {icon}  {}", ch.summary);
+        if let Some(backup) = &ch.backup_path {
+            println!("     {} {}", cli::dim("Backup:"), backup.display());
+        }
         if ch.action != "removed" {
             println!("     {}", cli::dim(ch.restart_hint));
         }
     }
     println!();
     cli::print_nav(&[
-        ("donsetch mcp test", "verify live MCP handshake"),
+        ("donsetch setup test", "verify live MCP handshake"),
         ("donsetch doctor", "check full environment"),
         ("donsetch settings", "tune search, keys & proxies"),
     ]);
 }
 
+fn print_conflict_diff(plan: &ConnectPlan) {
+    crate::diag!(
+        "  {} {}: existing `donsetch` entry differs at {} (left untouched)",
+        cli::icon_fail(),
+        plan.name,
+        plan.config_path.display()
+    );
+    if let PlanKind::Replace(diff) = &plan.kind {
+        if let Some((old_bin, new_bin)) = &diff.binary_change {
+            crate::diag!(
+                "    {} This entry currently runs `{old_bin}`; replace it with `{new_bin}`?",
+                cli::yellow("!")
+            );
+        }
+        if !diff.dropped.is_empty() {
+            crate::diag!("    {}", cli::yellow("Replacing would lose / change:"));
+            for item in &diff.dropped {
+                crate::diag!("      \u{2022} {item}");
+            }
+        }
+        if plan.has_jsonc_comments {
+            crate::diag!(
+                "    {} File contains JSONC comments; writing reformats JSON (original saved in backup).",
+                cli::yellow("Note:")
+            );
+        }
+        crate::diag!("    {}", cli::dim("Current entry:"));
+        for line in diff.current_entry.lines() {
+            crate::diag!("      {line}");
+        }
+        crate::diag!("    {}", cli::dim("New entry:"));
+        for line in diff.new_entry.lines() {
+            crate::diag!("      {line}");
+        }
+    }
+    crate::diag!(
+        "    {} Re-run with `--replace` (or `--force`) to overwrite, or run `donsetch setup` to review interactively.",
+        cli::dim("Next:")
+    );
+}
+
 fn cmd_connect(args: &[String]) {
     let json_mode = args.iter().any(|a| a == "--json");
     let dry_run = args.iter().any(|a| a == "--dry-run");
+    let replace = args.iter().any(|a| a == "--replace" || a == "--force");
     let scope = parse_scope(args);
     let style = parse_style(args);
     let env = EnvPaths::detect();
@@ -279,13 +347,13 @@ fn cmd_connect(args: &[String]) {
                 crate::diag!(
                     "No AI agent harnesses were auto-detected on this machine.\n\
                      Pick one explicitly, for example:\n  \
-                       donsetch mcp connect hermes\n  \
-                       donsetch mcp connect opencode\n  \
-                       donsetch mcp connect omp\n  \
-                       donsetch mcp connect claude-code\n  \
-                       donsetch mcp connect claude-desktop\n  \
-                       donsetch mcp connect codex\n  \
-                       donsetch mcp connect pi"
+                       donsetch setup connect hermes\n  \
+                       donsetch setup connect opencode\n  \
+                       donsetch setup connect omp\n  \
+                       donsetch setup connect claude-code\n  \
+                       donsetch setup connect claude-desktop\n  \
+                       donsetch setup connect codex\n  \
+                       donsetch setup connect pi"
                 );
             }
             std::process::exit(1);
@@ -293,7 +361,7 @@ fn cmd_connect(args: &[String]) {
         detected
     } else {
         let Some(name) = target_arg else {
-            crate::diag!("donsetch mcp connect: missing agent name.");
+            crate::diag!("donsetch setup connect: missing agent name.");
             crate::diag!(
                 "  Supported agents: {}",
                 HarnessId::ALL
@@ -302,69 +370,120 @@ fn cmd_connect(args: &[String]) {
                     .collect::<Vec<_>>()
                     .join(", ")
             );
-            crate::diag!("  Or run `donsetch mcp` to choose interactively.");
+            crate::diag!("  Or run `donsetch setup` to choose interactively.");
             std::process::exit(1);
         };
         let Some(id) = HarnessId::parse(name) else {
             let slugs: Vec<&str> = HarnessId::ALL.iter().map(|h| h.slug()).collect();
-            crate::diag!("donsetch mcp connect: unknown agent '{name}'.");
+            crate::diag!("donsetch setup connect: unknown agent '{name}'.");
             if let Some(tip) = cli::args::suggest(name, &slugs) {
                 crate::diag!("  tip: did you mean '{tip}'?");
             }
             crate::diag!("  Supported agents: {}", slugs.join(", "));
-            crate::diag!("  For any other MCP host, run `donsetch mcp snippet`.");
+            crate::diag!("  For any other MCP host, run `donsetch setup snippet`.");
             std::process::exit(1);
         };
         vec![id]
     };
 
+    let mut backups = BackupSession::new();
     let mut outcomes = Vec::new();
-    let mut failed = false;
+    let mut conflicts: Vec<ConnectPlan> = Vec::new();
+    let mut errors: Vec<(HarnessId, String)> = Vec::new();
+    let mut dry_run_plans: Vec<ConnectPlan> = Vec::new();
+
     for id in targets {
-        match harnesses::connect(&env, id, scope, &cmd, dry_run) {
-            Ok(outcome) => outcomes.push(outcome),
-            Err(e) => {
-                failed = true;
-                if !json_mode {
-                    crate::diag!("  {} {}: {e}", cli::icon_fail(), id.display_name());
-                } else {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&json!({
-                            "ok": false,
-                            "harness": id.slug(),
-                            "error": e,
-                        }))
-                        .unwrap_or_default()
-                    );
-                }
-            }
+        if dry_run
+            && !json_mode
+            && let Ok(plan) = harnesses::plan_connect(&env, id, scope, &cmd)
+        {
+            dry_run_plans.push(plan);
+        }
+        match harnesses::connect_with_options(&env, id, scope, &cmd, dry_run, replace, &mut backups)
+        {
+            Ok(ConnectResult::Applied(outcome)) => outcomes.push(outcome),
+            Ok(ConnectResult::Conflict(plan)) => conflicts.push(plan),
+            Err(e) => errors.push((id, e)),
         }
     }
 
+    let failed = !conflicts.is_empty() || !errors.is_empty();
+
     if json_mode {
-        if !failed {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "ok": true,
-                    "results": outcomes,
-                }))
-                .unwrap_or_default()
-            );
+        let mut payload = serde_json::Map::new();
+        payload.insert("ok".into(), json!(!failed));
+        payload.insert("results".into(), json!(outcomes));
+        if !conflicts.is_empty() {
+            let conflict_items: Vec<Value> = conflicts
+                .iter()
+                .map(|p| {
+                    let diff_val = match &p.kind {
+                        PlanKind::Replace(d) => json!({
+                            "binary_change": d.binary_change,
+                            "dropped": d.dropped,
+                            "current_entry": d.current_entry,
+                            "new_entry": d.new_entry,
+                        }),
+                        _ => Value::Null,
+                    };
+                    json!({
+                        "harness": p.slug,
+                        "name": p.name,
+                        "config_path": p.config_path,
+                        "has_jsonc_comments": p.has_jsonc_comments,
+                        "diff": diff_val,
+                        "hint": "pass --replace (or --force) to overwrite the existing entry",
+                    })
+                })
+                .collect();
+            payload.insert("conflicts".into(), Value::Array(conflict_items));
         }
+        if !errors.is_empty() {
+            let err_items: Vec<Value> = errors
+                .iter()
+                .map(|(id, e)| json!({ "harness": id.slug(), "error": e }))
+                .collect();
+            payload.insert("errors".into(), Value::Array(err_items));
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&Value::Object(payload)).unwrap_or_default()
+        );
     } else {
         for out in &outcomes {
             println!("  {} {}", cli::icon_pass(), out.summary);
+            if let Some(backup) = &out.backup_path {
+                println!("    {} {}", cli::dim("Backup:"), backup.display());
+            }
+            if dry_run
+                && let Some(plan) = dry_run_plans.iter().find(|p| p.harness == out.harness)
+                && let PlanKind::Replace(diff) = &plan.kind
+            {
+                if let Some((old_bin, new_bin)) = &diff.binary_change {
+                    println!(
+                        "    {} Currently runs `{old_bin}` -> `{new_bin}`",
+                        cli::yellow("!")
+                    );
+                }
+                for item in &diff.dropped {
+                    println!("    {} {item}", cli::yellow("\u{2022}"));
+                }
+            }
             if let Some(preview) = &out.preview {
                 println!();
                 for line in preview.lines() {
                     println!("    {line}");
                 }
                 println!();
-            } else {
+            } else if out.action != "unchanged" {
                 println!("    {} {}", cli::dim("Next:"), out.restart_hint);
             }
+        }
+        for plan in &conflicts {
+            print_conflict_diff(plan);
+        }
+        for (id, e) in &errors {
+            crate::diag!("  {} {}: {e}", cli::icon_fail(), id.display_name());
         }
     }
 
@@ -380,7 +499,7 @@ fn cmd_remove(args: &[String]) {
     let env = EnvPaths::detect();
 
     let Some(name) = first_positional(args) else {
-        crate::diag!("donsetch mcp remove: missing agent name.");
+        crate::diag!("donsetch setup remove: missing agent name.");
         crate::diag!(
             "  Supported agents: {}",
             HarnessId::ALL
@@ -393,7 +512,7 @@ fn cmd_remove(args: &[String]) {
     };
     let Some(id) = HarnessId::parse(name) else {
         let slugs: Vec<&str> = HarnessId::ALL.iter().map(|h| h.slug()).collect();
-        crate::diag!("donsetch mcp remove: unknown agent '{name}'.");
+        crate::diag!("donsetch setup remove: unknown agent '{name}'.");
         if let Some(tip) = cli::args::suggest(name, &slugs) {
             crate::diag!("  tip: did you mean '{tip}'?");
         }
@@ -401,7 +520,8 @@ fn cmd_remove(args: &[String]) {
         std::process::exit(1);
     };
 
-    match harnesses::disconnect(&env, id, scope, dry_run) {
+    let mut backups = BackupSession::new();
+    match harnesses::disconnect_with_options(&env, id, scope, dry_run, &mut backups) {
         Ok(outcome) => {
             if json_mode {
                 println!(
@@ -411,6 +531,9 @@ fn cmd_remove(args: &[String]) {
                 );
             } else {
                 println!("  {} {}", cli::icon_pass(), outcome.summary);
+                if let Some(backup) = &outcome.backup_path {
+                    println!("    {} {}", cli::dim("Backup:"), backup.display());
+                }
                 if let Some(preview) = &outcome.preview {
                     println!();
                     for line in preview.lines() {
@@ -437,6 +560,10 @@ fn cmd_remove(args: &[String]) {
 fn cmd_status(args: &[String]) {
     let json_mode = args.iter().any(|a| a == "--json");
     let scope = parse_scope(args);
+    cmd_status_with_scope(scope, json_mode);
+}
+
+fn cmd_status_with_scope(scope: Scope, json_mode: bool) {
     let env = EnvPaths::detect();
     let items = harnesses::inspect_all(&env, scope);
     let binary = harnesses::preferred_binary_path();
@@ -484,10 +611,10 @@ fn cmd_status(args: &[String]) {
     }
     println!();
     cli::print_nav(&[
-        ("donsetch mcp", "interactive setup TUI"),
-        ("donsetch mcp connect <agent>", "one-command auto-setup"),
-        ("donsetch mcp snippet [agent]", "manual config snippet"),
-        ("donsetch mcp test", "verify live MCP handshake"),
+        ("donsetch setup", "interactive setup TUI"),
+        ("donsetch setup connect <agent>", "one-command auto-setup"),
+        ("donsetch setup snippet [agent]", "manual config snippet"),
+        ("donsetch setup test", "verify live MCP handshake"),
     ]);
 }
 
@@ -510,7 +637,7 @@ fn cmd_snippet(args: &[String]) {
     if let Some(name) = first_positional(args) {
         let Some(id) = HarnessId::parse(name) else {
             let slugs: Vec<&str> = HarnessId::ALL.iter().map(|h| h.slug()).collect();
-            crate::diag!("donsetch mcp snippet: unknown agent '{name}'.");
+            crate::diag!("donsetch setup snippet: unknown agent '{name}'.");
             if let Some(tip) = cli::args::suggest(name, &slugs) {
                 crate::diag!("  tip: did you mean '{tip}'?");
             }
@@ -606,7 +733,7 @@ pub fn run_mcp_self_test() -> SelfTestResult {
         .args(["mcp", "--stdio"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
     {
         Ok(c) => c,
@@ -621,6 +748,16 @@ pub fn run_mcp_self_test() -> SelfTestResult {
         let _ = child.kill();
         return fail("failed to open stdout pipe".into());
     };
+    let stderr_rx = child.stderr.take().map(|stderr| {
+        let (stx, srx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = String::new();
+            let _ = stderr.take(4096).read_to_string(&mut buf);
+            let _ = stx.send(buf);
+        });
+        srx
+    });
 
     let init_req = json!({
         "jsonrpc": "2.0",
@@ -686,12 +823,24 @@ pub fn run_mcp_self_test() -> SelfTestResult {
     };
     let _ = child.kill();
     let _ = child.wait();
+    let stderr_hint = stderr_rx
+        .and_then(|rx| rx.recv_timeout(Duration::from_millis(250)).ok())
+        .and_then(|s| {
+            s.lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty() && !l.starts_with("[mcp]"))
+                .map(String::from)
+        });
 
     let init_resp = replies.iter().find(|v| v.get("id") == Some(&json!(1)));
     let list_resp = replies.iter().find(|v| v.get("id") == Some(&json!(2)));
 
     let Some(init_v) = init_resp else {
-        return fail("no initialize response received from MCP server".into());
+        let msg = match stderr_hint {
+            Some(hint) => format!("no initialize response received from MCP server ({hint})"),
+            None => "no initialize response received from MCP server".into(),
+        };
+        return fail(msg);
     };
     let server_name = init_v
         .pointer("/result/serverInfo/name")
@@ -764,41 +913,41 @@ fn cmd_test(args: &[String]) {
     }
 }
 
-/// Unified help for `donsetch mcp` and `donsetch setup`.
-pub fn help() {
+/// Help for `donsetch setup` (interactive agent setup & one-command connect).
+pub fn setup_help() {
     cli::print_header(
-        &format!("{DISPLAY_NAME} MCP & Agent Setup"),
-        "connect AI agents in one command, or run the MCP server",
+        &format!("{DISPLAY_NAME} Agent Setup"),
+        "connect AI agents safely with preview, replace guard, and automatic backups",
     );
     println!();
     println!(
         "  {} {}",
         cli::dim("Interactive Setup:"),
-        cli::bold("donsetch mcp")
+        cli::bold("donsetch setup [--project] [--use-path | --npx | --command PATH]")
     );
     println!(
         "  {} {}",
         cli::dim("One-Command Auto: "),
-        cli::bold("donsetch mcp connect <agent|all> [--project] [--dry-run]")
+        cli::bold("donsetch setup connect <agent|all> [--project] [--replace] [--dry-run]")
     );
     println!(
         "  {} {}",
-        cli::dim("MCP Daemon Mode:  "),
-        cli::bold("donsetch mcp --supervised  |  donsetch mcp --http [--port PORT]")
+        cli::dim("Interactive TUI:  "),
+        cli::bold("donsetch settings server")
     );
     println!();
-    println!("  Setup Commands");
+    println!("  Commands");
     cli::print_opt(
-        "donsetch mcp",
-        "Open interactive Crimson-Noir agent setup UI (when run in a terminal)",
+        "donsetch setup",
+        "Open interactive Crimson-Noir agent setup UI (every write confirms first)",
     );
     cli::print_opt(
         "connect <agent|all>",
-        "Auto-configure one agent (or all detected): hermes, opencode, omp, pi, claude-code, claude-desktop, codex, cursor, mcp-json",
+        "Configure one agent (or all detected): hermes, opencode, omp, pi, claude-code, claude-desktop, codex, cursor, mcp-json",
     );
     cli::print_opt(
         "remove <agent>",
-        "Remove DonSeTch cleanly from an agent's config (preserves everything else)",
+        "Remove DonSeTch cleanly from an agent's config (backs up original first)",
     );
     cli::print_opt(
         "status [--json]",
@@ -813,7 +962,11 @@ pub fn help() {
         "Verify a live MCP stdio handshake and confirm all 4 tools respond",
     );
     println!();
-    println!("  Setup Options");
+    println!("  Options");
+    cli::print_opt(
+        "--replace, --force",
+        "Overwrite an existing `donsetch` entry that differs (without this, differing entries are left untouched with a diff)",
+    );
     cli::print_opt(
         "--project",
         "Write to project-local config instead of global user config",
@@ -834,15 +987,56 @@ pub fn help() {
         "--dry-run",
         "Preview the exact config diff without modifying disk",
     );
+    cli::print_opt("--json", "Emit machine-readable JSON output");
     println!();
-    println!("  Server Transport Flags (used by MCP hosts)");
+    println!(
+        "  {}",
+        cli::dim(
+            "Safety: identical entries are a no-op; existing files are copied to <name>.donsetch-backup-<timestamp> before the first write."
+        )
+    );
+    println!();
+    cli::print_nav(&[
+        ("donsetch setup", "open interactive setup UI"),
+        (
+            "donsetch setup connect claude-code",
+            "auto-connect Claude Code",
+        ),
+        ("donsetch setup test", "verify live MCP handshake"),
+        ("donsetch mcp --help", "MCP server daemon flags"),
+    ]);
+}
+
+/// Help for `donsetch mcp` (MCP server daemon — stdio or Streamable HTTP).
+pub fn mcp_help() {
+    cli::print_header(
+        &format!("{DISPLAY_NAME} MCP Server"),
+        "start the stdio or Streamable HTTP MCP server",
+    );
+    println!();
+    println!(
+        "  {} {}",
+        cli::dim("Usage:           "),
+        cli::bold("donsetch mcp [--supervised | --stdio | --http] [--host HOST] [--port PORT]")
+    );
+    println!(
+        "  {} {}",
+        cli::dim("Connect Agents:  "),
+        cli::bold("donsetch setup  (or `donsetch settings server`)")
+    );
+    println!();
+    println!("  Server Transport Flags");
+    cli::print_opt(
+        "(no flags)",
+        "Start the stdio JSON-RPC MCP server (never edits agent config files)",
+    );
     cli::print_opt(
         "--supervised",
-        "Run stdio MCP server with crash-recovery supervisor (recommended)",
+        "Run stdio MCP server with crash-recovery supervisor (recommended for MCP hosts)",
     );
     cli::print_opt(
         "--stdio",
-        "Force raw stdio JSON-RPC server even when attached to a terminal",
+        "Explicitly select stdio JSON-RPC transport (default when HTTP is not enabled)",
     );
     cli::print_opt("--http", "Serve Streamable HTTP on /mcp instead of stdio");
     cli::print_opt(
@@ -859,9 +1053,17 @@ pub fn help() {
     println!("    DONSETCH_TRANSPORT__TIMEOUT_SECS=N Per-request timeout (default 300)");
     println!("    DONSETCH_TRANSPORT__CORS=1         Allow cross-origin requests");
     println!();
+    println!(
+        "  {}",
+        cli::dim(
+            "Note: `donsetch mcp` always starts the server. To configure AI agents, use `donsetch setup`."
+        )
+    );
+    println!();
     cli::print_nav(&[
-        ("donsetch mcp connect hermes", "auto-connect Hermes Agent"),
-        ("donsetch mcp connect opencode", "auto-connect OpenCode"),
+        ("donsetch setup", "connect AI agents interactively"),
+        ("donsetch setup test", "verify live MCP handshake"),
+        ("donsetch settings server", "configure transport in TUI"),
         ("donsetch doctor --mcp", "full MCP diagnostic"),
     ]);
 }
@@ -875,26 +1077,26 @@ mod tests {
     }
 
     #[test]
-    fn bare_mcp_opens_setup_only_in_interactive_tty_without_http_config() {
+    fn bare_mcp_always_serves_never_opens_setup() {
         let bare = argv(&["donsetch", "mcp"]);
-        assert!(is_setup_invocation(&bare, true, false));
-        // Piped MCP host spawning `donsetch mcp` MUST stay a stdio MCP daemon.
-        assert!(!is_setup_invocation(&bare, false, false));
-        // HTTP config overrides interactive setup so `donsetch mcp` starts HTTP server.
-        assert!(!is_setup_invocation(&bare, true, true));
+        assert!(
+            !is_setup_invocation(&bare),
+            "bare `donsetch mcp` must always start the server daemon, never the setup menu"
+        );
     }
 
     #[test]
-    fn transport_flags_always_run_daemon_and_setup_subcommands_always_run_setup() {
+    fn transport_flags_always_run_daemon_and_deprecated_setup_subcommands_route_to_setup() {
         for daemon_cmd in [
+            &["donsetch", "mcp"][..],
             &["donsetch", "mcp", "--supervised"][..],
             &["donsetch", "mcp", "--stdio"][..],
             &["donsetch", "mcp", "--http"][..],
             &["donsetch", "mcp", "--http", "--port", "9000"][..],
         ] {
             assert!(
-                !is_setup_invocation(&argv(daemon_cmd), true, false),
-                "daemon flag must never trigger setup UI: {daemon_cmd:?}"
+                !is_setup_invocation(&argv(daemon_cmd)),
+                "daemon invocation must never trigger setup UI: {daemon_cmd:?}"
             );
         }
         for setup_cmd in [
@@ -906,8 +1108,8 @@ mod tests {
             &["donsetch", "mcp", "test"][..],
         ] {
             assert!(
-                is_setup_invocation(&argv(setup_cmd), false, true),
-                "explicit setup subcommand must always route to setup: {setup_cmd:?}"
+                is_setup_invocation(&argv(setup_cmd)),
+                "explicit deprecated setup subcommand must still route to setup: {setup_cmd:?}"
             );
         }
     }
