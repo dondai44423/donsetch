@@ -836,12 +836,21 @@ mod tests {
         assert_eq!(step, 5);
         assert_eq!(steps.len(), 5);
         assert_eq!(steps[4]["action"], "cookies");
-        assert_eq!(steps[4]["optional"], true, "a failed cookie read must not stop the render");
-        assert_eq!(steps[3]["action"], "eval", "the render's own steps are unchanged");
+        assert_eq!(
+            steps[4]["optional"], true,
+            "a failed cookie read must not stop the render"
+        );
+        assert_eq!(
+            steps[3]["action"], "eval",
+            "the render's own steps are unchanged"
+        );
 
         let (reload, reload_step) = with_cookie_step(&reload_plan(Duration::from_secs(20)));
         assert_eq!(reload_step, 5);
-        assert_eq!(serde_json::from_str::<Value>(&reload).unwrap()[4]["action"], "cookies");
+        assert_eq!(
+            serde_json::from_str::<Value>(&reload).unwrap()[4]["action"],
+            "cookies"
+        );
     }
 
     #[test]
@@ -849,9 +858,16 @@ mod tests {
         // Captured from bladebro v4.9.0 on Windows, 2026-12-04 (httpbin.org).
         let text = r#"{"is_error":false,"ok":true,"text":"step 1: outcome: navigated → https://httpbin.org/cookies\nstep 2: see (77 chars):\n```\n{\n  \"cookies\": {\n    \"a\": \"1\"\n  }\n}\n```\nstep 3: js → result: \"{\\\"u\\\":\\\"https://httpbin.org/cookies\\\"}\"\nnote: the script returned a STRING containing JSON (parses as object{1}) - parse the value once more, or return the object directly from the script\nstep 4: a=1 domain=httpbin.org secure\nprobe=1 domain=httpbin.org secure\nb=x=y domain=httpbin.org secure\n\n⚠ url params: the final URL does not carry the requested query parameter(s) (dropped: a, b) — the site rewrote the request, so do not assume those filters or options were applied"}"#;
         let cookies = cookie_step_cookies(text, 4).expect("step 4 ran");
-        let names: Vec<_> = cookies.iter().map(|c| (c.name.as_str(), c.value.as_str())).collect();
+        let names: Vec<_> = cookies
+            .iter()
+            .map(|c| (c.name.as_str(), c.value.as_str()))
+            .collect();
         assert_eq!(names, [("a", "1"), ("probe", "1"), ("b", "x=y")]);
-        assert!(cookies.iter().all(|c| c.domain.as_deref() == Some("httpbin.org") && c.secure));
+        assert!(
+            cookies
+                .iter()
+                .all(|c| c.domain.as_deref() == Some("httpbin.org") && c.secure)
+        );
     }
 
     #[test]

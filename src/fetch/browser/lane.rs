@@ -401,7 +401,9 @@ impl Pool {
             "spawn #{spawn_no}: bladebro {} in lane{} (child pid {}, timeout {}s, locale {:?}, last answered {:?})",
             args.join(" "),
             lease.id,
-            child.id().map_or_else(|| "?".to_string(), |p| p.to_string()),
+            child
+                .id()
+                .map_or_else(|| "?".to_string(), |p| p.to_string()),
             timeout.as_secs(),
             crate::fetch::layer::active_locale(),
             std::fs::read_to_string(home.join(STAMP))
@@ -429,7 +431,10 @@ impl Pool {
                         if err.is_empty() {
                             "(empty)".to_string()
                         } else {
-                            err.chars().take(600).collect::<String>().replace('\n', " | ")
+                            err.chars()
+                                .take(600)
+                                .collect::<String>()
+                                .replace('\n', " | ")
                         }
                     );
                 }

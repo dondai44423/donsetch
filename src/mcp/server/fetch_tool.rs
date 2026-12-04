@@ -42,11 +42,13 @@ async fn fetch_with_budget(
         .scope(
             witness.clone(),
             run_with_budget(
-                Box::pin(crate::fetch::browser::trace::FETCH_ID.scope(
-                    fetch_id,
-                    crate::fetch::layer::CALLER_DEADLINE
-                        .scope(until, fetch_single(daemon, args, url)),
-                )),
+                Box::pin(
+                    crate::fetch::browser::trace::FETCH_ID.scope(
+                        fetch_id,
+                        crate::fetch::layer::CALLER_DEADLINE
+                            .scope(until, fetch_single(daemon, args, url)),
+                    ),
+                ),
                 deadline,
                 ctx,
                 || {
