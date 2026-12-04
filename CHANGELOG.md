@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- **Tier-2 browser lifecycle trace under `debug.ghost`:** with `donsetch settings set debug.ghost true` (or `DONGHOST_DEBUG=1`), every tier-2 render logs to stderr which fetch path asked for it (force, escalation, learned-host browser-first, post-extraction rescue, noscript hop), the lane lease and any lane skipped because another process holds it, the browser start and DevTools attach, pass-1/reload decisions, and every Bladebro process spawned with its arguments, exit status, duration and stderr. Lines carry the process id and a per-call fetch id, so browser launches can be counted per `web_fetch` call across overlapping calls and processes.
+
 ## [5.7.5] - 2026-12-01
 
 ### Added

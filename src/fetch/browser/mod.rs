@@ -29,6 +29,9 @@ pub mod lane;
 pub mod policy;
 pub mod render;
 pub mod store;
+pub mod trace;
+
+use trace::btrace;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -188,8 +191,15 @@ impl Tier2 {
         hint: render::RenderHint,
     ) -> Result<Rendered, String> {
         let started = Instant::now();
+        btrace!("render: start {url} (budget {}ms)", budget.as_millis());
         let lease = self.pool.lease_within(budget).await?;
         let cold = self.launch_ms(lease.id()) > 0;
+        btrace!(
+            "render: lane{} warmth {:?}, leased after {}ms",
+            lease.id(),
+            self.lane_warmth(lease.id()),
+            started.elapsed().as_millis()
+        );
         // Harvest rides along: the browser is already running for this render, and
         // the wire the page's own program uses only exists now. Fast path for a
         // warm lane: attach directly to the already-open DevTools port (~3 ms)
@@ -206,11 +216,21 @@ impl Tier2 {
                     lease.id()
                 ));
             }
-            if let Some(port) = cdp::port(&lease.home()).await
-                && let Ok(attached) = cdp::Sensor::attach(port).await
-            {
+            let known_port = cdp::port(&lease.home()).await;
+            let direct = match known_port {
+                Some(port) => cdp::Sensor::attach(port).await.map_err(|error| {
+                    btrace!("render: attach to recorded port {port} failed: {error}");
+                }),
+                None => {
+                    btrace!("render: no recorded DevTools port for lane{}", lease.id());
+                    Err(())
+                }
+            };
+            if let Ok(attached) = direct {
+                btrace!("render: attached to running browser on port {known_port:?}");
                 sensor = Some(attached);
             } else {
+                btrace!("render: falling back to ping (bladebro state tabs) to start the browser");
                 let ping_budget = left.min(Duration::from_secs(20));
                 match self.pool.ping(&lease, ping_budget).await {
                     Ok(_) => match cdp::port(&lease.home()).await {
@@ -245,6 +265,10 @@ impl Tier2 {
                 == norm_req
         });
         let plan = render::plan_with_hint(url, page, force_reload, hint);
+        btrace!(
+            "render: pass 1 (force_reload {force_reload}, sensor {}, harvest note {harvest_note:?})",
+            sensor.is_some()
+        );
         // The command must not outlive the caller's deadline: a lane that cannot
         // start inside the budget is a wall reported on time, not a read that
         // arrives after the caller stopped waiting.
@@ -262,6 +286,7 @@ impl Tier2 {
         {
             Ok(raw) => raw,
             Err(error) => {
+                btrace!("render: pass 1 failed: {error}");
                 // Clear last_url so a subsequent retry of this URL forces a
                 // fresh navigation instead of hitting Bladebro's `already here`.
                 self.pool.set_last_url(lease.id(), None);
@@ -307,10 +332,18 @@ impl Tier2 {
         let elapsed_after_p1 = started.elapsed();
         let post_pass1_left = budget.saturating_sub(elapsed_after_p1);
         let retry_elapsed_ceiling = Duration::from_secs(if cold { 20 } else { 16 });
+        let wants_reload = render::should_reload_challenge_with_hint(&rendered, url, hint);
+        btrace!(
+            "render: pass 1 done in {pass1_ms}ms, read_chars {}, walled {:?}, wants reload {wants_reload}, left {}ms",
+            rendered.read_chars,
+            rendered.walled,
+            post_pass1_left.as_millis()
+        );
         if post_pass1_left >= Duration::from_secs(4)
             && elapsed_after_p1 <= retry_elapsed_ceiling
-            && render::should_reload_challenge_with_hint(&rendered, url, hint)
+            && wants_reload
         {
+            btrace!("render: pass 2 (reload)");
             let pass2_started = Instant::now();
             let pass2_ceiling = post_pass1_left.min(Duration::from_secs(9));
             let retry_plan = render::reload_plan(render::page_budget(pass2_ceiling));
@@ -393,6 +426,7 @@ impl Tier2 {
             }
         }
         if harvesting && !cookies_captured {
+            btrace!("render: CDP gave no cookies, running bladebro state cookies");
             // Fallback only when CDP did not attach: read cookies via CLI from
             // the canonical landed URL so apex->www redirects capture the right jar.
             let cookie_budget = budget
@@ -418,6 +452,11 @@ impl Tier2 {
         // daemon tracks its own last-navigated URL in memory and would
         // short-circuit a repeat render of the exact same URL with `already here`
         // unless `force_reload` resets through Bladebro's own `about:blank` step.
+        btrace!(
+            "render: done in {}ms on lane{}, landed {landed}, tab parked {tab_parked}",
+            started.elapsed().as_millis(),
+            lease.id()
+        );
         self.pool.set_last_url(lease.id(), Some(landed));
         rendered.harvest_note = harvest_note;
         Ok(rendered)
