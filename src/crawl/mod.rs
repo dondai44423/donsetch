@@ -737,6 +737,7 @@ impl Crawler {
             };
             return Ok(planned);
         }
+        let prefetched_seed = planned.prefetched_seed.take();
         let store = executor::JobStore::default();
         let mut job = store.create(&planned.seed, plan, planned.model.clone())?;
         job.escalated_hosts = planned.seed_escalated_hosts;
@@ -744,10 +745,11 @@ impl Crawler {
         if job.tier2_renders > 0 || !job.escalated_hosts.is_empty() {
             let _ = store.save(&job);
         }
-        let mut result = executor::execute_with_escalator(
+        let mut result = executor::execute_with_seed(
             self.fetch.clone(),
             self.governor.clone(),
             self.escalator.clone(),
+            prefetched_seed,
             &opts,
             &store,
             job,

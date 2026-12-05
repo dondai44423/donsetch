@@ -384,7 +384,8 @@ impl Tier2 {
             btrace!("render: pass 2 (reload)");
             let pass2_started = Instant::now();
             let pass2_ceiling = post_pass1_left.min(Duration::from_secs(9));
-            let retry_plan = render::reload_plan(render::page_budget(pass2_ceiling));
+            let retry_plan =
+                render::retry_plan_for(url, render::page_budget(pass2_ceiling), ONE_COMMAND_RENDER);
             let (retry_plan, retry_cookie_step) = if plan_cookies {
                 render::with_cookie_step(&retry_plan)
             } else {

@@ -225,6 +225,37 @@ pub fn reload_plan(page_budget: Duration) -> String {
     Value::Array(steps).to_string()
 }
 
+/// Pass-2 retry plan for a transient challenge: on a persistent warm lane
+/// (`one_command_render == false`, Linux/macOS), reloads the open tab; under
+/// the Windows one-command workaround (`one_command_render == true`), where
+/// pass 1's Chrome already exited and pass 2 launches a fresh `about:blank`
+/// tab, navigates directly to `url` so the persisted profile cookies are
+/// actually sent to the target instead of reloading `about:blank`.
+pub fn retry_plan_for(url: &str, page_budget: Duration, one_command_render: bool) -> String {
+    if !one_command_render {
+        return reload_plan(page_budget);
+    }
+    let seconds = page_budget.as_secs().clamp(3, 5);
+    let steps = vec![
+        serde_json::json!({ "action": "goto", "url": url, "slim": true }),
+        serde_json::json!({
+            "action": "wait",
+            "condition": "js",
+            "js": READY,
+            "timeout": seconds,
+            "optional": true,
+            "slim": true,
+        }),
+        serde_json::json!({ "action": "see", "mode": "content", "slim": true }),
+        serde_json::json!({
+            "action": "eval",
+            "js": SNAPSHOT_JS,
+            "slim": true,
+        }),
+    ];
+    Value::Array(steps).to_string()
+}
+
 /// Append an optional `cookies` step to a render plan, so the lane's cookies
 /// come back from the render command itself. Returns the new plan and that
 /// step's 1-based number, for [`cookie_step_cookies`].
@@ -851,6 +882,25 @@ mod tests {
             serde_json::from_str::<Value>(&reload).unwrap()[4]["action"],
             "cookies"
         );
+    }
+
+    #[test]
+    fn one_command_retry_plan_navigates_to_url_instead_of_reloading_blank() {
+        let win_plan = retry_plan_for("https://a.test/challenge", Duration::from_secs(9), true);
+        let win_steps: Value = serde_json::from_str(&win_plan).unwrap();
+        assert_eq!(win_steps[0]["action"], "goto");
+        assert_eq!(win_steps[0]["url"], "https://a.test/challenge");
+        let (with_cookies, step) = with_cookie_step(&win_plan);
+        assert_eq!(step, 5);
+        assert_eq!(
+            serde_json::from_str::<Value>(&with_cookies).unwrap()[4]["action"],
+            "cookies"
+        );
+
+        // Negative: persistent Unix lanes keep the in-tab reload action.
+        let unix_plan = retry_plan_for("https://a.test/challenge", Duration::from_secs(9), false);
+        let unix_steps: Value = serde_json::from_str(&unix_plan).unwrap();
+        assert_eq!(unix_steps[0]["action"], "reload");
     }
 
     #[test]

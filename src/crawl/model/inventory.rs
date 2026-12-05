@@ -510,6 +510,12 @@ impl<'a> Collector<'a> {
         {
             self.feed(&feed, &feed_url);
         }
+        // A valid 200 ContentOk standalone page with zero same-host outlinks
+        // (such as https://example.com) must still appear in its own inventory
+        // instead of producing an empty 0-page crawl.
+        if self.urls.is_empty() {
+            self.add(base.as_str(), None, None, "seed-link", &base);
+        }
     }
 
     /// One bounded hop through the site's own hub pages. Only when the

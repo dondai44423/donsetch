@@ -435,3 +435,23 @@ async fn a_sitemap_index_with_zero_in_scope_urls_falls_back_to_the_seed() {
     assert_eq!(out.inventory.source, "seed-links");
     assert_eq!(out.summary.urls, 2, "{:?}", out.summary);
 }
+
+#[tokio::test]
+async fn standalone_seed_with_no_same_host_links_keeps_seed_in_inventory() {
+    let seed = "https://standalone.example/";
+    let html = r#"<html><body><h1>Example Domain</h1><p>This domain is for use in documentation examples.</p><a href="https://iana.org/domains">More info</a></body></html>"#;
+    let map = pages(&[
+        ("https://standalone.example/llms.txt", 404, "not found"),
+        ("https://standalone.example/sitemap.xml", 404, "not found"),
+        (
+            "https://standalone.example/sitemap_index.xml",
+            404,
+            "not found",
+        ),
+        (seed, 200, html),
+    ]);
+    let (out, _hits) = run(seed, map, Robots::default(), options()).await;
+    assert_eq!(out.inventory.source, "seed-links");
+    assert_eq!(out.summary.urls, 1, "{:?}", out.summary);
+    assert_eq!(out.map, vec![seed.to_string()]);
+}
