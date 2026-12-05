@@ -29,6 +29,9 @@ pub mod lane;
 pub mod policy;
 pub mod render;
 pub mod store;
+pub mod trace;
+
+use trace::btrace;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -50,6 +53,25 @@ pub enum LaneWarmth {
     Idle,
     Cold,
 }
+
+// TEMPORARY WORKAROUND (Windows): Bladebro on Windows does not keep a lane's
+// daemon, and so its Chrome, alive after the command that started it. Every
+// `bladebro` command launches its own Chrome (measured 2026-12-04 on bladebro
+// v4.9.0: two `bladebro state tabs` in one lane print `launching Chrome` twice,
+// and nothing listens on the first one's DevTools port once it exits). A render
+// used to run three commands (`state tabs` to start the browser for the
+// DevTools sensor, the `run` plan, `state cookies` as a fallback), so it opened
+// up to three browser windows and paid three Chrome starts, while the sensor
+// never found a live port.
+//
+// With this on, a render is one command: no start ping, no DevTools sensor, and
+// cookies come from a `cookies` step appended to the render plan. Lost
+// meanwhile: the harvest of the page's API requests on Windows (the sensor never
+// attached there anyway). The fix belongs in Bladebro; remove this when a second
+// `bladebro state tabs` in the same lane no longer prints `launching Chrome`.
+/// True where a tier-2 render must be a single Bladebro command (Windows; see
+/// the comment above).
+pub(crate) const ONE_COMMAND_RENDER: bool = cfg!(windows);
 
 /// One tier-2 escalation's answer (what a lane returned, plus what it cost).
 pub use render::Rendered;
@@ -188,8 +210,15 @@ impl Tier2 {
         hint: render::RenderHint,
     ) -> Result<Rendered, String> {
         let started = Instant::now();
+        btrace!("render: start {url} (budget {}ms)", budget.as_millis());
         let lease = self.pool.lease_within(budget).await?;
         let cold = self.launch_ms(lease.id()) > 0;
+        btrace!(
+            "render: lane{} warmth {:?}, leased after {}ms",
+            lease.id(),
+            self.lane_warmth(lease.id()),
+            started.elapsed().as_millis()
+        );
         // Harvest rides along: the browser is already running for this render, and
         // the wire the page's own program uses only exists now. Fast path for a
         // warm lane: attach directly to the already-open DevTools port (~3 ms)
@@ -198,7 +227,13 @@ impl Tier2 {
         let harvesting = harvest_configured();
         let mut sensor = None;
         let mut harvest_note = String::new();
-        if harvesting {
+        if harvesting && ONE_COMMAND_RENDER {
+            // Workaround (see ONE_COMMAND_RENDER): no browser outlives a command,
+            // so there is nothing to attach to before the render's own command.
+            harvest_note =
+                "network capture is off on Windows: each Bladebro command starts its own browser"
+                    .into();
+        } else if harvesting {
             let left = budget.saturating_sub(started.elapsed());
             if left < Duration::from_secs(2) {
                 return Err(format!(
@@ -206,11 +241,21 @@ impl Tier2 {
                     lease.id()
                 ));
             }
-            if let Some(port) = cdp::port(&lease.home()).await
-                && let Ok(attached) = cdp::Sensor::attach(port).await
-            {
+            let known_port = cdp::port(&lease.home()).await;
+            let direct = match known_port {
+                Some(port) => cdp::Sensor::attach(port).await.map_err(|error| {
+                    btrace!("render: attach to recorded port {port} failed: {error}");
+                }),
+                None => {
+                    btrace!("render: no recorded DevTools port for lane{}", lease.id());
+                    Err(())
+                }
+            };
+            if let Ok(attached) = direct {
+                btrace!("render: attached to running browser on port {known_port:?}");
                 sensor = Some(attached);
             } else {
+                btrace!("render: falling back to ping (bladebro state tabs) to start the browser");
                 let ping_budget = left.min(Duration::from_secs(20));
                 match self.pool.ping(&lease, ping_budget).await {
                     Ok(_) => match cdp::port(&lease.home()).await {
@@ -245,6 +290,17 @@ impl Tier2 {
                 == norm_req
         });
         let plan = render::plan_with_hint(url, page, force_reload, hint);
+        // Workaround (see ONE_COMMAND_RENDER): read cookies inside the render.
+        let plan_cookies = harvesting && ONE_COMMAND_RENDER;
+        let (plan, cookie_step) = if plan_cookies {
+            render::with_cookie_step(&plan)
+        } else {
+            (plan, 0)
+        };
+        btrace!(
+            "render: pass 1 (force_reload {force_reload}, sensor {}, harvest note {harvest_note:?})",
+            sensor.is_some()
+        );
         // The command must not outlive the caller's deadline: a lane that cannot
         // start inside the budget is a wall reported on time, not a read that
         // arrives after the caller stopped waiting.
@@ -262,6 +318,7 @@ impl Tier2 {
         {
             Ok(raw) => raw,
             Err(error) => {
+                btrace!("render: pass 1 failed: {error}");
                 // Clear last_url so a subsequent retry of this URL forces a
                 // fresh navigation instead of hitting Bladebro's `already here`.
                 self.pool.set_last_url(lease.id(), None);
@@ -284,6 +341,12 @@ impl Tier2 {
             }
         };
         rendered.pass1_ms = pass1_ms;
+        let mut cookies_captured = false;
+        if let Some(cookies) = render::cookie_step_cookies(&text, cookie_step) {
+            btrace!("render: plan's cookies step read {} cookies", cookies.len());
+            rendered.cookies = cookies;
+            cookies_captured = true;
+        }
 
         // Reject an obvious mid-render tab mismatch before deciding whether to
         // reload, so we never reload another process's page.
@@ -307,13 +370,26 @@ impl Tier2 {
         let elapsed_after_p1 = started.elapsed();
         let post_pass1_left = budget.saturating_sub(elapsed_after_p1);
         let retry_elapsed_ceiling = Duration::from_secs(if cold { 20 } else { 16 });
+        let wants_reload = render::should_reload_challenge_with_hint(&rendered, url, hint);
+        btrace!(
+            "render: pass 1 done in {pass1_ms}ms, read_chars {}, walled {:?}, wants reload {wants_reload}, left {}ms",
+            rendered.read_chars,
+            rendered.walled,
+            post_pass1_left.as_millis()
+        );
         if post_pass1_left >= Duration::from_secs(4)
             && elapsed_after_p1 <= retry_elapsed_ceiling
-            && render::should_reload_challenge_with_hint(&rendered, url, hint)
+            && wants_reload
         {
+            btrace!("render: pass 2 (reload)");
             let pass2_started = Instant::now();
             let pass2_ceiling = post_pass1_left.min(Duration::from_secs(9));
             let retry_plan = render::reload_plan(render::page_budget(pass2_ceiling));
+            let (retry_plan, retry_cookie_step) = if plan_cookies {
+                render::with_cookie_step(&retry_plan)
+            } else {
+                (retry_plan, 0)
+            };
             rendered.reloaded = true;
             if let Ok(retry_raw) = self
                 .pool
@@ -332,6 +408,15 @@ impl Tier2 {
                         || (retried.walled.is_none() && rendered.walled.is_some()))
                 {
                     retried.nav_url = retried.nav_url.or(rendered.nav_url);
+                    // The reloaded page's jar, when its plan read one; else
+                    // pass 1's (the reload keeps pass 1's cookies anyway).
+                    match render::cookie_step_cookies(&retry_text, retry_cookie_step) {
+                        Some(cookies) => {
+                            retried.cookies = cookies;
+                            cookies_captured = true;
+                        }
+                        None => retried.cookies = std::mem::take(&mut rendered.cookies),
+                    }
                     retried.pass1_ms = pass1_ms;
                     retried.pass2_ms = pass2_ms;
                     retried.reloaded = true;
@@ -352,8 +437,10 @@ impl Tier2 {
         rendered.lane = lease.id();
         rendered.cold = cold;
         rendered.url = url.to_string();
-        let mut cookies_captured = false;
-        let mut tab_parked = false;
+        // Workaround (see ONE_COMMAND_RENDER): the render's Chrome exited with
+        // its command, so there is no tab to park, and trying costs a ~2 s
+        // DevTools connect to a dead port. Counted as already parked.
+        let mut tab_parked = ONE_COMMAND_RENDER;
         let mut nav_events = Vec::new();
         if let Some(sensor) = sensor {
             let mut cookie_urls = vec![url.to_string()];
@@ -392,7 +479,10 @@ impl Tier2 {
                 return Err(mismatch);
             }
         }
-        if harvesting && !cookies_captured {
+        // Never under the workaround: a separate command would start one more
+        // browser just to read a jar the render plan already tried to read.
+        if harvesting && !cookies_captured && !ONE_COMMAND_RENDER {
+            btrace!("render: CDP gave no cookies, running bladebro state cookies");
             // Fallback only when CDP did not attach: read cookies via CLI from
             // the canonical landed URL so apex->www redirects capture the right jar.
             let cookie_budget = budget
@@ -418,6 +508,11 @@ impl Tier2 {
         // daemon tracks its own last-navigated URL in memory and would
         // short-circuit a repeat render of the exact same URL with `already here`
         // unless `force_reload` resets through Bladebro's own `about:blank` step.
+        btrace!(
+            "render: done in {}ms on lane{}, landed {landed}, tab parked {tab_parked}",
+            started.elapsed().as_millis(),
+            lease.id()
+        );
         self.pool.set_last_url(lease.id(), Some(landed));
         rendered.harvest_note = harvest_note;
         Ok(rendered)

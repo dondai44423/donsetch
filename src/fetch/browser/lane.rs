@@ -18,6 +18,8 @@ use std::time::Duration;
 
 use crate::config::SeedMode;
 
+use super::trace::{self, btrace};
+
 /// Files and directories Chrome locks while running or rebuilds on demand. A
 /// seeded copy skips them the way the source tool does: a locked `Cookies` file
 /// is not worth refusing a lane over, and the caches are hundreds of megabytes
@@ -252,10 +254,16 @@ impl Pool {
                             chosen = Some((id, Some(file)));
                             break;
                         }
-                        Ok(None) => continue,
+                        Ok(None) => {
+                            btrace!("lease: lane{id} held by another process, skipping");
+                            continue;
+                        }
                         // If the lock file cannot be created (e.g. read-only test
                         // root), fall back to in-process exclusion for this slot.
-                        Err(_) => {
+                        Err(error) => {
+                            btrace!(
+                                "lease: lane{id} lock file failed ({error}), using in-process exclusion only"
+                            );
                             free.remove(idx);
                             chosen = Some((id, None));
                             break;
@@ -265,6 +273,7 @@ impl Pool {
                 chosen
             };
             if let Some((id, file_lock)) = picked {
+                btrace!("lease: got lane{id}");
                 return Ok(Lease {
                     pool: self,
                     id,
@@ -383,9 +392,24 @@ impl Pool {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
+        let spawn_no = trace::next_spawn();
+        let spawn_started = std::time::Instant::now();
         let mut child = command
             .spawn()
             .map_err(|error| format!("bladebro did not start: {error}"))?;
+        btrace!(
+            "spawn #{spawn_no}: bladebro {} in lane{} (child pid {}, timeout {}s, locale {:?}, last answered {:?})",
+            args.join(" "),
+            lease.id,
+            child
+                .id()
+                .map_or_else(|| "?".to_string(), |p| p.to_string()),
+            timeout.as_secs(),
+            crate::fetch::layer::active_locale(),
+            std::fs::read_to_string(home.join(STAMP))
+                .ok()
+                .map(|s| s.trim().to_string()),
+        );
         if let Some(payload) = stdin_bytes
             && let Some(mut stdin) = child.stdin.take()
         {
@@ -393,7 +417,38 @@ impl Pool {
             let _ = stdin.write_all(payload).await;
             let _ = stdin.shutdown().await;
         }
-        match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        let waited = tokio::time::timeout(timeout, child.wait_with_output()).await;
+        if trace::on() {
+            match &waited {
+                Ok(Ok(output)) => {
+                    let err = String::from_utf8_lossy(&output.stderr);
+                    let err = err.trim();
+                    btrace!(
+                        "spawn #{spawn_no}: exited {} after {}ms, stdout {} bytes, stderr: {}",
+                        output.status,
+                        spawn_started.elapsed().as_millis(),
+                        output.stdout.len(),
+                        if err.is_empty() {
+                            "(empty)".to_string()
+                        } else {
+                            err.chars()
+                                .take(600)
+                                .collect::<String>()
+                                .replace('\n', " | ")
+                        }
+                    );
+                }
+                Ok(Err(error)) => btrace!(
+                    "spawn #{spawn_no}: wait failed after {}ms: {error}",
+                    spawn_started.elapsed().as_millis()
+                ),
+                Err(_) => btrace!(
+                    "spawn #{spawn_no}: timed out after {}ms, child killed",
+                    spawn_started.elapsed().as_millis()
+                ),
+            }
+        }
+        match waited {
             Ok(Ok(output)) => {
                 if output.status.success() {
                     // A lane that answered is a lane that is up: the next
@@ -437,6 +492,7 @@ impl Pool {
     }
 
     pub(crate) async fn stop(&self, id: usize) {
+        btrace!("stop: bladebro stop in lane{id}");
         self.set_last_url(id, None);
         let home = self.cfg.root.join(format!("lane{id}"));
         if !home.is_dir() {

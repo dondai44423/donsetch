@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::egress::request_route::RequestRoute;
+use crate::fetch::browser::trace::btrace;
 
 /// State selected once for the whole call.
 struct FetchCall {
@@ -26,13 +27,27 @@ async fn fetch_with_budget(
     // The encounter plans inside the caller's deadline (`fetch::v5`); without
     // one it keeps its own budget.
     let until = started + deadline.unwrap_or(std::time::Duration::from_secs(86_400));
+    let fetch_id = crate::fetch::browser::trace::next_fetch_id();
+    if crate::fetch::browser::trace::on() {
+        crate::fetch::browser::trace::write_as(
+            &format!("f{fetch_id}"),
+            format_args!(
+                "fetch: start {url} (tier2 {:?}, deadline {:?})",
+                args.get("tier2"),
+                deadline
+            ),
+        );
+    }
     let mut result = FETCH_TRACE
         .scope(
             witness.clone(),
             run_with_budget(
                 Box::pin(
-                    crate::fetch::layer::CALLER_DEADLINE
-                        .scope(until, fetch_single(daemon, args, url)),
+                    crate::fetch::browser::trace::FETCH_ID.scope(
+                        fetch_id,
+                        crate::fetch::layer::CALLER_DEADLINE
+                            .scope(until, fetch_single(daemon, args, url)),
+                    ),
                 ),
                 deadline,
                 ctx,
@@ -1497,6 +1512,7 @@ async fn fetch_single_inner(
             0,
         );
         let budget = browser_budget();
+        btrace!("fetch: tier2=force render for {url}");
         let rendered = match tier.render(&url, budget).await {
             Ok(rendered) => rendered,
             Err(error) => {
@@ -1747,6 +1763,10 @@ async fn fetch_single_inner(
         let escalated = match out.as_ref() {
             Some(tier1) => {
                 let proxied = call.route.proxy_for(&url).ok().flatten().is_some();
+                btrace!(
+                    "fetch: tier-1 result class {:?}, consulting tier2_escalate for {url}",
+                    tier1.class
+                );
                 tier2_escalate(daemon, &host, &url, tier1, call, proxied, &mut trace).await
             }
             None => None,
@@ -2276,6 +2296,9 @@ async fn fetch_single_inner(
             gate: prev.gate,
         };
         let proxied = call.route.proxy_for(&url).ok().flatten().is_some();
+        btrace!(
+            "fetch: post-extraction rescue (wall_like {wall_like}), consulting tier2_escalate for {url}"
+        );
         if let Some((rendered_out, age)) =
             tier2_escalate(daemon, &host, &url, &stub, call, proxied, &mut trace).await
         {
@@ -2374,6 +2397,10 @@ async fn fetch_single_inner(
                 Value::Array(a) => a,
                 _ => Vec::new(),
             };
+            btrace!(
+                "fetch: noscript hop from {url} to {target}, recursing with tier2={:?}",
+                args.get("tier2")
+            );
             let mut args2 = args.clone();
             args2["_noscript_hop"] = json!(true);
             let mut res = Box::pin(fetch_single_inner(daemon, &args2, &target, call)).await;
@@ -2805,6 +2832,7 @@ async fn tier2_escalate(
             | donsetch_fetch::Class::WallIdentity
     );
     let hint = memory.render_hint(is_challenge);
+    btrace!("fetch: tier2_escalate renders {url} (challenge {is_challenge})");
     let rendered = match tier.render_with_hint(url, remaining_budget, hint).await {
         Ok(rendered) => rendered,
         Err(error) => {
@@ -3020,6 +3048,7 @@ async fn tier2_first(
     );
     let remaining_budget = browser_budget();
     let hint = profile.render_hint(local_failing);
+    btrace!("fetch: tier2_first renders {url} (learned host, local failing {local_failing})");
     let rendered = match tier.render_with_hint(url, remaining_budget, hint).await {
         Ok(rendered) => rendered,
         Err(error) => {

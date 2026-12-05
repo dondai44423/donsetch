@@ -1,5 +1,15 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- **Tier-2 browser lifecycle trace under `debug.ghost`:** with `donsetch settings set debug.ghost true` (or `DONGHOST_DEBUG=1`), every tier-2 render logs to stderr which fetch path asked for it (force, escalation, learned-host browser-first, post-extraction rescue, noscript hop), the lane lease and any lane skipped because another process holds it, the browser start and DevTools attach, pass-1/reload decisions, and every Bladebro process spawned with its arguments, exit status, duration and stderr. Lines carry the process id and a per-call fetch id, so browser launches can be counted per `web_fetch` call across overlapping calls and processes.
+
+### Fixed
+
+- **One browser window per tier-2 render on Windows (temporary workaround):** Bladebro on Windows does not keep a lane's daemon alive after the command that started it, so every Bladebro command launched its own Chrome, and a render that ran up to three commands (`state tabs`, `run`, `state cookies`) opened up to three browser windows. On Windows a render is now a single `bladebro run` command: no browser-start ping, no DevTools sensor, cookies read by a `cookies` step appended to the render and reload plans, and no tab parking against an exited browser. A forced render of a React page went from 3 Chrome launches and 19.3 s to 1 launch and 7.2 s. Mined API-contract harvest is unavailable on Windows until Bladebro keeps its daemon alive (it never attached there before either); Linux and macOS are unchanged.
+
 ## [5.7.7] - 2026-12-02
 
 ### Fixed
