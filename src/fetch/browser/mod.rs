@@ -73,6 +73,27 @@ pub enum LaneWarmth {
 /// the comment above).
 pub(crate) const ONE_COMMAND_RENDER: bool = cfg!(windows);
 
+/// True when a render on a lane with this launch estimate starts its browser
+/// first: always under the one-command render, otherwise when the lane is not
+/// warm.
+fn render_is_cold(one_command_render: bool, launch_ms: u64) -> bool {
+    // Under the one-command render every command launches its own Chrome, so
+    // the lane's recorded warmth says nothing about this render.
+    one_command_render || launch_ms > 0
+}
+
+/// Most time pass 2 may take out of `left`, the caller's remaining budget:
+/// at most 9 s, or all of `left` under the one-command render.
+fn pass2_ceiling(left: Duration, one_command_render: bool) -> Duration {
+    // A reload in a running browser lands in seconds; under the one-command
+    // render pass 2 starts its own Chrome and takes about as long as pass 1.
+    if one_command_render {
+        left
+    } else {
+        left.min(Duration::from_secs(9))
+    }
+}
+
 /// One tier-2 escalation's answer (what a lane returned, plus what it cost).
 pub use render::Rendered;
 
@@ -212,7 +233,7 @@ impl Tier2 {
         let started = Instant::now();
         btrace!("render: start {url} (budget {}ms)", budget.as_millis());
         let lease = self.pool.lease_within(budget).await?;
-        let cold = self.launch_ms(lease.id()) > 0;
+        let cold = render_is_cold(ONE_COMMAND_RENDER, self.launch_ms(lease.id()));
         btrace!(
             "render: lane{} warmth {:?}, leased after {}ms",
             lease.id(),
@@ -383,7 +404,7 @@ impl Tier2 {
         {
             btrace!("render: pass 2 (reload)");
             let pass2_started = Instant::now();
-            let pass2_ceiling = post_pass1_left.min(Duration::from_secs(9));
+            let pass2_ceiling = pass2_ceiling(post_pass1_left, ONE_COMMAND_RENDER);
             let retry_plan =
                 render::retry_plan_for(url, render::page_budget(pass2_ceiling), ONE_COMMAND_RENDER);
             let (retry_plan, retry_cookie_step) = if plan_cookies {
@@ -782,5 +803,26 @@ mod tests {
     fn the_lane_root_lives_under_the_cache_dir() {
         let root = root();
         assert!(root.ends_with("browser"), "{}", root.display());
+    }
+
+    #[test]
+    fn a_one_command_render_is_cold_even_on_a_warm_lane() {
+        assert!(render_is_cold(true, 0));
+        assert!(render_is_cold(true, WARM_RESTART_MS));
+        // Negative: a persistent lane keeps its recorded warmth.
+        assert!(!render_is_cold(false, 0));
+        assert!(render_is_cold(false, WARM_RESTART_MS));
+        assert!(render_is_cold(false, COLD_LAUNCH_MS));
+    }
+
+    #[test]
+    fn a_one_command_pass_2_gets_the_whole_remaining_budget() {
+        let left = Duration::from_millis(23_145);
+        assert_eq!(pass2_ceiling(left, true), left);
+        // Negative: a reload in a running browser stays capped at 9 s, and
+        // never exceeds what is left.
+        assert_eq!(pass2_ceiling(left, false), Duration::from_secs(9));
+        let short = Duration::from_secs(5);
+        assert_eq!(pass2_ceiling(short, false), short);
     }
 }
