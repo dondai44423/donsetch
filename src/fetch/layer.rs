@@ -213,6 +213,9 @@ pub struct Document<'a> {
     pub referer: Option<&'a str>,
     /// Asked before every redirect hop is dialed (crawl scope and robots).
     pub gate: Option<RedirectGate>,
+    /// Override the v5 per-origin pacing floor (`None` keeps the default 900 ms
+    /// floor; crawl passes `Some(Duration::ZERO)` because `Governor` owns crawl pacing).
+    pub pace: Option<Duration>,
 }
 
 /// A one-shot request as the product describes it.
@@ -266,6 +269,9 @@ impl LayerFetcher {
         request.allow_private = crate::config::cfg().fetch.allow_private_egress;
         request.learn = document.learn;
         request.cache = document.learn && !document.skip_cache;
+        if let Some(pace) = document.pace {
+            request.pace = pace;
+        }
         request.deadline = document_budget();
         let cancel = donsetch_fetch::Cancel::new();
         request.policy = donsetch_fetch::Policy {

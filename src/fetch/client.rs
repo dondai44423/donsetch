@@ -184,6 +184,36 @@ impl Fetcher {
             pool_pick,
             None,
             redirect_gate,
+            None,
+        )
+        .await
+    }
+
+    /// Crawl document read: identical to [`Fetcher::fetch_via_jar_opts`], except
+    /// the v5 layer's flat 900 ms per-origin sleep is lifted (`Duration::ZERO`)
+    /// because the crawl [`crate::crawl::governor::Governor`] already owns
+    /// per-host pacing, `Crawl-delay`, and 429/503 backoff.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn fetch_for_crawl(
+        &self,
+        url_str: &str,
+        proxy: Option<&proxy::Proxy>,
+        use_jar: bool,
+        referer: Option<&str>,
+        skip_cache: bool,
+        pool_pick: bool,
+        redirect_gate: Option<RedirectGate>,
+    ) -> Result<FetchOutcome, FetchError> {
+        self.document(
+            url_str,
+            proxy,
+            use_jar,
+            referer,
+            skip_cache,
+            pool_pick,
+            None,
+            redirect_gate,
+            Some(Duration::ZERO),
         )
         .await
     }
@@ -199,6 +229,7 @@ impl Fetcher {
         pool_pick: bool,
         route_override: Option<&RequestRoute>,
         redirect_gate: Option<RedirectGate>,
+        pace: Option<Duration>,
     ) -> Result<FetchOutcome, FetchError> {
         // Centralized URL safety gate: scheme, credentials, localhost and
         // private literals, before any route is chosen. The DNS-aware tier
@@ -249,6 +280,7 @@ impl Fetcher {
                 skip_cache,
                 referer,
                 gate: redirect_gate,
+                pace,
             })
             .await;
         if let (Some(pool), Some((host, id))) = (&self.egress, &pool_lane_key) {
@@ -466,7 +498,7 @@ impl Fetcher {
         url_str: &str,
         route: Option<&RequestRoute>,
     ) -> Result<FetchOutcome, FetchError> {
-        self.document(url_str, None, true, None, false, true, route, None)
+        self.document(url_str, None, true, None, false, true, route, None, None)
             .await
     }
 }

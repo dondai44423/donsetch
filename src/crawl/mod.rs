@@ -418,6 +418,9 @@ pub struct CrawlResult {
     pub seed_escalated_hosts: Vec<String>,
     /// Tier-2 renders spent during seed/map preflight (0 when none ran).
     pub seed_tier2_renders: usize,
+    /// Seed page already fetched during preflight so the executor can reuse it
+    /// without spending a duplicate request (and knows the seed host is clean).
+    pub(crate) prefetched_seed: Option<FetchedPage>,
 }
 
 /// v3: (done, queued) : fired per completed page, throttled by the caller.
@@ -503,7 +506,7 @@ impl Default for CrawlOptions {
             exclude_paths: Vec::new(),
             same_host: true,
             deadline: Duration::from_secs(120),
-            concurrency: 1,
+            concurrency: 8,
             respect_robots: true,
             dataset: false,
             plan_explain: false,
@@ -634,6 +637,7 @@ impl Crawler {
                 delta: Some(delta),
                 seed_escalated_hosts: Vec::new(),
                 seed_tier2_renders: 0,
+                prefetched_seed: None,
             });
         }
         let plan_opts = CrawlOptions {
@@ -789,7 +793,8 @@ impl Crawler {
             mode: CrawlMode::Plan,
             ..opts.clone()
         };
-        let planned = Box::pin(self.crawl(seed, plan_opts, None)).await?;
+        let mut planned = Box::pin(self.crawl(seed, plan_opts, None)).await?;
+        let prefetched_seed = planned.prefetched_seed.take();
         let plan = planned
             .plan
             .ok_or_else(|| "run: plan mode returned no plan".to_string())?;
@@ -809,10 +814,11 @@ impl Crawler {
         if job.tier2_renders > 0 || !job.escalated_hosts.is_empty() || job.wall.is_some() {
             let _ = store.save(&job);
         }
-        executor::execute_with_escalator(
+        executor::execute_with_seed(
             self.fetch.clone(),
             self.governor.clone(),
             self.escalator.clone(),
+            prefetched_seed,
             &opts,
             &store,
             job,
@@ -962,11 +968,15 @@ impl Crawler {
                 && Instant::now() < deadline_at
                 && let Some(lane) = seed_lane
             {
-                let wait = self
-                    .governor
-                    .wait_for(&seed_host, &lane, 0)
-                    .min(deadline_at.saturating_duration_since(Instant::now()));
-                tokio::time::sleep(wait).await;
+                if self.governor.has_crawl_delay(&seed_host) {
+                    let wait = self
+                        .governor
+                        .wait_for(&seed_host, &lane, 0)
+                        .min(deadline_at.saturating_duration_since(Instant::now()));
+                    if !wait.is_zero() {
+                        tokio::time::sleep(wait).await;
+                    }
+                }
                 // The seed hop is identity resolution, not a scoped
                 // crawl step: its redirect may adopt a new host by
                 // design (short URLs, www moves), so it stays
@@ -1038,7 +1048,7 @@ impl Crawler {
         // etc.) as a safety net.
         let mut opts = opts;
         if opts.include_paths.is_empty()
-            && let Some(scope) = frontier::auto_scope(seed_url.path())
+            && let Some(scope) = frontier::auto_scope_for_seed(&requested_seed, &seed_url)
         {
             opts.include_paths = vec![scope];
         }
@@ -1200,6 +1210,7 @@ impl Crawler {
                 delta: None,
                 seed_escalated_hosts,
                 seed_tier2_renders,
+                prefetched_seed: seed_page,
             });
         }
 

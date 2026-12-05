@@ -210,6 +210,7 @@ pub struct Session {
     /// processes on one file keep each other's learning.
     disk: Mutex<Disk>,
     idle: Mutex<Vec<fetch::Worker>>,
+    pool: std::sync::Arc<http::SharedPool>,
     cache: std::sync::Arc<cache::PageCache>,
     /// The state file, when the session persists.
     path: Option<std::path::PathBuf>,
@@ -272,6 +273,7 @@ impl Session {
             }),
             state: Mutex::new(state),
             idle: Mutex::new(Vec::new()),
+            pool: std::sync::Arc::new(http::SharedPool::new()),
             cache: std::sync::Arc::new(cache),
             path,
         }
@@ -317,7 +319,11 @@ impl Session {
         options.engine.wall = options.engine.wall.min(request.deadline);
 
         let mut worker = lock(&self.idle).pop().unwrap_or_else(|| {
-            fetch::Worker::learning(state::State::default(), std::sync::Arc::clone(&self.cache))
+            fetch::Worker::learning_pooled(
+                state::State::default(),
+                std::sync::Arc::clone(&self.cache),
+                std::sync::Arc::clone(&self.pool),
+            )
         });
         let before = if request.learn {
             lock(&self.state).clone()
@@ -341,7 +347,11 @@ impl Session {
     /// `body:`, `request:`, `redirect:`, `denied:`, `identity:`.
     pub fn once(&self, once: &Once) -> Result<Reply, String> {
         let mut worker = lock(&self.idle).pop().unwrap_or_else(|| {
-            fetch::Worker::learning(state::State::default(), std::sync::Arc::clone(&self.cache))
+            fetch::Worker::learning_pooled(
+                state::State::default(),
+                std::sync::Arc::clone(&self.cache),
+                std::sync::Arc::clone(&self.pool),
+            )
         });
         let before = if once.cookies {
             lock(&self.state).clone()
@@ -533,7 +543,11 @@ impl Session {
         timeout: std::time::Duration,
     ) -> CookieProof {
         let mut worker = lock(&self.idle).pop().unwrap_or_else(|| {
-            fetch::Worker::learning(state::State::default(), std::sync::Arc::clone(&self.cache))
+            fetch::Worker::learning_pooled(
+                state::State::default(),
+                std::sync::Arc::clone(&self.cache),
+                std::sync::Arc::clone(&self.pool),
+            )
         });
         let snapshot = lock(&self.state).clone();
         worker.swap_state(snapshot);
@@ -555,7 +569,11 @@ impl Session {
         timeout: std::time::Duration,
     ) -> ContractProof {
         let mut worker = lock(&self.idle).pop().unwrap_or_else(|| {
-            fetch::Worker::learning(state::State::default(), std::sync::Arc::clone(&self.cache))
+            fetch::Worker::learning_pooled(
+                state::State::default(),
+                std::sync::Arc::clone(&self.cache),
+                std::sync::Arc::clone(&self.pool),
+            )
         });
         let snapshot = lock(&self.state).clone();
         worker.swap_state(snapshot);

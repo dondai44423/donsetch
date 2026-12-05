@@ -458,13 +458,17 @@ pub fn extract(
         let is_json = ct.contains("json")
             || ((trimmed_text.starts_with('{') || trimmed_text.starts_with('['))
                 && serde_json::from_str::<serde_json::Value>(trimmed_text).is_ok());
+        let title = if is_json { None } else { markdown_title(&text) };
+        let quality = plain_text_quality(trimmed_text);
+        let fingerprint = (!trimmed_text.is_empty())
+            .then(|| crate::pages::history::PageHistory::fingerprint(&text));
 
         return Ok(Extracted {
             page: None,
             tokens_est: slice.len() / 4,
             total_chars: text.len(),
             markdown: slice,
-            title: None,
+            title,
             byline: None,
             published: None,
             site: None,
@@ -482,10 +486,10 @@ pub fn extract(
 
             lang_source: None,
             script: None,
-            quality: 0.0,
+            quality,
             pdf_pages: None,
             images: Vec::new(),
-            fingerprint: None,
+            fingerprint,
             via: Some(if is_json {
                 "format:json"
             } else {
@@ -754,6 +758,69 @@ fn body_starts_with_html(body: &[u8]) -> bool {
         || has_tag(rest, "<html")
         || has_tag(rest, "<head")
         || has_tag(rest, "<body")
+}
+
+/// Extract a title from YAML frontmatter (`title: ...`) or the first markdown
+/// ATX heading (`# ...`), ignoring fenced code blocks.
+fn markdown_title(text: &str) -> Option<String> {
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    let body = if let Some(rest) = trimmed
+        .strip_prefix("---\n")
+        .or_else(|| trimmed.strip_prefix("---\r\n"))
+    {
+        if let Some(end) = rest.find("\n---") {
+            let fm = &rest[..end];
+            for line in fm.lines() {
+                let l = line.trim();
+                if let Some(val) = l
+                    .strip_prefix("title:")
+                    .or_else(|| l.strip_prefix("Title:"))
+                {
+                    let cleaned = val.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+                    if !cleaned.is_empty() {
+                        return Some(cleaned.to_string());
+                    }
+                }
+            }
+            rest[end + 4..].trim_start()
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    let mut in_fence = false;
+    for line in body.lines().take(64) {
+        let l = line.trim();
+        if l.starts_with("```") || l.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if let Some(rest) = l.strip_prefix("# ") {
+            let heading = rest.trim().trim_end_matches('#').trim();
+            if !heading.is_empty() {
+                return Some(heading.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Content quality for non-HTML text/markdown/JSON responses so real documents
+/// (such as `.md` pages advertised by `llms.txt`) pass crawl quality gates
+/// while empty bodies still score 0.0.
+fn plain_text_quality(trimmed: &str) -> f32 {
+    let n = trimmed.chars().count();
+    match n {
+        0 => 0.0,
+        1..=19 => 0.15,
+        20..=99 => 0.45,
+        100..=399 => 0.70,
+        _ => 0.85,
+    }
 }
 
 /// Honest stub for PDFs that could not be parsed.

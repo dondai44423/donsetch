@@ -15,8 +15,9 @@ use super::{
 use crate::crawl::governor::Governor;
 use crate::detect::walls::{Vendor, Verdict};
 use crate::extract::{self, ContentKind, ExtractOptions, PartialContent};
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -615,6 +616,129 @@ pub async fn execute_with_escalator(
     escalator: Option<PageEscalator>,
     opts: &CrawlOptions,
     store: &JobStore,
+    job: Job,
+) -> Result<CrawlResult, String> {
+    execute_with_seed(fetch, governor, escalator, None, opts, store, job).await
+}
+
+fn norm_url_key(url: &str) -> String {
+    url::Url::parse(url)
+        .map(|u| super::frontier::normalize(&u))
+        .unwrap_or_else(|_| url.to_string())
+}
+
+struct WaveFetched {
+    page: FetchedPage,
+    elapsed_ms: u64,
+    from_prefetch: bool,
+    extracted: Option<Result<Result<extract::Extracted, extract::ExtractError>, ()>>,
+}
+
+enum WaveFetchOutcome {
+    Deadline,
+    Fetched(Box<WaveFetched>),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_and_maybe_extract(
+    fetch: PageFetcher,
+    row: PlanRow,
+    lane: String,
+    prefetched: Option<FetchedPage>,
+    stagger: Duration,
+    deadline_at: Instant,
+    per_page_max: usize,
+) -> (PlanRow, String, WaveFetchOutcome) {
+    if let Some(page) = prefetched {
+        let extracted = maybe_extract(&page, deadline_at, per_page_max).await;
+        return (
+            row,
+            lane,
+            WaveFetchOutcome::Fetched(Box::new(WaveFetched {
+                page,
+                elapsed_ms: 0,
+                from_prefetch: true,
+                extracted,
+            })),
+        );
+    }
+    if !stagger.is_zero() {
+        let remaining = deadline_at.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return (row, lane, WaveFetchOutcome::Deadline);
+        }
+        tokio::time::sleep(stagger.min(remaining)).await;
+    }
+    if Instant::now() >= deadline_at {
+        return (row, lane, WaveFetchOutcome::Deadline);
+    }
+    let t0 = Instant::now();
+    let fetched = tokio::time::timeout_at(
+        deadline_at.into(),
+        fetch(row.url.clone(), lane.clone(), None, None),
+    )
+    .await;
+    let ms = t0.elapsed().as_millis() as u64;
+    let Ok(page) = fetched else {
+        return (row, lane, WaveFetchOutcome::Deadline);
+    };
+    let extracted = maybe_extract(&page, deadline_at, per_page_max).await;
+    (
+        row,
+        lane,
+        WaveFetchOutcome::Fetched(Box::new(WaveFetched {
+            page,
+            elapsed_ms: ms,
+            from_prefetch: false,
+            extracted,
+        })),
+    )
+}
+
+async fn maybe_extract(
+    page: &FetchedPage,
+    deadline_at: Instant,
+    per_page_max: usize,
+) -> Option<Result<Result<extract::Extracted, extract::ExtractError>, ()>> {
+    if !matches!(page.verdict, Verdict::ContentOk)
+        || !(200..300).contains(&page.status)
+        || page.denied.is_some()
+    {
+        return None;
+    }
+    let ctype = page
+        .headers
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("");
+    if crate::fetch::guards::is_binary(&page.body, ctype) {
+        return None;
+    }
+    let eo = ExtractOptions {
+        focus: None,
+        max_chars: Some(per_page_max),
+        verified: !page.lane.starts_with("browser:"),
+        ..Default::default()
+    };
+    match tokio::time::timeout_at(
+        deadline_at.into(),
+        extract::extract_off_worker(&page.body, ctype, &page.url, &eo),
+    )
+    .await
+    {
+        Ok(res) => Some(Ok(res)),
+        Err(_) => Some(Err(())),
+    }
+}
+
+pub async fn execute_with_seed(
+    fetch: PageFetcher,
+    governor: Arc<Governor>,
+    escalator: Option<PageEscalator>,
+    prefetched_seed: Option<FetchedPage>,
+    opts: &CrawlOptions,
+    store: &JobStore,
     mut job: Job,
 ) -> Result<CrawlResult, String> {
     let started = Instant::now();
@@ -640,6 +764,24 @@ pub async fn execute_with_escalator(
         job.complete = false;
         store.save(&job)?;
         return Ok(finish(job, started));
+    }
+
+    let mut prefetched: HashMap<String, FetchedPage> = HashMap::new();
+    let mut proven_hosts: HashSet<String> = job.pages.iter().map(|p| host_of(&p.url)).collect();
+    if let Some(seed_page) = prefetched_seed
+        && matches!(seed_page.verdict, Verdict::ContentOk)
+        && (200..300).contains(&seed_page.status)
+    {
+        let h = host_of(&seed_page.url);
+        if !h.is_empty() {
+            proven_hosts.insert(h);
+        }
+        let sh = host_of(&job.seed);
+        if !sh.is_empty() {
+            proven_hosts.insert(sh);
+        }
+        let key = norm_url_key(&seed_page.url);
+        prefetched.insert(key, seed_page);
     }
 
     let mut attempted: HashSet<String> = job.attempted.iter().cloned().collect();
@@ -680,6 +822,447 @@ pub async fn execute_with_escalator(
             stop = Some(RunStop::Budget);
             break;
         }
+        // Discard any leading duplicate rows before inspecting wave eligibility.
+        while let Some(front) = rows.front() {
+            if attempted.contains(&front.url) {
+                rows.pop_front();
+            } else {
+                break;
+            }
+        }
+        let Some(first_host) = rows.front().map(|r| host_of(&r.url)) else {
+            break;
+        };
+
+        // Adaptive concurrency: run a bounded wave only on hosts already
+        // proven clean (preflight or first page returned 200 ContentOk) and
+        // healthy in the governor (no Crawl-delay, no penalty box, rung == 0).
+        // Unproven, throttled, or Crawl-delay hosts always run 1-by-1 so a
+        // wall stops in 1 request and backoff is honored exactly.
+        let parallel_ok = opts.concurrency > 1
+            && proven_hosts.contains(&first_host)
+            && governor.can_parallelize(&first_host);
+        let want = if parallel_ok {
+            opts.concurrency
+                .min(target.saturating_sub(done))
+                .min(host_budget.saturating_sub(job.attempts))
+                .max(1)
+        } else {
+            1
+        };
+
+        if want > 1
+            && let Some(lane_info) = governor.best_lane(&first_host)
+        {
+            // Check there are at least 2 consecutive unattempted rows on this
+            // host before spinning up the sliding window.
+            let same_host_avail = rows
+                .iter()
+                .take(want)
+                .take_while(|r| !attempted.contains(&r.url) && host_of(&r.url) == first_host)
+                .count();
+            if same_host_avail > 1 {
+                let lane = lane_info.id.clone();
+                let mut in_flight = FuturesUnordered::new();
+                let mut inflight_rows: BTreeMap<usize, PlanRow> = BTreeMap::new();
+                let mut ready: BTreeMap<usize, (PlanRow, String, WaveFetchOutcome)> =
+                    BTreeMap::new();
+                let mut next_slot = 0usize;
+                let mut commit_slot = 0usize;
+                let mut wave_halted = false;
+                let mut throttle_requeue = false;
+                let mut committed_since_save = 0usize;
+
+                let dispatch_more = |rows: &mut VecDeque<PlanRow>,
+                                     attempted: &mut HashSet<String>,
+                                     job: &mut Job,
+                                     prefetched: &mut HashMap<String, FetchedPage>,
+                                     in_flight: &mut FuturesUnordered<_>,
+                                     inflight_rows: &mut BTreeMap<usize, PlanRow>,
+                                     next_slot: &mut usize,
+                                     seq: &mut u64,
+                                     ready_len: usize,
+                                     done: usize| {
+                    let mut burst_idx = 0usize;
+                    let mut stagger_acc = Duration::ZERO;
+                    while in_flight.len() < opts.concurrency
+                        && done + ready_len + in_flight.len() < target
+                        && job.attempts + in_flight.len() < host_budget
+                        && governor.can_parallelize(&first_host)
+                    {
+                        while let Some(front) = rows.front() {
+                            if attempted.contains(&front.url) {
+                                rows.pop_front();
+                            } else {
+                                break;
+                            }
+                        }
+                        let matches_host =
+                            rows.front().is_some_and(|r| host_of(&r.url) == first_host);
+                        if !matches_host {
+                            break;
+                        }
+                        let row = rows.pop_front().expect("checked non-empty");
+                        if !attempted.insert(row.url.clone()) {
+                            continue;
+                        }
+                        job.attempted.push(row.url.clone());
+                        let slot = *next_slot;
+                        *next_slot += 1;
+                        inflight_rows.insert(slot, row.clone());
+                        let pre = prefetched.remove(&norm_url_key(&row.url));
+                        let stagger = if pre.is_some() || burst_idx == 0 {
+                            Duration::ZERO
+                        } else {
+                            stagger_acc += governor.healthy_stagger(*seq);
+                            stagger_acc
+                        };
+                        *seq = seq.wrapping_add(1);
+                        burst_idx += 1;
+                        let fut = fetch_and_maybe_extract(
+                            fetch.clone(),
+                            row,
+                            lane.clone(),
+                            pre,
+                            stagger,
+                            deadline_at,
+                            opts.per_page_max,
+                        );
+                        in_flight.push(async move { (slot, fut.await) });
+                    }
+                };
+
+                dispatch_more(
+                    &mut rows,
+                    &mut attempted,
+                    &mut job,
+                    &mut prefetched,
+                    &mut in_flight,
+                    &mut inflight_rows,
+                    &mut next_slot,
+                    &mut seq,
+                    ready.len(),
+                    done,
+                );
+
+                while let Some((slot, item)) = in_flight.next().await {
+                    inflight_rows.remove(&slot);
+                    ready.insert(slot, item);
+
+                    while let Some((row, lane, outcome)) = ready.remove(&commit_slot) {
+                        commit_slot += 1;
+                        let (mut page, ms, from_prefetch, pre_extracted) = match outcome {
+                            WaveFetchOutcome::Deadline => {
+                                job.attempts += 1;
+                                job.requests += 1;
+                                forget_attempt(&mut job, &mut attempted, &row.url);
+                                stop = Some(RunStop::Deadline);
+                                wave_halted = true;
+                                break;
+                            }
+                            WaveFetchOutcome::Fetched(f) => {
+                                (f.page, f.elapsed_ms, f.from_prefetch, f.extracted)
+                            }
+                        };
+                        if !from_prefetch {
+                            job.attempts += 1;
+                            job.requests += 1;
+                            job.page_ms.push(ms);
+                        }
+
+                        if matches!(page.status, 429 | 503)
+                            && !matches!(page.verdict, Verdict::Challenge(_))
+                        {
+                            job.throttled += 1;
+                            governor.on_throttled(&first_host, &lane);
+                            // Re-queue this row plus any higher-slot rows in planned order
+                            // so the next iteration runs serially with backoff.
+                            let mut trailing: Vec<(usize, PlanRow)> = vec![(commit_slot - 1, row)];
+                            for (s, (r, _, _)) in std::mem::take(&mut ready) {
+                                trailing.push((s, r));
+                            }
+                            for (s, r) in std::mem::take(&mut inflight_rows) {
+                                trailing.push((s, r));
+                            }
+                            trailing.sort_by_key(|(s, _)| *s);
+                            for (_, r) in trailing.into_iter().rev() {
+                                forget_attempt(&mut job, &mut attempted, &r.url);
+                                rows.push_front(r);
+                            }
+                            throttle_requeue = true;
+                            break;
+                        }
+
+                        if let Some(denial) = &page.denied {
+                            job.skipped
+                                .push((row.url.clone(), super::policy_skip_reason(denial)));
+                            continue;
+                        }
+
+                        let mut extracted_opt = pre_extracted;
+                        if let Some(mut wall) = wall_of(&page) {
+                            let already_escalated =
+                                job.escalated_hosts.iter().any(|h| h == &first_host);
+                            let can_escalate =
+                                matches!(wall.class.as_str(), "challenge" | "blocked")
+                                    && lane == "direct"
+                                    && !already_escalated
+                                    && job.escalated_hosts.len() < MAX_CRAWL_ESCALATIONS
+                                    && escalator.is_some();
+                            if can_escalate {
+                                let esc = escalator.as_ref().expect("checked");
+                                let remaining =
+                                    deadline_at.saturating_duration_since(Instant::now());
+                                let outcome = tokio::time::timeout_at(
+                                    deadline_at.into(),
+                                    esc(row.url.clone(), lane.clone(), page.clone(), remaining),
+                                )
+                                .await;
+                                let Ok(esc_result) = outcome else {
+                                    forget_attempt(&mut job, &mut attempted, &row.url);
+                                    stop = Some(RunStop::Deadline);
+                                    wave_halted = true;
+                                    break;
+                                };
+                                match esc_result {
+                                    CrawlEscalation::Content(rendered) => {
+                                        if rendered.lane != "browser:cache" {
+                                            job.escalated_hosts.push(first_host.clone());
+                                            job.tier2_renders += 1;
+                                        }
+                                        page = *rendered;
+                                        extracted_opt =
+                                            maybe_extract(&page, deadline_at, opts.per_page_max)
+                                                .await;
+                                    }
+                                    CrawlEscalation::Walled { vendor } => {
+                                        job.escalated_hosts.push(first_host.clone());
+                                        job.tier2_renders += 1;
+                                        if wall.vendor.is_none() {
+                                            wall.vendor = vendor;
+                                        }
+                                        wall.ask = "the local engine and the owned browser both read only a wall — try another egress or another source".to_string();
+                                        job.wall = Some(wall);
+                                        stop = Some(RunStop::Walled);
+                                        wave_halted = true;
+                                        break;
+                                    }
+                                    CrawlEscalation::Skipped => {
+                                        job.wall = Some(wall);
+                                        stop = Some(RunStop::Walled);
+                                        wave_halted = true;
+                                        break;
+                                    }
+                                }
+                            } else {
+                                if already_escalated {
+                                    wall.ask = "tier 2 escalated once on this host, but subsequent pages stayed walled — use web_fetch for single pages or try another egress".to_string();
+                                }
+                                job.wall = Some(wall);
+                                stop = Some(RunStop::Walled);
+                                wave_halted = true;
+                                break;
+                            }
+                        }
+
+                        if !matches!(page.verdict, Verdict::ContentOk)
+                            || !(200..300).contains(&page.status)
+                        {
+                            if page.status == 0 {
+                                governor.on_error(&first_host, &lane);
+                            }
+                            let reason = page
+                                .error_hint
+                                .clone()
+                                .unwrap_or_else(|| format!("{:?}", page.verdict));
+                            job.skipped.push((row.url.clone(), reason));
+                            continue;
+                        }
+
+                        if !from_prefetch && !page.lane.starts_with("browser:") {
+                            governor.on_success(&first_host, &lane, page.latency);
+                        }
+                        let ctype = page
+                            .headers
+                            .iter()
+                            .find(|(n, _)| n.eq_ignore_ascii_case("content-type"))
+                            .map(|(_, v)| v.as_str())
+                            .unwrap_or("");
+                        if crate::fetch::guards::is_binary(&page.body, ctype) {
+                            let kind = ctype
+                                .split(';')
+                                .next()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("unknown");
+                            job.skipped
+                                .push((row.url.clone(), format!("binary ({kind})")));
+                            continue;
+                        }
+                        let extracted = match extracted_opt {
+                            Some(res) => res,
+                            None => {
+                                match maybe_extract(&page, deadline_at, opts.per_page_max).await {
+                                    Some(res) => res,
+                                    None => {
+                                        job.skipped
+                                            .push((row.url.clone(), "extract failed".into()));
+                                        continue;
+                                    }
+                                }
+                            }
+                        };
+                        let Ok(Ok(r)) = extracted else {
+                            if extracted.is_err() {
+                                forget_attempt(&mut job, &mut attempted, &row.url);
+                                stop = Some(RunStop::Deadline);
+                                wave_halted = true;
+                                break;
+                            }
+                            let reason = match extracted {
+                                Ok(Err(e)) => format!("extract failed: {e}"),
+                                _ => "extract failed".into(),
+                            };
+                            job.skipped.push((row.url.clone(), reason));
+                            continue;
+                        };
+
+                        let mut md = r.markdown;
+                        let mut chars = md.chars().count();
+                        let mut next_offset = r.next_offset;
+                        let mut budget_after = false;
+                        let sig = page_sig(r.title.as_deref().unwrap_or(""), &md);
+                        let duplicate = sigs.contains(&sig);
+                        if !duplicate && r.quality < opts.min_quality {
+                            job.skipped.push((
+                                page.url.clone(),
+                                format!("low quality ({:.2})", r.quality),
+                            ));
+                            continue;
+                        }
+                        if !duplicate {
+                            sigs.insert(sig);
+                            let remaining = opts.max_total_chars.saturating_sub(used_chars);
+                            if remaining == 0 {
+                                job.skipped
+                                    .push((row.url.clone(), "char budget spent".into()));
+                                stop = Some(RunStop::Budget);
+                                wave_halted = true;
+                                break;
+                            }
+                            if chars > remaining {
+                                let cut = md
+                                    .char_indices()
+                                    .nth(remaining)
+                                    .map(|(i, _)| i)
+                                    .unwrap_or(md.len());
+                                md.truncate(cut);
+                                chars = remaining;
+                                next_offset = Some(cut.min(r.next_offset.unwrap_or(usize::MAX)));
+                                budget_after = true;
+                            }
+                            used_chars += chars;
+                        }
+
+                        let crawled = CrawlPage {
+                            focus: opts.focus.as_ref().map(|_| FocusStats {
+                                omitted: r.focus_omitted,
+                                blocks_total: r.blocks_total,
+                                blocks_shown: r.blocks_shown,
+                            }),
+                            url: page.url.clone(),
+                            title: r.title.unwrap_or_default(),
+                            kind: r.content_kind,
+                            markdown: md,
+                            chars,
+                            next_offset,
+                            partial: r.partial,
+                            quality: r.quality,
+                            duplicate,
+                            parent: None,
+                            score: row.score,
+                            lastmod: row.freshness.clone(),
+                            fetched_at: unix_now(),
+                            fingerprint: r.fingerprint,
+                        };
+                        if let Some(on_page) = &opts.on_page {
+                            let title =
+                                (!crawled.title.is_empty()).then_some(crawled.title.as_str());
+                            on_page(
+                                &crawled.url,
+                                crawled.fingerprint.as_deref(),
+                                &crawled.markdown,
+                                title,
+                            );
+                        }
+                        job.pages.push(StoredPage::from_page(&crawled));
+                        done += 1;
+                        committed_since_save += 1;
+                        if committed_since_save >= opts.concurrency {
+                            job.stop = None;
+                            store.save(&job)?;
+                            committed_since_save = 0;
+                        }
+                        if let Some(cb) = &opts.progress {
+                            cb(done, rows.len() + in_flight.len() + ready.len());
+                        }
+                        if budget_after {
+                            stop = Some(RunStop::Budget);
+                            wave_halted = true;
+                            break;
+                        }
+                        if done >= target {
+                            wave_halted = true;
+                            break;
+                        }
+                    }
+
+                    if wave_halted || throttle_requeue {
+                        break;
+                    }
+                    if cancelled(opts) {
+                        stop = Some(RunStop::Cancelled);
+                        wave_halted = true;
+                        break;
+                    }
+                    if Instant::now() >= deadline_at {
+                        stop = Some(RunStop::Deadline);
+                        wave_halted = true;
+                        break;
+                    }
+                    dispatch_more(
+                        &mut rows,
+                        &mut attempted,
+                        &mut job,
+                        &mut prefetched,
+                        &mut in_flight,
+                        &mut inflight_rows,
+                        &mut next_slot,
+                        &mut seq,
+                        ready.len(),
+                        done,
+                    );
+                }
+
+                // Clean up any uncommitted trailing slots on halt so resume stays exact.
+                if wave_halted {
+                    for (_, (r, _, _)) in ready {
+                        forget_attempt(&mut job, &mut attempted, &r.url);
+                    }
+                    for (_, r) in inflight_rows {
+                        forget_attempt(&mut job, &mut attempted, &r.url);
+                    }
+                }
+                drop(in_flight);
+                job.stop = None;
+                store.save(&job)?;
+                if wave_halted || done >= target {
+                    break 'work;
+                }
+                continue 'work;
+            }
+        }
+
         let row = rows.pop_front().expect("checked non-empty");
         if !attempted.insert(row.url.clone()) {
             continue;
@@ -700,29 +1283,35 @@ pub async fn execute_with_escalator(
                 stop = Some(RunStop::Deadline);
                 break 'work;
             }
-            let Some(lane) = wait_lane(&governor, &host, seq, deadline_at).await else {
-                forget_attempt(&mut job, &mut attempted, &row.url);
-                stop = Some(RunStop::Deadline);
-                break 'work;
-            };
-            seq = seq.wrapping_add(1);
-            let t0 = Instant::now();
-            let fetched = tokio::time::timeout_at(
-                deadline_at.into(),
-                fetch(row.url.clone(), lane.clone(), None, None),
-            )
-            .await;
-            let Some(mut page) = fetched.ok() else {
-                job.attempts += 1;
-                job.requests += 1;
-                job.page_ms.push(t0.elapsed().as_millis() as u64);
-                forget_attempt(&mut job, &mut attempted, &row.url);
-                stop = Some(RunStop::Deadline);
-                break 'work;
-            };
-            job.attempts += 1;
-            job.requests += 1;
-            job.page_ms.push(t0.elapsed().as_millis() as u64);
+            let (lane, mut page, from_prefetch) =
+                if let Some(pre) = prefetched.remove(&norm_url_key(&row.url)) {
+                    ("direct".to_string(), pre, true)
+                } else {
+                    let Some(lane) = wait_lane(&governor, &host, seq, deadline_at).await else {
+                        forget_attempt(&mut job, &mut attempted, &row.url);
+                        stop = Some(RunStop::Deadline);
+                        break 'work;
+                    };
+                    seq = seq.wrapping_add(1);
+                    let t0 = Instant::now();
+                    let fetched = tokio::time::timeout_at(
+                        deadline_at.into(),
+                        fetch(row.url.clone(), lane.clone(), None, None),
+                    )
+                    .await;
+                    let Some(page) = fetched.ok() else {
+                        job.attempts += 1;
+                        job.requests += 1;
+                        job.page_ms.push(t0.elapsed().as_millis() as u64);
+                        forget_attempt(&mut job, &mut attempted, &row.url);
+                        stop = Some(RunStop::Deadline);
+                        break 'work;
+                    };
+                    job.attempts += 1;
+                    job.requests += 1;
+                    job.page_ms.push(t0.elapsed().as_millis() as u64);
+                    (lane, page, false)
+                };
 
             if matches!(page.status, 429 | 503) && !matches!(page.verdict, Verdict::Challenge(_)) {
                 job.throttled += 1;
@@ -843,8 +1432,11 @@ pub async fn execute_with_escalator(
                 break 'fetch;
             }
 
-            if !page.lane.starts_with("browser:") {
+            if !from_prefetch && !page.lane.starts_with("browser:") {
                 governor.on_success(&host, &lane, page.latency);
+            }
+            if !host.is_empty() && !page.lane.starts_with("browser:") {
+                proven_hosts.insert(host.clone());
             }
             let ctype = page
                 .headers
@@ -1105,6 +1697,7 @@ fn finish(job: Job, started: Instant) -> CrawlResult {
         delta: None,
         seed_escalated_hosts: job.escalated_hosts,
         seed_tier2_renders: job.tier2_renders,
+        prefetched_seed: None,
     }
 }
 
@@ -1657,5 +2250,116 @@ mod tests {
         let wall = run.wall.as_ref().unwrap();
         assert_eq!(wall.vendor.as_deref(), Some("akamai"));
         assert!(wall.ask.contains("owned browser"), "{}", wall.ask);
+    }
+
+    #[tokio::test]
+    async fn adaptive_waves_run_concurrently_on_proven_hosts_and_serialize_on_crawl_delay() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let make_fetch = |in_flight: Arc<AtomicUsize>,
+                          peak: Arc<AtomicUsize>,
+                          hits: Arc<Mutex<Vec<String>>>|
+         -> PageFetcher {
+            Arc::new(
+                move |url: String, _lane: String, _ref: Option<String>, _gate| {
+                    let in_flight = Arc::clone(&in_flight);
+                    let peak = Arc::clone(&peak);
+                    let hits = Arc::clone(&hits);
+                    async move {
+                    let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(cur, Ordering::SeqCst);
+                    hits.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(url.clone());
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    page(
+                        &url,
+                        200,
+                        Verdict::ContentOk,
+                        &format!(
+                            "<html><head><title>Title {url}</title></head><body><main><h1>Title {url}</h1><p>Distinct body text for {url} with enough words to pass extraction quality cleanly.</p></main></body></html>"
+                        ),
+                    )
+                }
+                .boxed()
+                },
+            )
+        };
+
+        // Regression: healthy proven host fans out concurrently and preserves
+        // exact planned order, while reusing a prefetched seed at 0 extra cost.
+        let store = temp_store("wave-parallel");
+        let plan = fixture_plan(5);
+        let expected_urls: Vec<String> = plan.pages.iter().map(|r| r.url.clone()).collect();
+        let prefetched = page(
+            &expected_urls[0],
+            200,
+            Verdict::ContentOk,
+            "<html><head><title>Prefetched Seed</title></head><body><main><h1>Prefetched Seed</h1><p>Already fetched during preflight so executor should not hit the network again.</p></main></body></html>",
+        );
+        let job = store.create("https://ex.com/", plan, None).unwrap();
+        let result = execute_with_seed(
+            make_fetch(Arc::clone(&in_flight), Arc::clone(&peak), Arc::clone(&hits)),
+            governor(),
+            None,
+            Some(prefetched),
+            &options(),
+            &store,
+            job,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.pages.len(), 5);
+        assert_eq!(
+            result
+                .pages
+                .iter()
+                .map(|p| p.url.clone())
+                .collect::<Vec<_>>(),
+            expected_urls,
+            "wave commit must preserve deterministic planned handle order"
+        );
+        assert_eq!(
+            hits.lock().unwrap().len(),
+            4,
+            "prefetched seed must not be fetched a second time"
+        );
+        assert!(
+            peak.load(Ordering::SeqCst) >= 2,
+            "healthy proven host must run wave concurrently, peak={}",
+            peak.load(Ordering::SeqCst)
+        );
+
+        // Negative: a host declaring robots Crawl-delay must stay strictly serial.
+        let in_flight_s = Arc::new(AtomicUsize::new(0));
+        let peak_s = Arc::new(AtomicUsize::new(0));
+        let hits_s = Arc::new(Mutex::new(Vec::new()));
+        let gov_serial = governor();
+        gov_serial.set_host_crawl_delay("ex.com", Some(0.05));
+        let store_s = temp_store("wave-serial-delay");
+        let job_s = store_s
+            .create("https://ex.com/", fixture_plan(3), None)
+            .unwrap();
+        let res_s = execute_with_seed(
+            make_fetch(Arc::clone(&in_flight_s), Arc::clone(&peak_s), hits_s),
+            gov_serial,
+            None,
+            None,
+            &options(),
+            &store_s,
+            job_s,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res_s.pages.len(), 3);
+        assert_eq!(
+            peak_s.load(Ordering::SeqCst),
+            1,
+            "host with Crawl-delay must stay single-flight"
+        );
     }
 }

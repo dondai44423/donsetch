@@ -265,6 +265,9 @@ impl Ord for Frontier {
 
 /// Cross-check one URL against include/exclude path globs.
 /// `None` patterns = wildcard pass. Globs: `*` = any run.
+/// An include pattern ending in `/*` (such as `/docs/*` from [`auto_scope`])
+/// also matches the section root itself (`/docs`), so a section seed is never
+/// filtered out by its own derived scope.
 pub fn scope_allowed(path: &str, include: &[String], exclude: &[String]) -> bool {
     for pat in exclude {
         if glob_match(pat, path) {
@@ -274,7 +277,11 @@ pub fn scope_allowed(path: &str, include: &[String], exclude: &[String]) -> bool
     if include.is_empty() {
         return true;
     }
-    include.iter().any(|p| glob_match(p, path))
+    include.iter().any(|p| {
+        glob_match(p, path)
+            || p.strip_suffix("/*")
+                .is_some_and(|prefix| !prefix.is_empty() && path == prefix)
+    })
 }
 
 /// Glob match: `*` matches any run (including slashes),
@@ -623,6 +630,22 @@ pub fn auto_scope(seed_path: &str) -> Option<String> {
     }
 
     Some(format!("{prefix}*"))
+}
+
+/// Derive the default scope for a crawl from both the caller's requested seed
+/// URL and the post-redirect resolved seed URL.
+///
+/// When the caller explicitly requested the site root (`https://docs.site/`),
+/// an HTTP redirect to a landing page (`/introduction`, `/getting-started`)
+/// must NOT narrow scope to `/introduction/*` and discard the rest of the site.
+pub fn auto_scope_for_seed(requested_seed: &str, resolved_seed: &Url) -> Option<String> {
+    if let Ok(req) = Url::parse(requested_seed) {
+        let p = req.path();
+        if p.is_empty() || p == "/" {
+            return None;
+        }
+    }
+    auto_scope(resolved_seed.path())
 }
 
 /// `index.html`, `about.php`, `README.md`: a short alphabetic
@@ -1143,5 +1166,36 @@ mod tests {
             canonical_scheme(&"https://ex.com/a".parse().unwrap(), &http_seed).to_string(),
             "https://ex.com/a"
         );
+    }
+
+    #[test]
+    fn root_seed_redirect_keeps_whole_site_scope_and_section_root_matches_include() {
+        let resolved: Url = "https://docs.example.dev/introduction".parse().unwrap();
+        assert_eq!(
+            auto_scope_for_seed("https://docs.example.dev", &resolved),
+            None,
+            "root seed redirecting to /introduction must not drop the rest of the site"
+        );
+        assert_eq!(
+            auto_scope_for_seed("https://docs.example.dev/", &resolved),
+            None
+        );
+        // Negative: an explicit non-root section seed still derives its section scope.
+        assert_eq!(
+            auto_scope_for_seed(
+                "https://docs.rs/tokio",
+                &"https://docs.rs/tokio".parse().unwrap()
+            ),
+            Some("/tokio/*".into())
+        );
+
+        let inc = vec!["/introduction/*".to_string()];
+        assert!(
+            scope_allowed("/introduction", &inc, &[]),
+            "section root must match its own /* include glob"
+        );
+        assert!(scope_allowed("/introduction/setup", &inc, &[]));
+        // Negative: sibling path sharing only a string prefix must not match.
+        assert!(!scope_allowed("/introduction-other", &inc, &[]));
     }
 }

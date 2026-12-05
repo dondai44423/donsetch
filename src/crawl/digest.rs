@@ -857,6 +857,7 @@ mod tests {
             delta: None,
             seed_escalated_hosts: Vec::new(),
             seed_tier2_renders: 0,
+            prefetched_seed: None,
         };
         let d = build(&result);
         assert_eq!(d.pages.len(), 2, "the duplicate page is collapsed");
@@ -950,6 +951,7 @@ mod tests {
             delta: None,
             seed_escalated_hosts: Vec::new(),
             seed_tier2_renders: 0,
+            prefetched_seed: None,
         };
         let d = build(&result);
         assert_eq!(d.pages.len(), 2);

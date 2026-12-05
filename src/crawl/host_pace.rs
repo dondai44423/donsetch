@@ -31,6 +31,11 @@ struct PaceFile {
     host: String,
     /// Unix millis of the last request we stamped.
     last_ms: u64,
+    /// Process id that wrote this stamp (`0` for legacy files written before
+    /// pid tracking). Same-process requests are already governed in-process;
+    /// only a *different* process (or legacy `0`) triggers the cross-process wait.
+    #[serde(default)]
+    pid: u32,
 }
 
 fn pace_version() -> u32 {
@@ -67,12 +72,13 @@ fn read_pace(path: &Path) -> Option<PaceFile> {
     serde_json::from_slice(&bytes).ok()
 }
 
-fn write_pace(path: &Path, host: &str, last_ms: u64) {
-    let tmp = tmp_path(path);
+fn write_pace(path: &Path, host: &str, last_ms: u64, pid: u32) {
+    let tmp = tmp_path_for(path, pid);
     let row = PaceFile {
         version: PACE_VERSION,
         host: host.to_string(),
         last_ms,
+        pid,
     };
     let Ok(json) = serde_json::to_vec(&row) else {
         return;
@@ -90,10 +96,6 @@ fn write_pace(path: &Path, host: &str, last_ms: u64) {
 /// that host is then silently lost until the next stamp). The pid makes
 /// each writer's temp its own, which is what makes the rename atomic in
 /// the sense the writer needs.
-fn tmp_path(path: &Path) -> PathBuf {
-    tmp_path_for(path, std::process::id())
-}
-
 fn tmp_path_for(path: &Path, pid: u32) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".{pid}.tmp"));
@@ -157,10 +159,15 @@ fn prune(dir: &Path) {
     }
 }
 
-/// Wait until this host's cross-process floor gap has elapsed, then
-/// stamp the request. Returns the time actually waited (for receipts).
+/// Wait until another process's cross-process floor gap has elapsed, then
+/// stamp the request. Same-process calls rely on the in-process [`super::governor::Governor`]
+/// and never self-sleep here. Returns the time actually waited (for receipts).
 /// Kill switch or missing dir = zero wait.
 pub async fn wait_and_stamp(host: &str) -> Duration {
+    wait_and_stamp_for_pid(host, std::process::id()).await
+}
+
+async fn wait_and_stamp_for_pid(host: &str, pid: u32) -> Duration {
     if host.is_empty() || !enabled() {
         return Duration::ZERO;
     }
@@ -171,26 +178,35 @@ pub async fn wait_and_stamp(host: &str) -> Duration {
     let path = dir.join(host_key(host));
     let gap = DEFAULT_GAP;
     let mut waited = Duration::ZERO;
-    // One read, at most one sleep, then stamp. A concurrent writer
-    // may land inside the window; the floor is best-effort, not a
-    // distributed lock.
+    let mut skip_write = false;
+    // One read, at most one sleep (only when a DIFFERENT process or a legacy
+    // pid-less file owns the stamp), then stamp. The in-process governor
+    // already spaces intra-process requests; self-sleeping here stacked a
+    // second 250ms tax on every single page of a crawl.
     if let Some(row) = read_pace(&path)
         && row.host == host
     {
-        let last = row.last_ms;
         let now = now_ms();
-        let due = last.saturating_add(gap.as_millis() as u64);
-        if due > now {
-            let remain = Duration::from_millis(due - now);
-            // Hard cap: never sleep more than the gap itself (hostile
-            // clock or corrupt last_ms cannot park the crawler).
-            let remain = remain.min(gap);
-            let t0 = Instant::now();
-            tokio::time::sleep(remain).await;
-            waited = t0.elapsed();
+        if row.pid != pid {
+            let due = row.last_ms.saturating_add(gap.as_millis() as u64);
+            if due > now {
+                let remain = Duration::from_millis(due - now);
+                // Hard cap: never sleep more than the gap itself (hostile
+                // clock or corrupt last_ms cannot park the crawler).
+                let remain = remain.min(gap);
+                let t0 = Instant::now();
+                tokio::time::sleep(remain).await;
+                waited = t0.elapsed();
+            }
+        } else if now.saturating_sub(row.last_ms) < 100 {
+            // Fresh stamp from this very process: skip redundant disk rename
+            // during concurrent waves while keeping peers protected.
+            skip_write = true;
         }
     }
-    write_pace(&path, host, now_ms());
+    if !skip_write {
+        write_pace(&path, host, now_ms(), pid);
+    }
     // Prune is directory-wide (read_dir + a stat per file); running
     // it on every stamped request — i.e. every fetched URL — is
     // wasteful on the crawl hot path. Throttle it to at most once per
@@ -228,7 +244,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("donsetch-pace-mode-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let row = dir.join("row.json");
-        write_pace(&row, "fetched.example", 1);
+        write_pace(&row, "fetched.example", 1, std::process::id());
         let mode = std::fs::metadata(&row).unwrap().permissions().mode() & 0o777;
         let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
         let _ = std::fs::remove_dir_all(&dir);
@@ -252,16 +268,22 @@ mod tests {
     async fn stamp_then_second_call_waits_floor_gap() {
         let _dir = isolate_cache("stamp");
         let host = "pace.example";
-        let w1 = wait_and_stamp(host).await;
+        let pid_a = std::process::id();
+        let pid_b = pid_a.wrapping_add(1).max(1);
+        let w1 = wait_and_stamp_for_pid(host, pid_a).await;
         assert_eq!(w1, Duration::ZERO, "first stamp never waits");
+        // Same process does not self-sleep (governor owns intra-process pacing).
+        let w_same = wait_and_stamp_for_pid(host, pid_a).await;
+        assert_eq!(w_same, Duration::ZERO, "same process must not self-sleep");
+        // A peer process observes the cross-process floor gap.
         let t0 = Instant::now();
-        let w2 = wait_and_stamp(host).await;
+        let w2 = wait_and_stamp_for_pid(host, pid_b).await;
         let elapsed = t0.elapsed();
-        // Second call must observe the floor (allowing a little
+        // Second process must observe the floor (allowing a little
         // scheduling slop under the 250ms gap).
         assert!(
             elapsed >= Duration::from_millis(100),
-            "second stamp waited only {elapsed:?} (w2={w2:?})"
+            "peer stamp waited only {elapsed:?} (w2={w2:?})"
         );
     }
 
@@ -362,6 +384,7 @@ mod tests {
             version: 1,
             host: "old.example".into(),
             last_ms: now_ms().saturating_sub(PACE_TTL.as_millis() as u64 + 1000),
+            pid: 0,
         };
         let path = dir.join(host_key("old.example"));
         std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();

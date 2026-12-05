@@ -131,7 +131,7 @@ pub fn build(
                     // previous crawl's own content and report zero
                     // changes forever).
                     match fetcher
-                        .fetch_via_jar_opts(
+                        .fetch_for_crawl(
                             &fetch_url,
                             proxy.as_ref(),
                             use_jar,

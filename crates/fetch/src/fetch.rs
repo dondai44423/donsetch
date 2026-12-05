@@ -239,6 +239,8 @@ enum WireGuardKey {
 pub struct Worker {
     state: State,
     wires: HashMap<(&'static str, Option<String>, WireGuardKey, bool), Wire>,
+    /// Optional session-wide shared HTTP/2 connection pool + Tokio runtime.
+    shared_pool: Option<Arc<crate::http::SharedPool>>,
     /// The egress of the fetch in progress.
     proxy: Option<String>,
     /// The document guard for this fetch: its resolver pins every name the
@@ -295,20 +297,37 @@ impl Worker {
         } else {
             PageCache::in_memory()
         };
-        Self::build(state, persist, persist, Arc::new(cache))
+        Self::build(state, persist, persist, Arc::new(cache), None)
     }
 
     /// A worker that learns into `state` and caches into `cache`, and never
     /// writes the state to disk (its owner does).
     pub fn learning(state: State, cache: Arc<PageCache>) -> Self {
-        Self::build(state, true, false, cache)
+        Self::build(state, true, false, cache, None)
     }
 
-    fn build(state: State, persist: bool, saves: bool, cache: Arc<PageCache>) -> Self {
+    /// Like [`Worker::learning`], backed by a session-shared HTTP/2 client pool
+    /// so concurrent workers multiplex streams over one warm TLS connection.
+    pub fn learning_pooled(
+        state: State,
+        cache: Arc<PageCache>,
+        pool: Arc<crate::http::SharedPool>,
+    ) -> Self {
+        Self::build(state, true, false, cache, Some(pool))
+    }
+
+    fn build(
+        state: State,
+        persist: bool,
+        saves: bool,
+        cache: Arc<PageCache>,
+        shared_pool: Option<Arc<crate::http::SharedPool>>,
+    ) -> Self {
         Self {
             base: state.clone(),
             state,
             wires: HashMap::new(),
+            shared_pool,
             proxy: None,
             guard: None,
             guard_key: WireGuardKey::None,
@@ -1625,13 +1644,37 @@ impl Worker {
         } else {
             WireGuardKey::None
         };
-        let key = (identity.name, self.proxy.clone(), guard_key, http1_only);
+        let key = (
+            identity.name,
+            self.proxy.clone(),
+            guard_key.clone(),
+            http1_only,
+        );
         if !self.wires.contains_key(&key) {
-            let wire = match (&self.guard, self.proxy.as_deref(), http1_only) {
-                (Some(guard), None, true) => Wire::resolved_http1(identity, guard, None)?,
-                (Some(guard), None, false) => Wire::resolved(identity, guard, None)?,
-                (_, _, true) => Wire::via_http1(identity, self.proxy.as_deref())?,
-                (_, _, false) => Wire::via(identity, self.proxy.as_deref())?,
+            let wire = if let Some(pool) = &self.shared_pool {
+                let private_host = match &guard_key {
+                    WireGuardKey::PrivateHost(h) => Some(h.as_str()),
+                    _ => None,
+                };
+                let guard = if self.proxy.is_none() {
+                    self.guard.as_ref()
+                } else {
+                    None
+                };
+                pool.wire(
+                    identity,
+                    guard,
+                    self.proxy.as_deref(),
+                    private_host,
+                    http1_only,
+                )?
+            } else {
+                match (&self.guard, self.proxy.as_deref(), http1_only) {
+                    (Some(guard), None, true) => Wire::resolved_http1(identity, guard, None)?,
+                    (Some(guard), None, false) => Wire::resolved(identity, guard, None)?,
+                    (_, _, true) => Wire::via_http1(identity, self.proxy.as_deref())?,
+                    (_, _, false) => Wire::via(identity, self.proxy.as_deref())?,
+                }
             };
             self.wires.insert(key.clone(), wire);
         }

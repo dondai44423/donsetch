@@ -496,6 +496,45 @@ impl Governor {
                 .min(MAX_LADDER_WAIT);
     }
 
+    /// True when `robots.txt` declared a `Crawl-delay` for `host`.
+    pub fn has_crawl_delay(&self, host: &str) -> bool {
+        !self.crawl_delay_floor(host).is_zero()
+    }
+
+    /// True when `host` is healthy enough for bounded concurrent fetching:
+    /// no declared `robots.txt` `Crawl-delay`, no active penalty box, and
+    /// zero backoff rung on both the host and its lanes. Any throttle, error,
+    /// or EWMA latency stress immediately flips this to `false`, dropping the
+    /// executor back to single-flight pacing.
+    pub fn can_parallelize(&self, host: &str) -> bool {
+        {
+            let hosts = self
+                .hosts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(h) = hosts.get(host) {
+                if h.crawl_delay_secs.is_some() || h.rung > 0 {
+                    return false;
+                }
+                if h.boxed_until.is_some_and(|u| u > Instant::now()) {
+                    return false;
+                }
+            }
+        }
+        let lanes = self
+            .lanes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        !lanes.iter().any(|((h, _), hl)| h == host && hl.rung > 0)
+    }
+
+    /// Small human-like jittered dispatch stagger (15–35 ms) used between
+    /// concurrent slots inside a healthy wave so requests never land on the
+    /// exact same microsecond.
+    pub fn healthy_stagger(&self, seq: u64) -> Duration {
+        Duration::from_millis((20.0 * self.jitter(seq)).round() as u64)
+    }
+
     /// Pick the least-blocked lane for the host, respecting the
     /// shared penalty box. Returns None when the whole host is
     /// boxed (caller waits for the box to lift).

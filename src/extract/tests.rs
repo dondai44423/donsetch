@@ -3685,3 +3685,45 @@ fn an_ordinary_list_with_a_table_in_an_item_is_still_a_list() {
     assert!(out.contains("- First step"), "{out}");
     assert!(out.contains("- Second step"), "{out}");
 }
+
+#[test]
+fn markdown_document_gets_nonzero_quality_title_and_fingerprint() {
+    let md = "---\ntitle: Add React to an Existing Project\n---\n\nIf you want to add some interactivity to your existing project, you do not have to rewrite it in React. Render interactive components anywhere in your existing application.\n";
+    let r = extract(
+        md.as_bytes(),
+        "text/markdown; charset=utf-8",
+        "https://react.dev/learn/add-react-to-an-existing-project.md",
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(r.title.as_deref(), Some("Add React to an Existing Project"));
+    assert!(
+        r.quality >= 0.7,
+        "expected real markdown quality >= 0.7, got {}",
+        r.quality
+    );
+    assert!(r.fingerprint.is_some());
+
+    // ATX heading fallback when there is no YAML frontmatter.
+    let atx = "# Quick Start\n\nWelcome to the documentation guide with plenty of real prose.\n";
+    let r2 = extract(
+        atx.as_bytes(),
+        "text/plain",
+        "https://example.com/guide.md",
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(r2.title.as_deref(), Some("Quick Start"));
+    assert!(r2.quality >= 0.45);
+
+    // Negative: empty or whitespace-only text still scores 0.0 and has no fingerprint.
+    let empty = extract(
+        b"   \n\t  ",
+        "text/markdown",
+        "https://example.com/empty.md",
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(empty.quality, 0.0);
+    assert!(empty.fingerprint.is_none());
+}

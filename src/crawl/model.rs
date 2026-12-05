@@ -106,7 +106,7 @@ pub async fn map(fetch: &PageFetcher, req: MapRequest<'_>) -> MapOutcome {
     // The seed's own section is the scope unless the caller narrowed it.
     let mut include = req.opts.include_paths.clone();
     if include.is_empty()
-        && let Some(scope) = frontier::auto_scope(req.seed.path())
+        && let Some(scope) = frontier::auto_scope_for_seed(req.requested_seed, req.seed)
     {
         include = vec![scope];
     }
