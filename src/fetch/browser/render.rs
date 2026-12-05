@@ -237,7 +237,7 @@ pub fn retry_plan_for(url: &str, page_budget: Duration, one_command_render: bool
     }
     let seconds = page_budget.as_secs().clamp(3, 5);
     let steps = vec![
-        serde_json::json!({ "action": "goto", "url": url, "slim": true }),
+        serde_json::json!({ "action": "navigate", "url": url, "slim": true }),
         serde_json::json!({
             "action": "wait",
             "condition": "js",
@@ -888,7 +888,7 @@ mod tests {
     fn one_command_retry_plan_navigates_to_url_instead_of_reloading_blank() {
         let win_plan = retry_plan_for("https://a.test/challenge", Duration::from_secs(9), true);
         let win_steps: Value = serde_json::from_str(&win_plan).unwrap();
-        assert_eq!(win_steps[0]["action"], "goto");
+        assert_eq!(win_steps[0]["action"], "navigate");
         assert_eq!(win_steps[0]["url"], "https://a.test/challenge");
         let (with_cookies, step) = with_cookie_step(&win_plan);
         assert_eq!(step, 5);
