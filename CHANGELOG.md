@@ -1,10 +1,18 @@
 # Changelog
 
-## [Unreleased]
+## [5.7.9] - 2026-12-06
 
 ### Fixed
 
-- **Pass-2 challenge retry on Windows actually runs:** the 5.7.8 retry plan opened with a `goto` step, which Bladebro does not have (v4.9.1 rejects the whole plan with `unknown action: "goto"` before launching Chrome), so pass 2 never ran on Windows; it now uses `navigate`. Under the one-command render every render also counts as cold, since each one starts its own Chrome whatever the lane's recorded warmth, so pass 2 may start when pass 1 took up to 20 s instead of 16 s; and pass 2 gets the whole remaining budget instead of 9 s, since it starts a new Chrome and takes about as long as pass 1. A pass 2 killed at 9 s also counted as a wasted reload, which stopped all later pass-2 retries on that host. Linux and macOS are unchanged.
+- **Pass-2 challenge retry on Windows actually runs (#505):** the 5.7.8 retry plan opened with a `goto` step, which Bladebro does not have (v4.9.1 rejects the whole plan with `unknown action: "goto"` before launching Chrome), so pass 2 never ran on Windows; it now uses `navigate`. Under the one-command render every render also counts as cold, since each one starts its own Chrome whatever the lane's recorded warmth, so pass 2 may start when pass 1 took up to 20 s instead of 16 s; and pass 2 gets the whole remaining budget instead of 9 s, since it starts a new Chrome and takes about as long as pass 1. A pass 2 killed at 9 s also counted as a wasted reload, which stopped all later pass-2 retries on that host. Linux and macOS are unchanged.
+- **Honest Windows lane warmth & budget reservation (`src/fetch/browser/mod.rs`):** under Windows' one-command render, previously run lanes now report `Idle` (reserving Chrome restart time) instead of `Warm` (`0 ms`), keeping tier-2 deadline reservation in `fetch`/`crawl` and status reporting in `browser status` / `doctor` / `settings` accurate.
+- **Windows `clippy --all-targets` dead-code fix (`src/search/byok/mod.rs`):** gated test helper `ByokSearcher::search` with `#[cfg(all(test, unix))]` to match its `#[cfg(unix)]` test callers.
+- **Crawl `--mode map --focus` title matching & `llms.txt` link parsing (`src/crawl/model/inventory.rs`):** `ranked()` now scores and matches against stored `llms.txt` / seed-navigation titles instead of ignoring them (`""`), and `llms.txt` parsing now resolves root-relative markdown links (`/docs/...`) and handles preceding `[tag]` brackets on the same line.
+- **HTTP/2 cold-start client pool race (`crates/fetch/src/http.rs`):** concurrent cold-start workers calling `SharedPool::wire` now adopt the canonical inserted `wreq::Client` instead of holding an orphan pool.
+
+### Changed
+
+- **Faster crawl inventory discovery (`src/crawl/model/inventory.rs`):** skips speculative `/sitemap.xml` and `/sitemap_index.xml` 404 probes when `robots.txt` declares no sitemaps and `llms.txt` already supplies `>= 15` in-scope URLs (e.g. `react.dev`), and fetches declared / `<sitemapindex>` child sitemaps and focus-ranked hub pages concurrently within the existing request budget.
 
 ## [5.7.8] - 2026-12-05
 

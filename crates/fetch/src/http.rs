@@ -255,7 +255,7 @@ impl SharedPool {
                 });
             }
         }
-        let client = build_client(identity, guard, proxy, false, http1_only)?;
+        let mut client = build_client(identity, guard, proxy, false, http1_only)?;
         if cacheable {
             let mut clients = self
                 .clients
@@ -268,7 +268,10 @@ impl SharedPool {
                     clients.clear();
                 }
             }
-            clients.entry(key).or_insert_with(|| client.clone());
+            // If another concurrent worker won the cold-start race and inserted
+            // first, adopt its pooled client so both workers multiplex over the
+            // exact same HTTP/2 connection instead of holding an orphan pool.
+            client = clients.entry(key).or_insert(client).clone();
         }
         Ok(Wire {
             client,

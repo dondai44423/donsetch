@@ -73,6 +73,38 @@ pub enum LaneWarmth {
 /// the comment above).
 pub(crate) const ONE_COMMAND_RENDER: bool = cfg!(windows);
 
+/// Compute a lane's warmth from its last-run stamp, idle window, socket
+/// liveness, and whether the platform runs single-command renders.
+///
+/// Under [`ONE_COMMAND_RENDER`] (Windows), Bladebro's daemon does not outlive
+/// its command, so a previously run lane is [`LaneWarmth::Idle`] (needs a
+/// Chrome restart, never `Warm` with 0 ms launch cost). That keeps budget
+/// reservations in `browser::policy::decide` and `browser status` honest.
+fn lane_warmth_for(
+    last_run: Option<u64>,
+    now_unix: u64,
+    idle_secs: u64,
+    socket_alive: bool,
+    one_command_render: bool,
+) -> LaneWarmth {
+    match last_run {
+        None => LaneWarmth::Cold,
+        Some(stamp) => {
+            if one_command_render {
+                return LaneWarmth::Idle;
+            }
+            let idle = now_unix.saturating_sub(stamp);
+            // idle_secs == 0 means keep the lane alive for the process lifetime.
+            let within_window = idle_secs == 0 || idle + 5 < idle_secs;
+            if within_window && socket_alive {
+                LaneWarmth::Warm
+            } else {
+                LaneWarmth::Idle
+            }
+        }
+    }
+}
+
 /// True when a render on a lane with this launch estimate starts its browser
 /// first: always under the one-command render, otherwise when the lane is not
 /// warm.
@@ -153,20 +185,13 @@ impl Tier2 {
     /// Whether this lane is currently warm (live socket inside idle window),
     /// idle (seeded, needs ~3 s restart), or cold (never launched yet).
     pub fn lane_warmth(&self, id: usize) -> LaneWarmth {
-        match self.pool.last_run(id) {
-            None => LaneWarmth::Cold,
-            Some(stamp) => {
-                let idle = now().saturating_sub(stamp);
-                let limit = self.idle_secs();
-                // idle_secs == 0 means keep the lane alive for the process lifetime.
-                let within_window = limit == 0 || idle + 5 < limit;
-                if within_window && self.lane_socket_alive(id) {
-                    LaneWarmth::Warm
-                } else {
-                    LaneWarmth::Idle
-                }
-            }
-        }
+        lane_warmth_for(
+            self.pool.last_run(id),
+            now(),
+            self.idle_secs(),
+            self.lane_socket_alive(id),
+            ONE_COMMAND_RENDER,
+        )
     }
 
     fn lane_socket_alive(&self, id: usize) -> bool {
@@ -824,5 +849,28 @@ mod tests {
         assert_eq!(pass2_ceiling(left, false), Duration::from_secs(9));
         let short = Duration::from_secs(5);
         assert_eq!(pass2_ceiling(short, false), short);
+    }
+
+    #[test]
+    fn one_command_lane_never_reports_warm_even_within_idle_window() {
+        let t = 1_000_000;
+        // Never launched -> Cold on both platforms.
+        assert_eq!(lane_warmth_for(None, t, 300, true, true), LaneWarmth::Cold);
+        assert_eq!(lane_warmth_for(None, t, 300, true, false), LaneWarmth::Cold);
+        // Previously launched on Windows (one_command_render=true) -> Idle,
+        // so launch_ms/launch_ms_worst still reserve Chrome restart time.
+        assert_eq!(
+            lane_warmth_for(Some(t - 10), t, 300, true, true),
+            LaneWarmth::Idle
+        );
+        // Negative: persistent Unix lane with live socket inside idle window stays Warm.
+        assert_eq!(
+            lane_warmth_for(Some(t - 10), t, 300, true, false),
+            LaneWarmth::Warm
+        );
+        assert_eq!(
+            lane_warmth_for(Some(t - 10), t, 300, false, false),
+            LaneWarmth::Idle
+        );
     }
 }

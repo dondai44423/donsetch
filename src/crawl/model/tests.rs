@@ -455,3 +455,197 @@ async fn standalone_seed_with_no_same_host_links_keeps_seed_in_inventory() {
     assert_eq!(out.summary.urls, 1, "{:?}", out.summary);
     assert_eq!(out.map, vec![seed.to_string()]);
 }
+
+#[tokio::test]
+async fn rich_llms_txt_without_robots_sitemap_skips_conventional_probes() {
+    let mut llms = String::from("# Docs\n\n[note] intro before links\n");
+    for i in 0..14 {
+        llms.push_str(&format!(
+            "- [Page {i}](https://llmsonly.example/docs/p-{i}.md)\n"
+        ));
+    }
+    // Also exercise root-relative links and a preceding bracket token on the same line.
+    llms.push_str("- [new] [Relative Guide](/docs/relative.md)\n");
+    let map = pages(&[
+        ("https://llmsonly.example/llms.txt", 200, &llms),
+        ("https://llmsonly.example/sitemap.xml", 404, "not found"),
+        (
+            "https://llmsonly.example/sitemap_index.xml",
+            404,
+            "not found",
+        ),
+    ]);
+    let (out, hits) = run(
+        "https://llmsonly.example/docs/",
+        map,
+        Robots::default(),
+        options(),
+    )
+    .await;
+    assert_eq!(out.inventory.source, "llms");
+    assert_eq!(out.summary.urls, 15, "{:?}", out.summary);
+    assert_eq!(out.summary.requests, 1, "{:?}", hits.lock().unwrap());
+    assert_eq!(
+        *hits.lock().unwrap(),
+        vec!["https://llmsonly.example/llms.txt".to_string()]
+    );
+    let rel = out
+        .urls
+        .iter()
+        .find(|u| u.url == "https://llmsonly.example/docs/relative.md")
+        .expect("root-relative llms.txt link should resolve against origin");
+    assert_eq!(rel.title.as_deref(), Some("Relative Guide"));
+}
+
+#[tokio::test]
+async fn rich_llms_txt_still_reads_robots_declared_sitemap() {
+    let mut llms = String::from("# Docs\n\n");
+    for i in 0..16 {
+        llms.push_str(&format!("- [Page {i}](https://both.example/docs/p-{i})\n"));
+    }
+    let sitemap = "https://both.example/sitemap.xml";
+    let body = urlset(&[
+        "https://both.example/docs/p-0",
+        "https://both.example/docs/from-sitemap",
+    ]);
+    let map = pages(&[
+        ("https://both.example/llms.txt", 200, &llms),
+        (sitemap, 200, &body),
+    ]);
+    let (out, hits) = run(
+        "https://both.example/docs/",
+        map,
+        robots(&[sitemap]),
+        options(),
+    )
+    .await;
+    assert_eq!(out.summary.requests, 2, "{:?}", hits.lock().unwrap());
+    assert!(
+        out.urls
+            .iter()
+            .any(|u| u.url == "https://both.example/docs/from-sitemap")
+    );
+}
+
+#[tokio::test]
+async fn small_llms_txt_still_probes_conventional_sitemap() {
+    let llms =
+        "# Docs\n\n- [One](https://stub.example/docs/a)\n- [Two](https://stub.example/docs/b)\n";
+    let sitemap = "https://stub.example/sitemap.xml";
+    let body = urlset(&[
+        "https://stub.example/docs/a",
+        "https://stub.example/docs/b",
+        "https://stub.example/docs/c",
+    ]);
+    let map = pages(&[
+        ("https://stub.example/llms.txt", 200, llms),
+        (sitemap, 200, &body),
+    ]);
+    let (out, hits) = run(
+        "https://stub.example/docs/",
+        map,
+        Robots::default(),
+        options(),
+    )
+    .await;
+    assert_eq!(out.summary.requests, 2, "{:?}", hits.lock().unwrap());
+    assert_eq!(out.summary.urls, 3, "{:?}", out.summary);
+    assert!(
+        out.urls
+            .iter()
+            .any(|u| u.url == "https://stub.example/docs/c")
+    );
+}
+
+#[tokio::test]
+async fn sitemap_index_children_fetch_in_parallel_within_budget() {
+    let idx = "https://parallel.example/sitemap.xml";
+    let c1 = "https://parallel.example/sitemaps/1.xml";
+    let c2 = "https://parallel.example/sitemaps/2.xml";
+    let c3 = "https://parallel.example/sitemaps/3.xml";
+    let map = pages(&[
+        ("https://parallel.example/llms.txt", 404, "not found"),
+        (idx, 200, &index(&[c1, c2, c3])),
+        (c1, 200, &urlset(&["https://parallel.example/docs/a"])),
+        (c2, 200, &urlset(&["https://parallel.example/docs/b"])),
+        (c3, 200, &urlset(&["https://parallel.example/docs/c"])),
+    ]);
+    // Both c1 and c2 must arrive at the barrier concurrently; sequential fetches would time out.
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let hits = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&hits);
+    let fetch: PageFetcher = Arc::new(move |url, lane, _referer, _gate| {
+        let page = map.get(&url).cloned();
+        let recorded = Arc::clone(&recorded);
+        let barrier = Arc::clone(&barrier);
+        async move {
+            recorded
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(url.clone());
+            if url == c1 || url == c2 {
+                tokio::time::timeout(Duration::from_secs(2), barrier.wait())
+                    .await
+                    .expect("sitemap index children must be fetched concurrently");
+            }
+            let (status, body) = page.unwrap_or((404, "not found".to_string()));
+            FetchedPage {
+                lane,
+                route: Some(crate::egress::request_route::RequestRoute::direct()),
+                url,
+                status,
+                headers: Vec::new(),
+                body: body.into_bytes(),
+                verdict: if status == 200 {
+                    Verdict::ContentOk
+                } else {
+                    Verdict::SoftNotFound
+                },
+                latency: Duration::ZERO,
+                cached: false,
+                error_hint: None,
+                denied: None,
+            }
+        }
+        .boxed()
+    });
+    let seed = Url::parse("https://parallel.example/").unwrap();
+    let r = robots(&[idx]);
+    let opts = options();
+    let out = super::map(
+        &fetch,
+        MapRequest {
+            seed: &seed,
+            requested_seed: "https://parallel.example/",
+            seed_page: None,
+            robots: Some(&r),
+            opts: &opts,
+            deadline: Instant::now() + Duration::from_secs(30),
+            seed_failure: None,
+        },
+    )
+    .await;
+    // Budget is 4: llms.txt (1) + index (2) + c1 & c2 in parallel (3, 4); c3 stays queued.
+    assert_eq!(out.summary.requests, 4, "{:?}", hits.lock().unwrap());
+    assert_eq!(out.summary.urls, 2, "{:?}", out.summary);
+    assert!(!out.summary.complete);
+    assert!(!hits.lock().unwrap().contains(&c3.to_string()));
+}
+
+#[tokio::test]
+async fn map_focus_matches_llms_title_when_url_slug_differs() {
+    let llms = "\
+# CSS Docs
+- [Flexbox Layout Guide](https://css.example/guides/topic-1)
+- [Grid Layout Guide](https://css.example/guides/topic-2)
+";
+    let map = pages(&[
+        ("https://css.example/llms.txt", 200, llms),
+        ("https://css.example/sitemap.xml", 404, "not found"),
+        ("https://css.example/sitemap_index.xml", 404, "not found"),
+    ]);
+    let mut opts = options();
+    opts.focus = Some("flexbox".to_string());
+    let (out, _hits) = run("https://css.example/", map, Robots::default(), opts).await;
+    assert_eq!(out.map, vec!["https://css.example/guides/topic-1"]);
+}

@@ -404,7 +404,7 @@ impl ByokSearcher {
     }
 
     /// Search via the provider chain without an explicit language override.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) async fn search(
         &self,
         query: &str,

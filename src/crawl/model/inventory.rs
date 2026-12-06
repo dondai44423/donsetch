@@ -25,6 +25,12 @@ pub const INVENTORY_REQUEST_BUDGET: usize = 4;
 /// The inventory upper bound. A map that needs more is not a map.
 pub const URL_CAP: usize = 100_000;
 
+/// When `robots.txt` declares no sitemap and `llms.txt` already delivers at
+/// least this many in-scope pages, skip the speculative `/sitemap.xml` and
+/// `/sitemap_index.xml` probes (saves 2 sequential 404s on `llms.txt`-first
+/// docs sites like `react.dev`).
+const RICH_LLMS_THRESHOLD: usize = 15;
+
 pub struct InventoryOptions<'a> {
     pub seed: &'a Url,
     pub requested_seed: &'a str,
@@ -82,19 +88,15 @@ pub async fn collect(fetch: &PageFetcher, opts: &InventoryOptions<'_>) -> Invent
         seed_failure: None,
     };
     c.llms().await;
-    if !c.pagelist_found {
+    let robots_has_sitemaps = opts.robots.is_some_and(|r| !r.sitemaps.is_empty());
+    if !c.pagelist_found && (robots_has_sitemaps || c.in_scope_count() < RICH_LLMS_THRESHOLD) {
         c.sitemaps().await;
     }
     // A sitemap can be a site map for a different scope (docs.python.org/3/
     // versus the root sitemap). When it yields almost nothing in this
     // seed's scope, the seed's own links are the honest inventory.
     let raw_count = c.urls.len();
-    let in_scope = c
-        .urls
-        .keys()
-        .filter_map(|k| Url::parse(k).ok())
-        .filter(|u| frontier::scope_allowed(u.path(), opts.include, opts.exclude))
-        .count();
+    let in_scope = c.in_scope_count();
     let thin = !c.pagelist_found
         && (in_scope == 0 || (in_scope < 3 && raw_count > in_scope.saturating_mul(2)));
     if thin {
@@ -147,6 +149,14 @@ impl<'a> Collector<'a> {
         self.opts.request_budget.saturating_sub(self.requests)
     }
 
+    fn in_scope_count(&self) -> usize {
+        self.urls
+            .keys()
+            .filter_map(|k| Url::parse(k).ok())
+            .filter(|u| frontier::scope_allowed(u.path(), self.opts.include, self.opts.exclude))
+            .count()
+    }
+
     async fn get(&mut self, url: &str) -> Option<FetchedPage> {
         if self.remaining() == 0 {
             return None;
@@ -166,6 +176,31 @@ impl<'a> Collector<'a> {
             self.deadline_hit = true;
         }
         Some(page)
+    }
+
+    async fn get_many(&mut self, urls: &[String]) -> Vec<FetchedPage> {
+        let cap = self.remaining().min(urls.len());
+        if cap == 0 {
+            return Vec::new();
+        }
+        if Instant::now() >= self.opts.deadline {
+            self.deadline_hit = true;
+            return Vec::new();
+        }
+        self.requests += cap;
+        let futs = urls[..cap]
+            .iter()
+            .map(|u| (self.fetch)(u.clone(), "direct".to_string(), None, None));
+        let pages = futures_util::future::join_all(futs).await;
+        if pages.iter().any(|page| {
+            page.error_hint
+                .as_deref()
+                .is_some_and(|e| e.contains("deadline"))
+        }) || Instant::now() >= self.opts.deadline
+        {
+            self.deadline_hit = true;
+        }
+        pages
     }
 
     /// Add one candidate. `label` is the site's own name for the page
@@ -336,49 +371,81 @@ impl<'a> Collector<'a> {
         let mut visited: HashSet<String> = HashSet::new();
         let mut found = false;
         let mut saw_page = false;
-        while let Some(loc) = queue.pop_front() {
+        while let Some(front) = queue.front() {
+            if visited.contains(front) {
+                queue.pop_front();
+                continue;
+            }
             if self.remaining() == 0 || self.deadline_hit {
                 break;
             }
-            if !visited.insert(loc.clone()) {
-                continue;
-            }
-            let Some(page) = self.get(&loc).await else {
-                break;
+            let first_conventional = conventional.contains(front);
+            let batch_limit = if first_conventional {
+                1
+            } else {
+                self.remaining()
             };
-            if page.status != 200 {
-                if !conventional.contains(&loc) {
-                    self.sitemap_failed_child = true;
+            let mut batch: Vec<String> = Vec::new();
+            while batch.len() < batch_limit {
+                let Some(next) = queue.front() else {
+                    break;
+                };
+                if conventional.contains(next) != first_conventional {
+                    break;
                 }
+                let Some(loc) = queue.pop_front() else {
+                    break;
+                };
+                if visited.insert(loc.clone()) {
+                    batch.push(loc);
+                }
+            }
+            if batch.is_empty() {
                 continue;
             }
-            let text = text_of(&page);
-            if !looks_sitemap(&text) {
-                if !conventional.contains(&loc) {
-                    self.sitemap_failed_child = true;
-                }
-                continue;
+            let pages = self.get_many(&batch).await;
+            if pages.is_empty() {
+                break;
             }
-            found = true;
-            self.sitemap_found = true;
-            let mut entries: Vec<SitemapEntry> = Vec::new();
-            sitemap::parse_sitemap(&text, &mut entries, 200_000);
-            if entries.is_empty() {
-                // A plain-text sitemap: one URL per line.
-                for line in text.lines() {
-                    let l = line.trim();
-                    if l.starts_with("http") && self.add(l, None, None, "sitemap", self.opts.seed) {
+            for (loc, page) in batch.into_iter().zip(pages) {
+                if page.status != 200 {
+                    if !conventional.contains(&loc) {
+                        self.sitemap_failed_child = true;
+                    }
+                    continue;
+                }
+                let text = text_of(&page);
+                if !looks_sitemap(&text) {
+                    if !conventional.contains(&loc) {
+                        self.sitemap_failed_child = true;
+                    }
+                    continue;
+                }
+                found = true;
+                self.sitemap_found = true;
+                let mut entries: Vec<SitemapEntry> = Vec::new();
+                sitemap::parse_sitemap(&text, &mut entries, 200_000);
+                if entries.is_empty() {
+                    // A plain-text sitemap: one URL per line.
+                    for line in text.lines() {
+                        let l = line.trim();
+                        if l.starts_with("http")
+                            && self.add(l, None, None, "sitemap", self.opts.seed)
+                        {
+                            saw_page = true;
+                        }
+                    }
+                }
+                for e in entries {
+                    if e.is_index {
+                        if child_locale_ok(&e.loc, self.seed_locale().as_deref())
+                            && queue.len() < 64
+                        {
+                            queue.push_back(e.loc);
+                        }
+                    } else if self.add(&e.loc, None, e.lastmod, "sitemap", self.opts.seed) {
                         saw_page = true;
                     }
-                }
-            }
-            for e in entries {
-                if e.is_index {
-                    if child_locale_ok(&e.loc, self.seed_locale().as_deref()) && queue.len() < 64 {
-                        queue.push_back(e.loc);
-                    }
-                } else if self.add(&e.loc, None, e.lastmod, "sitemap", self.opts.seed) {
-                    saw_page = true;
                 }
             }
             if saw_page {
@@ -549,13 +616,15 @@ impl<'a> Collector<'a> {
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.1.cmp(&b.1))
         });
-        for (score, key) in hubs.into_iter().take(2) {
-            if self.remaining() == 0 || score <= 0.0 {
-                break;
-            }
-            let Some(page) = self.get(&key).await else {
-                break;
-            };
+        let take = self.remaining().min(2);
+        let targets: Vec<String> = hubs
+            .into_iter()
+            .take(take)
+            .filter(|(score, _)| *score > 0.0)
+            .map(|(_, key)| key)
+            .collect();
+        let pages = self.get_many(&targets).await;
+        for page in pages {
             if !(200..300).contains(&page.status) || !matches!(page.verdict, Verdict::ContentOk) {
                 continue;
             }
@@ -712,7 +781,9 @@ fn ranked<'a>(
         .iter()
         .filter(|u| match focus {
             Some(q) => Url::parse(&u.url)
-                .map(|p| crate::crawl::score::focus_match("", p.path(), q))
+                .map(|p| {
+                    crate::crawl::score::focus_match(u.title.as_deref().unwrap_or(""), p.path(), q)
+                })
                 .unwrap_or(false),
             None => true,
         })
@@ -728,8 +799,12 @@ fn ranked<'a>(
                 let path = Url::parse(&u.url)
                     .map(|p| p.path().to_string())
                     .unwrap_or_default();
-                let score =
-                    crate::crawl::score::score_candidate_with_idf("", &path, Some(q), Some(&idf));
+                let score = crate::crawl::score::score_candidate_with_idf(
+                    u.title.as_deref().unwrap_or(""),
+                    &path,
+                    Some(q),
+                    Some(&idf),
+                );
                 (score, u)
             })
             .collect();
@@ -848,13 +923,16 @@ fn md_links(text: &str) -> Vec<(String, String)> {
             break;
         };
         let end = close + 2 + end;
-        let title = text[open + 1..close].to_string();
+        let title_start = text[open + 1..close]
+            .rfind('[')
+            .map_or(open + 1, |rel| open + 1 + rel + 1);
+        let title = text[title_start..close].to_string();
         let url = text[close + 2..end]
             .split_whitespace()
             .next()
             .unwrap_or("")
             .trim_matches('"');
-        if url.starts_with("http") {
+        if url.starts_with("http") || (url.starts_with('/') && !url.starts_with("//")) {
             out.push((title, url.to_string()));
         }
         i = end + 1;
