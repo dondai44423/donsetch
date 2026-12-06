@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- **Pass-2 challenge retry on Windows actually runs:** the 5.7.8 retry plan opened with a `goto` step, which Bladebro does not have (v4.9.1 rejects the whole plan with `unknown action: "goto"` before launching Chrome), so pass 2 never ran on Windows; it now uses `navigate`. Under the one-command render every render also counts as cold, since each one starts its own Chrome whatever the lane's recorded warmth, so pass 2 may start when pass 1 took up to 20 s instead of 16 s; and pass 2 gets the whole remaining budget instead of 9 s, since it starts a new Chrome and takes about as long as pass 1. A pass 2 killed at 9 s also counted as a wasted reload, which stopped all later pass-2 retries on that host. Linux and macOS are unchanged.
+
 ## [5.7.8] - 2026-12-05
 
 ### Added
