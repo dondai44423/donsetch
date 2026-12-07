@@ -72,6 +72,8 @@ WORKDIR /build
 # and emits the linux_like cfg)
 COPY Cargo.toml Cargo.lock README.md LICENSE ./
 COPY build.rs ./
+# v5 library module src/search/bench.rs requires bench/live.rs (#[path = "../../bench/live.rs"])
+COPY bench/live.rs bench/live.rs
 COPY src/ ./src/
 COPY crates/ ./crates/
 COPY tests/ ./tests/
