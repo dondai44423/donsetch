@@ -15,8 +15,11 @@ target/
 # Fuzzing (development-only)
 fuzz/
 
-# Benchmarks (development-only)
-bench/
+# Benchmarks (development-only) - keep bench/live.rs: the v5 library module
+# src/search/bench.rs references it via #[path], so the docker build context
+# must include it
+bench/*
+!bench/live.rs
 
 # Scripts (development-only)
 scripts/
