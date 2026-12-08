@@ -838,7 +838,8 @@ pub(crate) async fn probe_proxy(px: &Proxy) -> ProbeResult {
             error: Some(if ip_str.is_empty() {
                 "no exit IP returned".into()
             } else {
-                format!("invalid response: {}", &ip_str[..ip_str.len().min(80)])
+                let snippet: String = ip_str.chars().take(80).collect();
+                format!("invalid response: {snippet}")
             }),
         }
     }

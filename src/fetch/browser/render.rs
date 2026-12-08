@@ -326,7 +326,10 @@ pub fn should_reload_challenge_with_hint(
     if crate::detect::substance::login_redirect(requested_url, landed) {
         return false;
     }
-    let html_low = rendered.html[..rendered.html.len().min(32 * 1024)].to_ascii_lowercase();
+    let end = rendered
+        .html
+        .floor_char_boundary(rendered.html.len().min(32 * 1024));
+    let html_low = rendered.html[..end].to_ascii_lowercase();
     if html_low.contains("access denied")
         || html_low.contains("you don't have permission")
         || html_low.contains("sorry, you have been blocked")
@@ -1244,5 +1247,36 @@ mod tests {
 
         // 6. Negative: tab parked on about:blank is rejected.
         assert!(verify_render_ownership(ssrn, Some(ssrn), Some("about:blank"), &[]).is_err());
+    }
+
+    #[test]
+    fn should_reload_handles_multibyte_utf8_across_32k_boundary() {
+        let mut html = "a".repeat(32 * 1024 - 1);
+        html.push('€'); // 3-byte UTF-8 char straddling byte 32,768
+        html.push_str("</html>");
+        let page = Rendered {
+            html,
+            nav_url: Some("https://example.test/page".into()),
+            final_url: Some("https://example.test/page".into()),
+            verified_redirect: false,
+            walled: Some("cloudflare".into()),
+            http_status: Some(403),
+            read_chars: 100,
+            elapsed: Duration::from_millis(100),
+            pass1_ms: 100,
+            pass2_ms: 0,
+            reloaded: false,
+            lane: 0,
+            cold: false,
+            url: "https://example.test/page".into(),
+            transcript: Vec::new(),
+            cookies: Vec::new(),
+            harvest_note: String::new(),
+        };
+        assert!(should_reload_challenge_with_hint(
+            &page,
+            "https://example.test/page",
+            RenderHint::default()
+        ));
     }
 }

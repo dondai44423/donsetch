@@ -182,20 +182,23 @@ where
                 done.store(true, Ordering::SeqCst);
             });
             // Held bytes first : they predate this child.
-            // (Write failure: this child already died; keep pending.)
-            if !pending.is_empty() && stdin.write_all(&pending).is_ok() {
-                let _ = stdin.flush();
-                // The replayed bytes are THIS child's unacked history
-                // too: if it also dies before answering them (a crash
-                // loop where each child buffers-then-dies), the idle
-                // poll must replay them again, not find an empty
-                // history and drop the request one restart deeper.
-                // Seed the history with what we just wrote.
-                let held = std::mem::take(&mut pending);
+            // Record in replay BEFORE writing to child stdin so a fast
+            // child reply cannot call `retire` before `feed` inserts the ID.
+            // (Write failure: this child already died; keep pending and clear replay.)
+            if !pending.is_empty() {
                 replay
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .feed(&held);
+                    .feed(&pending);
+                if stdin.write_all(&pending).is_ok() {
+                    let _ = stdin.flush();
+                    pending.clear();
+                } else {
+                    replay
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clear();
+                }
             } else {
                 replay
                     .lock()
@@ -219,37 +222,33 @@ where
         // Multiplex: new input vs idle child death.
         match rx.recv_timeout(POLL) {
             Ok(In::Data(bytes)) => {
+                // Feed BEFORE writing to stdin so the stdout forwarder cannot
+                // retire a fast reply before the request ID is tracked.
+                replay
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .feed(&bytes);
                 if stdin.write_all(&bytes).is_ok() {
                     let _ = stdin.flush();
-                    replay
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .feed(&bytes);
                 } else {
-                    // Child died under this write : hold this span
-                    // of bytes for its replacement, never drop them.
-                    // The span may be partially delivered (the kernel
-                    // accepts a prefix into the dead child's pipe), so
-                    // all of it is replayed, alongside every request
-                    // the child never answered.
-                    // Fold in anything already held: a replay that
-                    // failed against the previous child left `pending`
-                    // populated with the replay set cleared, and
-                    // replacing it here would silently drop the held
-                    // request one restart deeper (the exact loss this
-                    // replay window exists to prevent).
+                    // Child died under this write : kill/wait the old child and
+                    // drain its stdout forwarder BEFORE snapshotting replay so
+                    // already-answered responses retire cleanly and never race
+                    // with the replacement child's forwarder.
+                    crate::diag!(
+                        "[supervisor] daemon died mid-write : holding request for restart"
+                    );
+                    let _ = c.kill();
+                    let _ = c.wait();
+                    await_forwarder(forwarder_done);
                     let mut held = std::mem::take(&mut pending);
-                    held.extend_from_slice(&bytes);
                     {
                         let mut st = replay
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        st.feed(&held);
-                        pending = st.take_replay();
+                        held.extend(st.take_replay());
                     }
-                    crate::diag!(
-                        "[supervisor] daemon died mid-write : holding request for restart"
-                    );
+                    pending = held;
                     restart_child(c, &mut restarts, born.elapsed());
                     child = None;
                 }
@@ -265,6 +264,7 @@ where
                 if let Some(rc) = child.take() {
                     drop(rc.stdin);
                     drain(rc.child);
+                    await_forwarder(&rc.forwarder_done);
                 }
                 return Ok(());
             }

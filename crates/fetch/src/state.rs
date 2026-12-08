@@ -224,21 +224,53 @@ impl State {
             &after.credentials,
         );
         fold_shared(&mut self.mints, &before.mints, &after.mints);
-        for (vendor, counts) in &after.vendor_priors {
-            for (identity, count) in counts {
-                let was = before
-                    .vendor_priors
-                    .get(vendor)
-                    .and_then(|seen| seen.get(identity))
+        // Fold both increments (from `record`) and decays/removals (from
+        // `record_wall`) over the union of `(vendor, identity)` keys so
+        // refused identities actually lose vendor-prior rank across calls.
+        let mut vendors: std::collections::HashSet<&str> =
+            before.vendor_priors.keys().map(String::as_str).collect();
+        vendors.extend(after.vendor_priors.keys().map(String::as_str));
+        for vendor in vendors {
+            let before_counts = before.vendor_priors.get(vendor);
+            let after_counts = after.vendor_priors.get(vendor);
+            let mut idents: std::collections::HashSet<&str> = before_counts
+                .into_iter()
+                .flat_map(|m| m.keys().map(String::as_str))
+                .collect();
+            idents.extend(
+                after_counts
+                    .into_iter()
+                    .flat_map(|m| m.keys().map(String::as_str)),
+            );
+            for identity in idents {
+                let was = before_counts
+                    .and_then(|m| m.get(identity))
                     .copied()
                     .unwrap_or(0);
-                if *count > was {
+                let now = after_counts
+                    .and_then(|m| m.get(identity))
+                    .copied()
+                    .unwrap_or(0);
+                if now > was {
                     *self
                         .vendor_priors
-                        .entry(vendor.clone())
+                        .entry(vendor.to_string())
                         .or_default()
-                        .entry(identity.clone())
-                        .or_default() += count - was;
+                        .entry(identity.to_string())
+                        .or_default() += now - was;
+                } else if now < was {
+                    let drop_by = was - now;
+                    if let Some(counts) = self.vendor_priors.get_mut(vendor) {
+                        if let Some(slot) = counts.get_mut(identity) {
+                            *slot = slot.saturating_sub(drop_by);
+                            if *slot == 0 {
+                                counts.remove(identity);
+                            }
+                        }
+                        if counts.is_empty() {
+                            self.vendor_priors.remove(vendor);
+                        }
+                    }
                 }
             }
         }
@@ -587,21 +619,36 @@ impl State {
             .is_some_and(|per_identity| per_identity.contains_key(identity))
     }
 
-    /// Remove a credential and the cookies it minted.
+    /// Remove a credential and the cookies it minted (including same-site
+    /// parent-domain buckets where `Domain=.example.com` cookies are stored).
     pub fn drop_credential(&mut self, host: &str, identity: &str) {
+        let host = host.to_ascii_lowercase();
         let removed = self
             .credentials
-            .get_mut(host)
+            .get_mut(&host)
             .map(Arc::make_mut)
             .and_then(|per_identity| per_identity.remove(identity));
         if let Some(credential) = removed {
             if let Some(cookies) = self
                 .cookies
-                .get_mut(host)
+                .get_mut(&host)
                 .map(Arc::make_mut)
                 .and_then(|per_identity| per_identity.get_mut(identity))
             {
                 cookies.retain(|cookie| !credential.names.contains(&cookie.name));
+            }
+            for parent in parent_domains_same_site(&host) {
+                if let Some(cookies) = self
+                    .cookies
+                    .get_mut(&parent)
+                    .map(Arc::make_mut)
+                    .and_then(|per_identity| per_identity.get_mut(identity))
+                {
+                    cookies.retain(|cookie| {
+                        !(credential.names.contains(&cookie.name)
+                            && cookie_domain_matches(cookie.domain.as_deref(), &parent, &host))
+                    });
+                }
             }
         }
     }
@@ -661,21 +708,32 @@ impl State {
         self.drop_credential(host, identity);
     }
 
-    /// Wait long enough that this origin is not asked twice in a burst.
-    /// Returns the milliseconds slept; the caller counts them against its deadline.
-    pub fn pace(&mut self, host: &str, minimum_ms: i64) -> i64 {
+    /// Reserve the minimum spacing for `host` and return the clamped wait in
+    /// milliseconds without sleeping, so callers can wait with cancellation
+    /// and deadline bounds.
+    pub fn reserve_pace(&mut self, host: &str, minimum_ms: i64) -> i64 {
+        if minimum_ms <= 0 {
+            return 0;
+        }
         let now = now_ms();
         let last = self
             .origins
             .get(host)
             .map(|state| state.last_ms)
             .unwrap_or(0);
-        let wait = (last + minimum_ms - now).max(0);
+        let wait = (last + minimum_ms - now).clamp(0, minimum_ms);
         if let Some(state) = self.origins.get_mut(host).map(Arc::make_mut) {
             state.last_ms = now + wait;
         } else {
             Arc::make_mut(self.origins.entry(host.to_string()).or_default()).last_ms = now + wait;
         }
+        wait
+    }
+
+    /// Wait long enough that this origin is not asked twice in a burst.
+    /// Returns the milliseconds slept; the caller counts them against its deadline.
+    pub fn pace(&mut self, host: &str, minimum_ms: i64) -> i64 {
+        let wait = self.reserve_pace(host, minimum_ms);
         if wait > 0 {
             std::thread::sleep(std::time::Duration::from_millis(wait as u64));
         }
@@ -802,7 +860,9 @@ impl State {
                 .or_default();
             let new_path = cookie.path.as_deref().unwrap_or("/");
             match per_identity.iter_mut().find(|known| {
-                known.name == cookie.name && known.path.as_deref().unwrap_or("/") == new_path
+                known.name == cookie.name
+                    && known.domain == cookie.domain
+                    && known.path.as_deref().unwrap_or("/") == new_path
             }) {
                 Some(slot) => *slot = cookie,
                 None => per_identity.push(cookie),
@@ -2085,5 +2145,112 @@ mod tests {
             .cookie_names("www.reddit.com", "chrome-local")
             .is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn absorb_propagates_vendor_prior_decay_and_drop_credential_evicts_parent_domain_cookie() {
+        let mut shared = State::default();
+        shared.record_wall(
+            "a.test",
+            Some("plain"),
+            "challenge",
+            Some("cloudflare"),
+            &[],
+        );
+        shared.record("a.test", "okhttp", "content", true, 120.0);
+        assert_eq!(
+            shared
+                .vendor_priors
+                .get("cloudflare")
+                .and_then(|m| m.get("okhttp"))
+                .copied(),
+            Some(1)
+        );
+
+        // Worker sees a wall on okhttp -> decays count from 1 -> 0 and removes it.
+        let before = shared.clone();
+        let mut after = before.clone();
+        after.record_wall(
+            "b.test",
+            Some("okhttp"),
+            "challenge",
+            Some("cloudflare"),
+            &[],
+        );
+        shared.absorb(&before, &after);
+        assert!(
+            shared
+                .vendor_priors
+                .get("cloudflare")
+                .and_then(|m| m.get("okhttp"))
+                .is_none(),
+            "absorb must propagate vendor_priors decay/removal from record_wall"
+        );
+
+        // Domain-scoped clearance cookie stored in parent bucket `.example.com`
+        // must be evicted by `drop_credential("www.example.com", ...)`, while
+        // host-only apex cookies remain distinct from domain-scoped ones.
+        let clearance = StoredCookie {
+            name: "cf_clearance".into(),
+            value: "dead-token".into(),
+            domain: Some(".example.com".into()),
+            path: Some("/".into()),
+            expires_unix: None,
+            secure: true,
+            http_only: true,
+        };
+        let host_only = StoredCookie {
+            name: "sid".into(),
+            value: "apex-only".into(),
+            domain: None,
+            path: Some("/".into()),
+            expires_unix: None,
+            secure: true,
+            http_only: false,
+        };
+        let domain_sid = StoredCookie {
+            name: "sid".into(),
+            value: "sub-shared".into(),
+            domain: Some(".example.com".into()),
+            path: Some("/".into()),
+            expires_unix: None,
+            secure: true,
+            http_only: false,
+        };
+        shared.store_cookies(
+            "www.example.com",
+            "chrome-local",
+            vec![clearance.clone(), domain_sid],
+        );
+        shared.store_cookies("example.com", "chrome-local", vec![host_only]);
+        // Both host-only and domain-scoped `sid` coexist in the apex bucket.
+        assert_eq!(
+            shared
+                .cookies
+                .get("example.com")
+                .and_then(|m| m.get("chrome-local"))
+                .map(|v| v.iter().filter(|c| c.name == "sid").count()),
+            Some(2)
+        );
+
+        shared.mint_recorded(
+            "www.example.com",
+            "chrome-local",
+            "cloudflare",
+            &[clearance],
+            now_unix(),
+        );
+        shared.drop_credential("www.example.com", "chrome-local");
+        let hdr = shared
+            .cookie_header_for("https://www.example.com/", "chrome-local")
+            .unwrap_or_default();
+        assert!(
+            !hdr.contains("cf_clearance="),
+            "drop_credential must evict parent-domain clearance cookie: {hdr}"
+        );
+        assert!(
+            hdr.contains("sid=sub-shared"),
+            "unrelated domain cookie must be preserved: {hdr}"
+        );
     }
 }

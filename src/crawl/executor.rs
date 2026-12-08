@@ -887,7 +887,7 @@ pub async fn execute_with_seed(
                     let mut stagger_acc = Duration::ZERO;
                     while in_flight.len() < opts.concurrency
                         && done + ready_len + in_flight.len() < target
-                        && job.attempts + in_flight.len() < host_budget
+                        && job.attempts + ready_len + in_flight.len() < host_budget
                         && governor.can_parallelize(&first_host)
                     {
                         while let Some(front) = rows.front() {

@@ -1346,13 +1346,15 @@ fn table_block(
 }
 
 fn media_block(el: ElementRef<'_>, base: &str, headings: &[(u8, String)], out: &mut Vec<Block>) {
-    let sel = scraper::Selector::parse("img").unwrap();
+    static IMG_SEL: std::sync::LazyLock<scraper::Selector> =
+        std::sync::LazyLock::new(|| scraper::Selector::parse("img").unwrap());
+    static FIGCAPTION_SEL: std::sync::LazyLock<scraper::Selector> =
+        std::sync::LazyLock::new(|| scraper::Selector::parse("figcaption").unwrap());
     // figcaption = the alt an agent actually wants (chart/
     // diagram descriptions) when the img alt is empty.
     let caption = if el.value().name() == "figure" {
-        scraper::Selector::parse("figcaption")
-            .ok()
-            .and_then(|s| el.select(&s).next())
+        el.select(&FIGCAPTION_SEL)
+            .next()
             .map(|c| inline::plain(c))
             .filter(|c| !c.is_empty())
     } else {
@@ -1361,7 +1363,7 @@ fn media_block(el: ElementRef<'_>, base: &str, headings: &[(u8, String)], out: &
     let imgs: Vec<ElementRef<'_>> = if el.value().name() == "img" {
         vec![el]
     } else {
-        el.select(&sel).collect()
+        el.select(&IMG_SEL).collect()
     };
     for img in imgs.into_iter().take(3) {
         let src = img
@@ -1461,7 +1463,9 @@ fn detect_code_lang(el: ElementRef<'_>) -> Option<String> {
     if let Some(c) = el.value().attr("class") {
         classes.push(c.to_string());
     }
-    if let Some(code_el) = el.select(&scraper::Selector::parse("code").unwrap()).next()
+    static CODE_SEL: std::sync::LazyLock<scraper::Selector> =
+        std::sync::LazyLock::new(|| scraper::Selector::parse("code").unwrap());
+    if let Some(code_el) = el.select(&CODE_SEL).next()
         && let Some(c) = code_el.value().attr("class")
     {
         classes.push(c.to_string());

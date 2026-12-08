@@ -435,7 +435,12 @@ impl Worker {
                 return Interface::Wait;
             }
             if options.pace_ms > 0 {
-                self.state.pace(&data_host, options.pace_ms.min(200));
+                let wait = self
+                    .state
+                    .reserve_pace(&data_host, options.pace_ms.min(200));
+                if wait > 0 {
+                    self.nap(Duration::from_millis(wait as u64).min(remaining));
+                }
             }
             self.state.mark_call(&data_host);
             let cookie = self.state.cookie_header_for(&request.url, identity.name);
@@ -1282,6 +1287,21 @@ impl Worker {
                             reloaded.body.len()
                         );
                     }
+                    // Persist the document's cookies, the JS gate's minted
+                    // cookies, and any cookies set by the reload response
+                    // before replacing `lane = second;`, so subsequent visits
+                    // reuse the clearance instead of re-booting V8.
+                    let cookie_host = response_host(&reloaded.url, host);
+                    let resp_cookies: Vec<StoredCookie> =
+                        response.cookies.iter().map(stored).collect();
+                    self.state
+                        .store_cookies(&cookie_host, identity.name, resp_cookies);
+                    self.state
+                        .store_cookies(&cookie_host, identity.name, lane.cookies.clone());
+                    let reload_cookies: Vec<StoredCookie> =
+                        reloaded.cookies.iter().map(stored).collect();
+                    self.state
+                        .store_cookies(&cookie_host, identity.name, reload_cookies);
                     // The reloaded answer is the real document, not the gate:
                     // a heavy app needs longer to settle than the lane's own
                     // 5 s, and the encounter has the time once the challenge
@@ -1311,11 +1331,6 @@ impl Worker {
                                         second.stop, second.text_chars
                                     );
                                 }
-                                self.state.store_cookies(
-                                    host,
-                                    identity.name,
-                                    second.cookies.clone(),
-                                );
                                 reload_note = Some(format!(
                                     "reload {} -> {} ({}B) as the cookie allows",
                                     response.status,
@@ -2508,7 +2523,11 @@ impl Worker {
         let mut siteground_taken = false;
         let mut pow_taken = false;
         if options.pace_ms > 0 {
-            self.state.pace(&host, options.pace_ms);
+            let wait = self.state.reserve_pace(&host, options.pace_ms);
+            if wait > 0 {
+                let left = options.deadline.saturating_sub(started.elapsed());
+                self.nap(Duration::from_millis(wait as u64).min(left));
+            }
         }
 
         // An origin whose interface answered last time is asked there first: the
@@ -3625,7 +3644,7 @@ impl Worker {
                                         mint.cookies.clone(),
                                     );
                                     self.state.mint_recorded(
-                                        &host,
+                                        &page_host,
                                         engine_identity.name,
                                         program_vendor,
                                         &mint.cookies,

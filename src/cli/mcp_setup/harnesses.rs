@@ -2384,6 +2384,10 @@ fn find_yaml_child_block(
     child_key: &str,
 ) -> Option<(usize, usize, usize)> {
     let mut i = parent_start + 1;
+    let mut direct_child_indent: Option<usize> = None;
+    let plain_prefix = format!("{child_key}:");
+    let dq_prefix = format!("\"{child_key}\":");
+    let sq_prefix = format!("'{child_key}':");
     while i < parent_end {
         let l = lines[i];
         if yaml_is_blank_or_comment(l) {
@@ -2391,32 +2395,42 @@ fn find_yaml_child_block(
             continue;
         }
         let ind = yaml_indent(l);
-        let t = l.trim_start();
-        let matched = t.starts_with(&format!("{child_key}:"))
-            || t.starts_with(&format!("\"{child_key}\":"))
-            || t.starts_with(&format!("'{child_key}':"));
-        if matched && ind > 0 {
-            let mut end = i + 1;
-            while end < parent_end {
-                let nl = lines[end];
-                if !yaml_is_blank_or_comment(nl) && yaml_indent(nl) <= ind {
-                    break;
+        if ind == 0 {
+            break;
+        }
+        let expected_ind = *direct_child_indent.get_or_insert(ind);
+        if ind == expected_ind {
+            let t = l.trim_start();
+            let rest = t
+                .strip_prefix(&plain_prefix)
+                .or_else(|| t.strip_prefix(&dq_prefix))
+                .or_else(|| t.strip_prefix(&sq_prefix));
+            let matched = rest.is_some_and(|r| {
+                r.is_empty() || r.starts_with(' ') || r.starts_with('\t') || r.starts_with('#')
+            });
+            if matched {
+                let mut end = i + 1;
+                while end < parent_end {
+                    let nl = lines[end];
+                    if !yaml_is_blank_or_comment(nl) && yaml_indent(nl) <= ind {
+                        break;
+                    }
+                    end += 1;
                 }
-                end += 1;
-            }
-            // Do not swallow trailing blank lines or comments at sibling/top-level
-            // indentation that belong to the next server or top-level section.
-            while end > i + 1 {
-                let prev = lines[end - 1];
-                if prev.trim().is_empty()
-                    || (prev.trim_start().starts_with('#') && yaml_indent(prev) <= ind)
-                {
-                    end -= 1;
-                } else {
-                    break;
+                // Do not swallow trailing blank lines or comments at sibling/top-level
+                // indentation that belong to the next server or top-level section.
+                while end > i + 1 {
+                    let prev = lines[end - 1];
+                    if prev.trim().is_empty()
+                        || (prev.trim_start().starts_with('#') && yaml_indent(prev) <= ind)
+                    {
+                        end -= 1;
+                    } else {
+                        break;
+                    }
                 }
+                return Some((i, end, ind));
             }
-            return Some((i, end, ind));
         }
         i += 1;
     }

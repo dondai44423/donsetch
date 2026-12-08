@@ -1,5 +1,37 @@
 # Changelog
 
+## [5.7.10] - 2026-12-08
+
+### Fixed
+
+- **Docker source builds (`#506`):** kept `bench/live.rs` in `.dockerignore` (`bench/*` + `!bench/live.rs`) and copied it in `Dockerfile`, fixing `docker build` / `docker compose build` failures caused by `src/search/bench.rs`'s `#[path = "../../bench/live.rs"]` module.
+- **Eliminated 7 release-abort (`panic = "abort"`) slicing crashes on untrusted input:** aligned UTF-8 char boundaries in Tier-2 challenge/error checks (`src/fetch/browser/render.rs`, `src/fetch/browser/judge.rs`), proxy probe error snippets (`src/cli/proxy.rs`), GDELT `seendate` parsing (`src/search/news.rs`), and `window_from_str` (`src/search/contract.rs`); used checked slicing for malformed Google CSE JSONP (`src/search/cse.rs`); and validated 64-hex SHA-256 manifests upfront in `donsetch update` (`src/cli/update.rs`) before downloading release tarballs.
+- **MCP supervisor, stdio cancellation, and Tier-2 browser reliability:**
+  - Fixed three MCP supervisor replay/drain races (`src/mcp/supervisor.rs`): feed requests into `ReplayState` before writing child stdin, kill/wait the dead child and drain its stdout forwarder before snapshotting replay on mid-write crash, and await the stdout forwarder on EOF drain before exiting.
+  - Pre-registered `tools/call` cancellation handles before `tokio::spawn` in `src/mcp/stdio.rs` so fast `notifications/cancelled` frames are never lost.
+  - Enforced the global `browser.tier = off` kill-switch on Tier-2 render cache lookups (`src/mcp/server/fetch_tool.rs`), bounded all DevTools socket/WebSocket/sensor awaits with explicit timeouts (`src/fetch/browser/cdp.rs`), moved Bladebro stdin writes inside `tokio::time::timeout` (`src/fetch/browser/lane.rs`), failed over across configured proxy routes when fetching Bladebro `.sha256` manifests/tags, and made Windows install backup paths PID/sequence-unique (`src/fetch/browser/install.rs`).
+- **Crawl correctness, safety, and pacing (`src/crawl/`):**
+  - Evaluated `scope_allowed` and `robots.txt` before locale deduplication (`src/crawl/model/inventory.rs`) so out-of-scope translations never shadow allowed twins or bypass `robots.txt` / `exclude_paths`, and routed inventory gzip decoding through `sitemap::maybe_gunzip` (64 MiB cap) instead of unbounded `GzDecoder::read_to_end`.
+  - Fixed `Governor::on_success` backoff compression (`src/crawl/governor.rs`) which previously multiplied after `.min(...)` (expanding waits up to 12× on recovery and clobbering `Crawl-delay`).
+  - Deduplicated pages before computing boilerplate document frequency in `src/crawl/digest.rs` (preventing duplicate pages from stripping kept originals to `*(headings only)*` and removing duplicate markdown parsing), included `ready_len` in sliding-window `host_budget` checks (`src/crawl/executor.rs`), and used `write_private_atomic` + `spawn_blocking` pruning in `src/crawl/host_pace.rs`.
+- **Fetch engine state, cookies, and redirect timeouts (`crates/fetch/`):**
+  - Propagated `vendor_priors` decay/removals from `record_wall` through `State::absorb`, evicted domain-scoped parent-bucket clearance cookies in `State::drop_credential`, preserved separate host-only vs. domain-scoped cookies on apex hosts (`crates/fetch/src/state.rs`), and fixed `Session::mutate`'s multi-lock race (`crates/fetch/src/lib.rs`).
+  - Preserved JS-gate minted and reload cookies across `content_lane` reloads, replaced raw `std::thread::sleep` pacing with cancellable deadline-bounded `nap`, recorded minted credentials under `page_host` consistently (`crates/fetch/src/fetch.rs`), and computed per-hop redirect timeouts from remaining budget (`crates/fetch/src/http.rs`).
+- **Search, BYOK, extraction, and CLI correctness:**
+  - Zero-padded single-digit RSS days in `rss_date_to_iso` (`src/search/verticals.rs`), loaded persisted `trust_intent` before fallback seeding (`src/search/persist.rs`), added `rd.search.yahoo.com` to SERP/redirect matching (`src/search/engines.rs`), and respected `state.no_disk_state` + atomic writes in `src/search/news.rs`.
+  - Stopped normal HTTP 429 rate limits from permanently disabling Brave Search and SerpApi keys as `CreditDepleted`, scrubbed SerpApi/Bright Data secrets *before* error-body truncation, and percent-decoded Basic Auth credentials in `search.searxng_url` (`src/search/byok/`).
+  - Restricted HTML5 charset prescanning to `<meta>` tags (ignoring prose/comments), mapped UTF-16/replacement labels safely to UTF-8 (`src/extract/charset.rs`), preserved percent-encoded query params in `strip_trackers` (`src/extract/inline.rs`), parsed leading-zero 3-decimal numbers like `$0.003` as decimals instead of `3.0` (`src/extract/amount.rs`), preserved nested replies under `[deleted]` Reddit comments (`src/extract/reddit.rs`), searched HN comments beyond #150 when `focus` is set (`src/extract/hn.rs`), and parsed raw JSON before HTML-entity unescaping (`src/extract/jsdata.rs`).
+  - Fixed broken `donsetch keys remove <plugin>` off-by-one argv vector (`src/cli/keys.rs`), made `Spec::first_unknown` skip `valued` flag arguments and stop at `--` (`src/cli/args.rs`), unified severity-ranked exit codes for non-JSON bulk `donsetch fetch` (`src/cli/tool.rs`), validated non-empty `--command` values in `donsetch setup` (`src/cli/mcp_setup/mod.rs`), scoped Hermes YAML child matching to direct `mcp_servers:` keys (`src/cli/mcp_setup/harnesses.rs`), and checked `GetExitCodeProcess == STILL_ACTIVE` on Windows (`src/cli/stop.rs`).
+
+### Performance
+
+- Replaced O(N²) linear slice scanning in `dossier::save` with a `HashSet` over the capped inventory (`src/crawl/model/dossier.rs`).
+- Reused the already-parsed SERP DOM in `shape_extract_doc` instead of parsing HTML twice (`src/search/engines.rs`), cached per-element CSS selectors with `LazyLock` in `blocks.rs`, `math.rs`, and `reddit.rs`, and eliminated per-DOM-node `Vec<String>` allocations in `src/extract/junk.rs`.
+
+### Dependencies
+
+- Updated `serde_json` to `1.0.157` (resolving `RUSTSEC-2026-0649` and `RUSTSEC-2026-0650`) and `pin-project-lite` to `0.2.19` (replacing yanked `0.2.17`).
+
 ## [5.7.9] - 2026-12-06
 
 ### Fixed

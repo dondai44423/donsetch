@@ -183,6 +183,7 @@ pub(crate) fn is_serp_url(url: &str) -> bool {
         // General SERPs
         "search.yahoo.com/search",
         "r.search.yahoo.com/",
+        "rd.search.yahoo.com/",
         "search.yahoo.com/yhs/search",
         "www.google.com/search",
         "google.com/search",
@@ -246,7 +247,7 @@ pub fn parse_with_instant(
     // Selector rot insurance: a parser that finds fewer than three results on a
     // page that visibly contains a list has met a restyle, not an empty SERP.
     if hits.len() < 3 && !page_url.is_empty() {
-        let shaped = shape_extract(html, page_url);
+        let shaped = shape_extract_doc(&doc, page_url);
         if shaped.len() > hits.len() {
             hits = shaped;
         }
@@ -785,6 +786,11 @@ const MAX_SHAPED: usize = 20;
 /// the commonest way a scraped engine dies is a restyle, and a restyle cannot
 /// change the document's shape without ceasing to be a search results page.
 pub fn shape_extract(html: &str, page_url: &str) -> Vec<Hit> {
+    let doc = Html::parse_document(html);
+    shape_extract_doc(&doc, page_url)
+}
+
+fn shape_extract_doc(doc: &Html, page_url: &str) -> Vec<Hit> {
     use scraper::ElementRef;
     use std::collections::{HashMap, HashSet};
 
@@ -796,9 +802,12 @@ pub fn shape_extract(html: &str, page_url: &str) -> Vec<Hit> {
         .unwrap_or("")
         .trim_start_matches("www.")
         .to_ascii_lowercase();
-    let doc = Html::parse_document(html);
-    let anchors = sel("a[href]");
-    let headings = sel("h1, h2, h3, h4, h5, h6");
+    static ANCHORS: std::sync::LazyLock<Selector> =
+        std::sync::LazyLock::new(|| Selector::parse("a[href]").unwrap());
+    static HEADINGS: std::sync::LazyLock<Selector> =
+        std::sync::LazyLock::new(|| Selector::parse("h1, h2, h3, h4, h5, h6").unwrap());
+    let anchors = &*ANCHORS;
+    let headings = &*HEADINGS;
     // Text length is read for every ancestor of every anchor; on a 250 KB SERP
     // that is thousands of subtree walks. One pass per node, remembered.
     let mut len_cache: HashMap<ego_tree::NodeId, usize> = HashMap::new();
@@ -810,7 +819,7 @@ pub fn shape_extract(html: &str, page_url: &str) -> Vec<Hit> {
 
     let mut seen: HashSet<String> = HashSet::new();
     let mut out: Vec<Hit> = Vec::new();
-    for anchor in doc.select(&anchors) {
+    for anchor in doc.select(anchors) {
         // A menu of outbound links has the same repeated-link shape as a
         // result list. Semantic navigation and hidden subtrees are not results,
         // even when they link off the search host or use its redirect wrapper.
@@ -863,7 +872,7 @@ pub fn shape_extract(html: &str, page_url: &str) -> Vec<Hit> {
             let Some(parent) = node.parent().and_then(ElementRef::wrap) else {
                 break;
             };
-            if parent.select(&anchors).count() > BLOCK_MAX_ANCHORS
+            if parent.select(anchors).count() > BLOCK_MAX_ANCHORS
                 || text_len(parent, &mut len_cache) > BLOCK_MAX_CHARS
             {
                 break;
@@ -876,7 +885,7 @@ pub fn shape_extract(html: &str, page_url: &str) -> Vec<Hit> {
         }
         // Title: the block's own heading when it has one, else the link text.
         // Breadcrumbs and URL echoes are rejected the same way ranking does.
-        let heading = block.select(&headings).next().map(text).unwrap_or_default();
+        let heading = block.select(headings).next().map(text).unwrap_or_default();
         let title = if heading.chars().count() >= 8 && !heading.contains(" › ") {
             heading
         } else {
@@ -914,7 +923,10 @@ fn resolve_result_url(raw: &str, base: &url::Url) -> String {
     if raw.contains("bing.com/ck/a") {
         return decode_bing(raw);
     }
-    if raw.contains("r.search.yahoo.com") || raw.contains("search.yahoo.com/search") {
+    if raw.contains("r.search.yahoo.com")
+        || raw.contains("rd.search.yahoo.com")
+        || raw.contains("search.yahoo.com/search")
+    {
         return decode_yahoo(raw);
     }
     base.join(raw).map(|u| u.to_string()).unwrap_or_default()

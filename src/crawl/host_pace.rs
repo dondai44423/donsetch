@@ -73,7 +73,6 @@ fn read_pace(path: &Path) -> Option<PaceFile> {
 }
 
 fn write_pace(path: &Path, host: &str, last_ms: u64, pid: u32) {
-    let tmp = tmp_path_for(path, pid);
     let row = PaceFile {
         version: PACE_VERSION,
         host: host.to_string(),
@@ -83,9 +82,7 @@ fn write_pace(path: &Path, host: &str, last_ms: u64, pid: u32) {
     let Ok(json) = serde_json::to_vec(&row) else {
         return;
     };
-    if crate::config::write_private(&tmp, &json).is_ok() {
-        let _ = std::fs::rename(&tmp, path);
-    }
+    let _ = crate::config::write_private_atomic(path, &json);
 }
 
 /// The writer's own temp path. This store exists because SEPARATE
@@ -96,6 +93,7 @@ fn write_pace(path: &Path, host: &str, last_ms: u64, pid: u32) {
 /// that host is then silently lost until the next stamp). The pid makes
 /// each writer's temp its own, which is what makes the rename atomic in
 /// the sense the writer needs.
+#[cfg(test)]
 fn tmp_path_for(path: &Path, pid: u32) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".{pid}.tmp"));
@@ -213,7 +211,7 @@ async fn wait_and_stamp_for_pid(host: &str, pid: u32) -> Duration {
     // PRUNE_INTERVAL per process; the TTL/cap only need lazy upkeep,
     // and the CAS makes exactly one concurrent caller do the work.
     if prune_due() {
-        prune(&dir);
+        let _ = tokio::task::spawn_blocking(move || prune(&dir)).await;
     }
     waited
 }

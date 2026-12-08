@@ -619,6 +619,9 @@ pub fn window_days(days: i64) -> Window {
 /// A bench row's window: `"7d"`, `"365d"`, `"12h"`, `"4w"`.
 pub fn window_from_str(span: &str) -> Option<Window> {
     let span = span.trim();
+    if !span.is_ascii() {
+        return None;
+    }
     let (num, unit) = span.split_at(span.len().checked_sub(1)?);
     let n: i64 = num.trim().parse().ok()?;
     if n <= 0 || n > 3650 {

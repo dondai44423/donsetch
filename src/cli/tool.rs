@@ -267,39 +267,39 @@ async fn run_bulk_fetch(
     if let Some(s) = spin {
         s.stop();
     }
+    let rank_exit = |code: u8, worst: &mut u8| {
+        // transient(2) + walled(3) must not collapse to
+        // permanent(1): an agent gating on the exit code loses
+        // the retry distinction. Severity order: OK < walled <
+        // transient < permanent.
+        let sev = match code {
+            EXIT_OK => 0,
+            EXIT_WALLED => 1,
+            EXIT_TRANSIENT => 2,
+            _ => 3,
+        };
+        let cur = match *worst {
+            EXIT_OK => 0,
+            EXIT_WALLED => 1,
+            EXIT_TRANSIENT => 2,
+            _ => 3,
+        };
+        if sev > cur {
+            *worst = code;
+        }
+    };
     if json_mode {
         let mut out = Vec::new();
         let mut worst = EXIT_OK;
-        let rank = |code: u8, worst: &mut u8| {
-            // transient(2) + walled(3) must not collapse to
-            // permanent(1): an agent gating on the exit code loses
-            // the retry distinction. Severity order: OK < walled <
-            // transient < permanent.
-            let sev = match code {
-                EXIT_OK => 0,
-                EXIT_WALLED => 1,
-                EXIT_TRANSIENT => 2,
-                _ => 3,
-            };
-            let cur = match *worst {
-                EXIT_OK => 0,
-                EXIT_WALLED => 1,
-                EXIT_TRANSIENT => 2,
-                _ => 3,
-            };
-            if sev > cur {
-                *worst = code;
-            }
-        };
         for (i, result) in results.iter().enumerate() {
             match result {
                 Ok(v) => {
                     let exit = exit_code_of(v);
-                    rank(exit, &mut worst);
+                    rank_exit(exit, &mut worst);
                     out.push(render_json_envelope(v, &urls[i]));
                 }
                 Err((code, msg)) => {
-                    rank(EXIT_PERMANENT, &mut worst);
+                    rank_exit(EXIT_PERMANENT, &mut worst);
                     out.push(json!({
                         "ok": false,
                         "url": urls[i],
@@ -325,13 +325,11 @@ async fn run_bulk_fetch(
             match result {
                 Ok(v) => {
                     let code = render_result(v, false, quiet, "fetch");
-                    if code != EXIT_OK {
-                        worst_exit = code;
-                    }
+                    rank_exit(code, &mut worst_exit);
                 }
                 Err((code, msg)) => {
                     crate::diag!("[fetch] error (code {code}): {msg}");
-                    worst_exit = EXIT_PERMANENT;
+                    rank_exit(EXIT_PERMANENT, &mut worst_exit);
                 }
             }
         }

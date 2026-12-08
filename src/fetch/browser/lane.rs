@@ -410,14 +410,17 @@ impl Pool {
                 .ok()
                 .map(|s| s.trim().to_string()),
         );
-        if let Some(payload) = stdin_bytes
-            && let Some(mut stdin) = child.stdin.take()
-        {
-            use tokio::io::AsyncWriteExt as _;
-            let _ = stdin.write_all(payload).await;
-            let _ = stdin.shutdown().await;
-        }
-        let waited = tokio::time::timeout(timeout, child.wait_with_output()).await;
+        let waited = tokio::time::timeout(timeout, async move {
+            if let Some(payload) = stdin_bytes
+                && let Some(mut stdin) = child.stdin.take()
+            {
+                use tokio::io::AsyncWriteExt as _;
+                let _ = stdin.write_all(payload).await;
+                let _ = stdin.shutdown().await;
+            }
+            child.wait_with_output().await
+        })
+        .await;
         if trace::on() {
             match &waited {
                 Ok(Ok(output)) => {

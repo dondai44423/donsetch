@@ -146,7 +146,11 @@ fn number_value(raw: &str) -> Option<f64> {
                 None
             } else {
                 let digits_after = raw[last_at + last.len_utf8()..].len();
-                (point && digits_after != 3).then_some(last_at)
+                let int_part = &raw[..last_at];
+                // Leading zero (e.g. `0.003`, `0,125`) is always a decimal,
+                // never a thousands separator.
+                (point && (digits_after != 3 || int_part == "0" || int_part.starts_with('0')))
+                    .then_some(last_at)
             }
         }
     };
@@ -417,6 +421,8 @@ mod tests {
         assert_eq!(number_value("1.234,56"), Some(1234.56));
         assert_eq!(number_value("1,234.56"), Some(1234.56));
         assert_eq!(number_value("12\u{a0}000"), Some(12000.0));
+        assert_eq!(number_value("0.003"), Some(0.003));
+        assert_eq!(number_value("0,125"), Some(0.125));
     }
 
     #[test]

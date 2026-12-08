@@ -285,6 +285,19 @@ pub async fn handle(
     writer_tx: &mpsc::Sender<String>,
     mode: &crate::mcp::compat::ModeCell,
 ) -> Option<String> {
+    handle_with_cancel(daemon, line, cancels, None, writer_tx, mode).await
+}
+
+/// Like [`handle`], accepting an optional pre-registered cancellation receiver
+/// inserted on the stdin reader loop before `tokio::spawn`.
+pub async fn handle_with_cancel(
+    daemon: &Arc<Daemon>,
+    line: &str,
+    cancels: &CancelMap,
+    pre_cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    writer_tx: &mpsc::Sender<String>,
+    mode: &crate::mcp::compat::ModeCell,
+) -> Option<String> {
     let msg: Value = match serde_json::from_str(line) {
         Ok(v) => v,
         Err(_) => {
@@ -309,13 +322,19 @@ pub async fn handle(
     // tools/call gets the full context: cancel + progress.
     if method == "tools/call" {
         let rid = cancel_key(&id);
-        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-        if let Some(r) = rid.clone() {
-            cancels
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(r, cancel_tx);
-        }
+        let cancel_rx = match pre_cancel {
+            Some(rx) => rx,
+            None => {
+                let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+                if let Some(r) = rid.clone() {
+                    cancels
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(r, cancel_tx);
+                }
+                cancel_rx
+            }
+        };
         // Probe kept outside the ctx so the final suppression check
         // still works after the ctx is consumed.
         let cancel_probe = cancel_rx.clone();

@@ -562,12 +562,16 @@ pub fn rss_date_to_iso(date: &str) -> Option<String> {
     if parts.len() < 4 {
         return None;
     }
+    let day: u32 = parts[1].parse().ok()?;
+    if !(1..=31).contains(&day) {
+        return None;
+    }
     let month = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ]
     .iter()
     .position(|m| parts[2].starts_with(m))?;
-    Some(format!("{}-{:02}-{}", parts[3], month + 1, parts[1]))
+    Some(format!("{}-{:02}-{day:02}", parts[3], month + 1))
 }
 
 fn wikipedia_response(
@@ -1291,5 +1295,18 @@ mod tests {
         assert_eq!(n[0].url, "https://www.npmjs.com/package/@types/express");
         assert_eq!(n[1].url, "https://www.npmjs.com/package/express");
         assert!(parse("npm", "not json").is_empty());
+    }
+
+    #[test]
+    fn rss_date_to_iso_zero_pads_single_digit_days() {
+        assert_eq!(
+            rss_date_to_iso("Mon, 5 Jan 2026 07:00:00 GMT").as_deref(),
+            Some("2026-01-05")
+        );
+        assert_eq!(
+            rss_date_to_iso("Thu, 31 Jul 2026 07:00:00 GMT").as_deref(),
+            Some("2026-07-31")
+        );
+        assert_eq!(rss_date_to_iso("Mon, 99 Jan 2026 07:00:00 GMT"), None);
     }
 }

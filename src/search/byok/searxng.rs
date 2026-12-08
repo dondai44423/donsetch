@@ -123,6 +123,36 @@ pub(crate) fn build_search_url(
     Ok((url, auto_news_category))
 }
 
+/// Percent-decode a URL userinfo component (`username` or `password`) before
+/// passing it to `reqwest::RequestBuilder::basic_auth`.
+fn decode_userinfo(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn http_client_for(url: &str) -> Result<HttpClient, String> {
     let proxy = crate::egress::proxy::from_env_for(url).map_err(|e| e.to_string())?;
     let route_key = proxy
@@ -216,10 +246,12 @@ async fn fetch_json(initial: &url::Url, timeout: Duration) -> Result<Value, Prov
 
         // Send Basic Auth via Authorization header rather than leaving raw
         // credentials in the request URI, so proxies/logs stay clean.
+        // Percent-decode username/password because `url::Url` returns them
+        // percent-encoded (e.g. `user%40dom` -> `user@dom`).
         let mut req_url = current.clone();
         let basic_user = if !current.username().is_empty() || current.password().is_some() {
-            let user = current.username().to_string();
-            let pass = current.password().map(str::to_string);
+            let user = decode_userinfo(current.username());
+            let pass = current.password().map(decode_userinfo);
             let _ = req_url.set_username("");
             let _ = req_url.set_password(None);
             Some((user, pass))

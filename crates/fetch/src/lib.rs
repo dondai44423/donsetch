@@ -587,11 +587,8 @@ impl Session {
     /// diff against the prior copy, fold in, and write when persisting.
     fn mutate(&self, change: impl FnOnce(&mut state::State)) {
         let before = lock(&self.state).clone();
-        {
-            let mut shared = lock(&self.state);
-            change(&mut shared);
-        }
-        let after = lock(&self.state).clone();
+        let mut after = before.clone();
+        change(&mut after);
         self.learn(&before, &after);
     }
 }

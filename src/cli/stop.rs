@@ -162,8 +162,12 @@ fn process_is_alive(pid: u32) -> bool {
             if h.is_null() {
                 false
             } else {
+                const STILL_ACTIVE: u32 = 259;
+                let mut exit_code: u32 = 0;
+                let alive =
+                    thr::GetExitCodeProcess(h, &mut exit_code) != 0 && exit_code == STILL_ACTIVE;
                 fnd::CloseHandle(h);
-                true
+                alive
             }
         }
     }

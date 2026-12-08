@@ -120,7 +120,18 @@ pub async fn search(
     // account's wording differs.
     if status == 429 {
         let lower = text.to_lowercase();
-        if lower.contains("run out") || lower.contains("plan") || lower.contains("quota") {
+        let is_rate_limit = lower.contains("rate limit")
+            || lower.contains("too many requests")
+            || lower.contains("per second")
+            || lower.contains("hourly")
+            || lower.contains("throughput");
+        if !is_rate_limit
+            && (lower.contains("run out")
+                || lower.contains("out of searches")
+                || lower.contains("monthly")
+                || lower.contains("quota")
+                || lower.contains("credit"))
+        {
             return Err(KeyError::CreditDepleted);
         }
         return Err(KeyError::RateLimited);
@@ -138,9 +149,10 @@ pub async fn search(
         }
         // serpapi carries the key in the request URL (?api_key=...),
         // so an intermediary that reflects the request line into its
-        // error page would echo the key here. Cap the body AND scrub
-        // the key before it reaches the model / stderr / debug log.
-        let body = super::err_body(&text).replace(key, "<redacted>");
+        // error page would echo the key here. Scrub BEFORE truncating
+        // so a key straddling the 600-char cap can never leak a prefix.
+        let scrubbed = text.replace(key, "<redacted>");
+        let body = super::err_body(&scrubbed);
         return Err(KeyError::UnknownError(format!("HTTP {status}: {body}")));
     }
 
@@ -154,7 +166,8 @@ pub async fn search(
         if lower.contains("invalid") && lower.contains("key") {
             return Err(KeyError::InvalidKey);
         }
-        let safe = super::err_body(err).replace(key, "<redacted>");
+        let scrubbed = err.replace(key, "<redacted>");
+        let safe = super::err_body(&scrubbed);
         return Err(KeyError::UnknownError(safe));
     }
 

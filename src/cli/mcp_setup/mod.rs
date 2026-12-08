@@ -185,12 +185,22 @@ fn parse_scope(args: &[String]) -> Scope {
 
 fn parse_style(args: &[String]) -> CommandStyle {
     for (i, a) in args.iter().enumerate() {
-        if a == "--command"
-            && let Some(val) = args.get(i + 1)
-        {
-            return CommandStyle::Custom(val.clone());
+        if a == "--command" {
+            match args.get(i + 1) {
+                Some(val) if !val.trim().is_empty() && !val.starts_with('-') => {
+                    return CommandStyle::Custom(val.clone());
+                }
+                _ => {
+                    crate::diag!("error: '--command' requires a non-empty binary path");
+                    std::process::exit(1);
+                }
+            }
         }
         if let Some(val) = a.strip_prefix("--command=") {
+            if val.trim().is_empty() {
+                crate::diag!("error: '--command=' requires a non-empty binary path");
+                std::process::exit(1);
+            }
             return CommandStyle::Custom(val.to_string());
         }
     }

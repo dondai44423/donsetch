@@ -14,7 +14,6 @@ use crate::crawl::{FetchedPage, PageFetcher, SeedFailure};
 use crate::detect::walls::Verdict;
 use scraper::{Html, Selector};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::io::Read;
 use std::time::Instant;
 use url::Url;
 
@@ -684,6 +683,22 @@ impl<'a> Collector<'a> {
                 self.filtered.other += 1;
                 continue;
             };
+            // Scope and robots run before locale dedup so an out-of-scope or
+            // disallowed translation can never claim a locale slot and shadow
+            // an allowed twin, nor bypass scope/robots when matching seed_locale.
+            if !frontier::scope_allowed(u.path(), self.opts.include, self.opts.exclude) {
+                self.filtered.scope += 1;
+                continue;
+            }
+            if self.opts.respect_robots
+                && self
+                    .opts
+                    .robots
+                    .is_some_and(|robots| !robots.allows_url(&u))
+            {
+                self.filtered.robots += 1;
+                continue;
+            }
             // One page per translation. The locale-canonical key collapses
             // /en/x, /de/x and an unprefixed twin; when the seed names a
             // locale, its variant is the one kept even if a sibling sorts
@@ -706,19 +721,6 @@ impl<'a> Collector<'a> {
                 continue;
             }
             locale_owner.insert(lcanon, key.clone());
-            if !frontier::scope_allowed(u.path(), self.opts.include, self.opts.exclude) {
-                self.filtered.scope += 1;
-                continue;
-            }
-            if self.opts.respect_robots
-                && self
-                    .opts
-                    .robots
-                    .is_some_and(|robots| !robots.allows_url(&u))
-            {
-                self.filtered.robots += 1;
-                continue;
-            }
             kept.insert(key, entry);
         }
         self.sources.clear();
@@ -876,14 +878,7 @@ fn first_segment_is(u: &Url, locale: &str) -> bool {
 }
 
 fn text_of(page: &FetchedPage) -> String {
-    let bytes = if page.body.starts_with(&[0x1f, 0x8b]) {
-        let mut out = Vec::new();
-        let mut decoder = flate2::read::GzDecoder::new(&page.body[..]);
-        let _ = decoder.read_to_end(&mut out);
-        out
-    } else {
-        page.body.clone()
-    };
+    let bytes = crate::crawl::sitemap::maybe_gunzip(&page.body);
     String::from_utf8_lossy(&bytes)
         .trim_start_matches('\u{feff}')
         .to_string()

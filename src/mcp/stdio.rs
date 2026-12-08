@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 use serde_json::Value;
 
 use crate::mcp::compat::ModeCell;
-use crate::mcp::server::{CancelMap, Daemon, cancel_key, handle};
+use crate::mcp::server::{CancelMap, Daemon, cancel_key, handle_with_cancel};
 
 /// One stdin line, classified.
 enum Incoming {
@@ -163,25 +163,42 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
         // Cancellation notifications are handled inline : they must
-        // reach the running tool NOW, not after a spawn.
-        if let Ok(v) = serde_json::from_str::<Value>(&line)
-            && v.get("id").is_none()
-            && v.get("method").and_then(Value::as_str) == Some("notifications/cancelled")
-            && let Some(rid) = v.pointer("/params/requestId").and_then(cancel_key)
-            && let Some(sender) = cancels
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&rid)
-        {
-            let _ = sender.send(true);
-            continue;
+        // reach the running tool NOW, not after a spawn. Also pre-register
+        // `tools/call` request IDs synchronously before `tokio::spawn` so a
+        // fast `notifications/cancelled` arriving before the spawned task's
+        // first poll is never lost.
+        let mut pre_cancel: Option<tokio::sync::watch::Receiver<bool>> = None;
+        if let Ok(v) = serde_json::from_str::<Value>(&line) {
+            if v.get("id").is_none()
+                && v.get("method").and_then(Value::as_str) == Some("notifications/cancelled")
+                && let Some(rid) = v.pointer("/params/requestId").and_then(cancel_key)
+                && let Some(sender) = cancels
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&rid)
+            {
+                let _ = sender.send(true);
+                continue;
+            }
+            if v.get("method").and_then(Value::as_str) == Some("tools/call")
+                && let Some(rid) = v.get("id").and_then(cancel_key)
+            {
+                let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+                cancels
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(rid, cancel_tx);
+                pre_cancel = Some(cancel_rx);
+            }
         }
         let daemon = Arc::clone(&daemon);
         let tx = tx.clone();
         let cancels = Arc::clone(&cancels);
         let mode = Arc::clone(&mode);
         tokio::spawn(async move {
-            if let Some(resp) = handle(&daemon, &line, &cancels, &tx, &mode).await {
+            if let Some(resp) =
+                handle_with_cancel(&daemon, &line, &cancels, pre_cancel, &tx, &mode).await
+            {
                 let _ = tx.send(resp).await;
             }
         });

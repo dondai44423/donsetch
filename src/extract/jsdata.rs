@@ -221,8 +221,9 @@ pub fn extract(html: &str, url: &str, opts: &ExtractOptions) -> Option<Extracted
     let mut items: Vec<Item> = Vec::new();
     let mut order: usize = 0;
     for blob in &blobs {
-        let text = unescape(&blob.raw);
-        if let Ok(value) = serde_json::from_str::<Value>(&text) {
+        let parsed = serde_json::from_str::<Value>(&blob.raw)
+            .or_else(|_| serde_json::from_str::<Value>(&unescape(&blob.raw)));
+        if let Ok(value) = parsed {
             walk(&value, "", &mut items, &mut order, 0);
         }
     }

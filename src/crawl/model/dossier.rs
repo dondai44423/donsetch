@@ -153,6 +153,19 @@ pub fn save(host: &str, snapshot: &Snapshot<'_>) -> bool {
         return false;
     }
     let previous = load(host);
+    let inventory: Vec<String> = snapshot
+        .inventory
+        .iter()
+        .take(INVENTORY_CAP)
+        .cloned()
+        .collect();
+    let inv_set: std::collections::HashSet<&str> = inventory.iter().map(String::as_str).collect();
+    let labels: std::collections::BTreeMap<String, String> = snapshot
+        .labels
+        .iter()
+        .filter(|(url, _)| inv_set.contains(url.as_str()))
+        .map(|(url, label)| (url.clone(), label.clone()))
+        .collect();
     let mut dossier = Dossier {
         version: VERSION,
         seed: snapshot.summary.seed.clone(),
@@ -166,18 +179,8 @@ pub fn save(host: &str, snapshot: &Snapshot<'_>) -> bool {
         families: snapshot.families.iter().take(FAMILY_CAP).cloned().collect(),
         map: snapshot.map.to_vec(),
         contract: snapshot.contract.cloned(),
-        inventory: snapshot
-            .inventory
-            .iter()
-            .take(INVENTORY_CAP)
-            .cloned()
-            .collect(),
-        labels: snapshot
-            .labels
-            .iter()
-            .filter(|(url, _)| snapshot.inventory.contains(url))
-            .map(|(url, label)| (url.clone(), label.clone()))
-            .collect(),
+        inventory,
+        labels,
         pages: previous
             .as_ref()
             .map(|d| d.pages.clone())

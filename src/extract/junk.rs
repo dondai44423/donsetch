@@ -129,24 +129,54 @@ pub const POSITIVE: &[&str] = &[
     "contenttext",
 ];
 
-fn tokens(el: &scraper::node::Element) -> Vec<String> {
-    let mut out = Vec::new();
-    if let Some(id) = el.id() {
-        out.push(id.to_lowercase());
+fn any_token(el: &scraper::node::Element, mut pred: impl FnMut(&str) -> bool) -> bool {
+    if let Some(id) = el.id()
+        && pred(id)
+    {
+        return true;
     }
     if let Some(class) = el.attr("class") {
         for c in class.split_whitespace() {
-            out.push(c.to_lowercase());
+            if pred(c) {
+                return true;
+            }
         }
     }
-    out
+    false
+}
+
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if hb.len() < nb.len() {
+        return false;
+    }
+    hb.windows(nb.len())
+        .any(|w| w.iter().zip(nb).all(|(a, b)| a.to_ascii_lowercase() == *b))
+}
+
+fn eq_content_ignoring_sep(token: &str) -> bool {
+    let mut target = b"content".iter().copied();
+    for b in token.bytes() {
+        if b == b'-' || b == b'_' {
+            continue;
+        }
+        match target.next() {
+            Some(expected) if b.to_ascii_lowercase() == expected => {}
+            _ => return false,
+        }
+    }
+    target.next().is_none()
 }
 
 pub fn is_positive(el: &scraper::node::Element) -> bool {
-    tokens(el).iter().any(|t| {
-        POSITIVE.contains(&t.as_str())
-            || t.replace(['-', '_'], "") == "content"
-            || t.contains("articlebody")
+    any_token(el, |t| {
+        POSITIVE.iter().any(|p| t.eq_ignore_ascii_case(p))
+            || eq_content_ignoring_sep(t)
+            || contains_ascii_ci(t, "articlebody")
     })
 }
 
@@ -154,8 +184,9 @@ fn is_negative(el: &scraper::node::Element) -> bool {
     if is_positive(el) {
         return false;
     }
-    tokens(el).iter().any(|t| {
-        NEGATIVE_EXACT.contains(&t.as_str()) || NEGATIVE_SUBSTR.iter().any(|n| t.contains(n))
+    any_token(el, |t| {
+        NEGATIVE_EXACT.iter().any(|n| t.eq_ignore_ascii_case(n))
+            || NEGATIVE_SUBSTR.iter().any(|n| contains_ascii_ci(t, n))
     })
 }
 
@@ -178,7 +209,7 @@ pub fn skip(el: ElementRef<'_>) -> bool {
     if name.starts_with(AD_TAG_PREFIX) {
         return true;
     }
-    if !is_positive(e) && tokens(e).iter().any(|t| AD_EXACT.contains(&t.as_str())) {
+    if !is_positive(e) && any_token(e, |t| AD_EXACT.iter().any(|a| t.eq_ignore_ascii_case(a))) {
         return true;
     }
     if name == "math" {

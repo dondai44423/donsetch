@@ -108,7 +108,18 @@ pub async fn search(
     // exhaustion is inferred here via message-sniffing only.
     if status == 429 {
         let lower = text.to_lowercase();
-        if lower.contains("quota") || lower.contains("exceeded") || lower.contains("plan") {
+        let is_rate_limit = lower.contains("rate limit")
+            || lower.contains("too many requests")
+            || lower.contains("per second")
+            || lower.contains("per-second")
+            || lower.contains("qps")
+            || lower.contains("throttl");
+        if !is_rate_limit
+            && (lower.contains("monthly")
+                || lower.contains("out of credits")
+                || lower.contains("credit")
+                || lower.contains("quota"))
+        {
             return Err(KeyError::CreditDepleted);
         }
         return Err(KeyError::RateLimited);

@@ -215,16 +215,15 @@ fn url_section(url: &str) -> String {
         .unwrap_or_else(|| "/".to_string())
 }
 
-fn page_sig(page: &CrawlPage) -> u64 {
+fn page_sig(title: &str, blocks: &[Block]) -> u64 {
     use std::hash::{Hash, Hasher};
-    let (_, blocks) = parse_blocks(&page.markdown);
     let body = blocks
         .iter()
         .filter(|b| !b.heading)
         .map(|b| b.norm.as_str())
         .collect::<String>();
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    page.title.to_lowercase().hash(&mut h);
+    title.to_lowercase().hash(&mut h);
     body.chars().take(400).collect::<String>().hash(&mut h);
     h.finish()
 }
@@ -245,20 +244,32 @@ pub fn build(result: &CrawlResult) -> Digest {
         .map(str::to_lowercase)
         .collect();
 
-    // Parse every page before rendering so repeated prose can be removed
-    // from every card, not only from the pages that happen to follow it.
-    let parsed: Vec<(String, Vec<String>, Vec<Block>)> = result
-        .pages
-        .iter()
-        .map(|p| {
-            let (h, b) = parse_blocks(&p.markdown);
-            (p.title.clone(), h, b)
-        })
-        .collect();
+    // Parse and deduplicate pages first so duplicate pages never contaminate
+    // cross-page boilerplate counts and strip prose from kept originals.
+    let mut seen = HashMap::<u64, String>::new();
+    let mut collapsed = 0usize;
+    let mut unique_pages: Vec<(usize, &CrawlPage, Vec<String>, Vec<Block>)> = Vec::new();
+    for (index, page) in result.pages.iter().enumerate() {
+        if page.duplicate {
+            collapsed += 1;
+            continue;
+        }
+        let (headings, blocks) = parse_blocks(&page.markdown);
+        let sig = page_sig(&page.title, &blocks);
+        if seen.contains_key(&sig) {
+            collapsed += 1;
+            continue;
+        }
+        seen.insert(sig, format!("p{}", index + 1));
+        unique_pages.push((index, page, headings, blocks));
+    }
+    // Document frequency across unique kept pages (at most +1 per page) so
+    // a single page repeating a note twice does not strip itself.
     let mut freq: HashMap<String, usize> = HashMap::new();
-    for (_, _, blocks) in &parsed {
+    for (_, _, _, blocks) in &unique_pages {
+        let mut page_blocks: HashSet<&str> = HashSet::new();
         for b in blocks.iter().filter(|b| !b.heading && !b.code) {
-            if b.text.chars().count() >= 40 {
+            if b.text.chars().count() >= 40 && page_blocks.insert(b.norm.as_str()) {
                 *freq.entry(b.norm.clone()).or_default() += 1;
             }
         }
@@ -269,25 +280,11 @@ pub fn build(result: &CrawlResult) -> Digest {
         .map(|(k, _)| k)
         .collect();
 
-    let mut seen = HashMap::<u64, String>::new();
     let mut pages = Vec::new();
     let mut boilerplate_removed = 0usize;
-    let mut collapsed = 0usize;
     let mut used = 0usize;
-    for (index, page) in result.pages.iter().enumerate() {
-        if page.duplicate {
-            collapsed += 1;
-            continue;
-        }
-        let sig = page_sig(page);
-        let duplicate_of = seen.get(&sig).cloned();
-        if duplicate_of.is_some() {
-            collapsed += 1;
-            continue;
-        }
-        seen.insert(sig, format!("p{}", index + 1));
-
-        let (_, headings, blocks) = &parsed[index];
+    for (index, page, headings, blocks) in &unique_pages {
+        let index = *index;
         let row = plan_row(plan, &page.url);
         let section = row
             .map(|r| r.section.clone())
@@ -386,7 +383,7 @@ pub fn build(result: &CrawlResult) -> Digest {
             chars: 0,
             full_chars: page.markdown.chars().count(),
             focus: page.focus.is_some() || row.is_some_and(|r| r.focus),
-            duplicate_of,
+            duplicate_of: None,
         });
         if let Some(last) = pages.last_mut() {
             last.chars = last.card.chars().count();
@@ -969,5 +966,46 @@ mod tests {
                 p.card
             );
         }
+    }
+
+    #[test]
+    fn duplicate_page_does_not_strip_kept_original_prose_as_boilerplate() {
+        let unique_prose = "This paragraph only exists on the real article and its exact duplicate, so collapsing the duplicate must preserve it.";
+        let body = format!("# Unique Guide\n\n{unique_prose}\n");
+        let result = CrawlResult {
+            seed: "https://example.test/guide".into(),
+            inventory: InventoryStatus::default(),
+            pages: vec![
+                page("https://example.test/guide", "Unique Guide", &body, false),
+                page("https://example.test/guide/", "Unique Guide", &body, true),
+            ],
+            queued: Vec::new(),
+            depth_cut: Vec::new(),
+            filtered_out: 0,
+            skipped: Vec::new(),
+            stop: StopReason::FrontierEmpty,
+            elapsed: Duration::ZERO,
+            map: Vec::new(),
+            crawl_delay: None,
+            resume: None,
+            denied: DeniedLog::default(),
+            seed_failure: None,
+            model: None,
+            plan: None,
+            run: None,
+            inventory_urls: Vec::new(),
+            delta: None,
+            seed_escalated_hosts: Vec::new(),
+            seed_tier2_renders: 0,
+            prefetched_seed: None,
+        };
+        let d = build(&result);
+        assert_eq!(d.pages.len(), 1);
+        assert_eq!(d.collapsed, 1);
+        assert!(
+            d.pages[0].card.contains(unique_prose),
+            "duplicate page stripped kept original prose:\n{}",
+            d.pages[0].card
+        );
     }
 }

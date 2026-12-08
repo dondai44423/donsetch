@@ -389,6 +389,9 @@ impl Governor {
     /// penalty window computed while it was upset.
     pub fn on_success(&self, host: &str, lane: &str, latency: Duration) {
         let ms = latency.as_secs_f64() * 1000.0;
+        // Read the host's Crawl-delay floor before acquiring `lanes` so
+        // `hosts` and `lanes` locks are never nested.
+        let floor = self.crawl_delay_floor(host);
         let mut lanes = self
             .lanes
             .lock()
@@ -411,15 +414,18 @@ impl Governor {
         {
             hl.rung += 1;
         }
-        // Rung decayed: compress any pending wait to the new,
-        // smaller rung's window.
-        if hl.rung < old_rung && hl.next_allowed > Instant::now() {
+        // Rung decayed: compress any pending wait to the new, smaller rung's
+        // window while still honoring any host-declared Crawl-delay floor.
+        let now = Instant::now();
+        if hl.rung < old_rung && hl.next_allowed > now {
             let new_mult = (1u64 << hl.rung.min(MAX_BACKOFF_RUNG)) as f64;
-            hl.next_allowed = Instant::now()
-                + self
-                    .base()
-                    .min(hl.next_allowed.saturating_duration_since(Instant::now()))
-                    .mul_f64(new_mult);
+            let remaining = hl.next_allowed.saturating_duration_since(now);
+            let target = self
+                .base()
+                .mul_f64(new_mult)
+                .min(MAX_LADDER_WAIT)
+                .max(floor);
+            hl.next_allowed = now + remaining.min(target);
         }
         drop(lanes);
 
@@ -618,5 +624,68 @@ fn prune_hosts(hosts: &mut HashMap<String, HostPenalty>) {
         let keep: std::collections::HashSet<String> =
             sorted.into_iter().take(CAP).map(|(_, k)| k).collect();
         hosts.retain(|k, _| keep.contains(k));
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn on_success_compresses_wait_without_expanding_and_respects_crawl_delay() {
+        let gov = Governor::new(vec![Lane {
+            id: "direct".into(),
+            kind: LaneKind::Direct,
+        }]);
+        // Drive lane up to rung 5 (`next_allowed` far out), then simulate
+        // a small remaining wait (250 ms) when rung decays 5 -> 4.
+        for _ in 0..3 {
+            gov.on_throttled("slow.test", "direct");
+        }
+        {
+            let mut lanes = gov.lanes.lock().unwrap();
+            let hl = lanes
+                .get_mut(&("slow.test".to_string(), "direct".to_string()))
+                .unwrap();
+            hl.rung = 5;
+            hl.next_allowed = Instant::now() + Duration::from_millis(250);
+        }
+        gov.on_success("slow.test", "direct", Duration::from_millis(50));
+        let remain = {
+            let lanes = gov.lanes.lock().unwrap();
+            let hl = lanes
+                .get(&("slow.test".to_string(), "direct".to_string()))
+                .unwrap();
+            assert_eq!(hl.rung, 4);
+            hl.next_allowed.saturating_duration_since(Instant::now())
+        };
+        assert!(
+            remain <= Duration::from_millis(300),
+            "on_success expanded wait on rung decay: {remain:?}"
+        );
+
+        // Crawl-delay floor must not be compressed below the host's declared delay.
+        gov.set_host_crawl_delay("polite.test", Some(5.0));
+        {
+            let mut lanes = gov.lanes.lock().unwrap();
+            let hl = lanes
+                .entry(("polite.test".to_string(), "direct".to_string()))
+                .or_default();
+            hl.rung = 1;
+            hl.next_allowed = Instant::now() + Duration::from_secs(10);
+        }
+        gov.on_success("polite.test", "direct", Duration::from_millis(50));
+        let polite_remain = {
+            let lanes = gov.lanes.lock().unwrap();
+            lanes
+                .get(&("polite.test".to_string(), "direct".to_string()))
+                .unwrap()
+                .next_allowed
+                .saturating_duration_since(Instant::now())
+        };
+        assert!(
+            polite_remain >= Duration::from_secs(4),
+            "on_success clobbered Crawl-delay floor: {polite_remain:?}"
+        );
     }
 }

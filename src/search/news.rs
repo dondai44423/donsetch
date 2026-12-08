@@ -438,6 +438,9 @@ impl Default for FeedDisk {
 }
 
 fn feed_path() -> Option<std::path::PathBuf> {
+    if crate::config::cfg().state.no_disk_state {
+        return None;
+    }
     Some(crate::paths::cache_dir().join("search-feeds.json"))
 }
 
@@ -459,10 +462,7 @@ fn save_feeds(disk: &FeedDisk) {
     let Ok(json) = serde_json::to_vec(disk) else {
         return;
     };
-    let tmp = path.with_extension("tmp");
-    if crate::config::write_private(&tmp, &json).is_ok() && std::fs::rename(&tmp, &path).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
+    let _ = crate::config::write_private_atomic(&path, &json);
 }
 
 /// Feeds whose cache is older than the TTL, oldest first, at most the refresh
@@ -689,6 +689,9 @@ struct Lease {
 }
 
 fn lease_path() -> Option<std::path::PathBuf> {
+    if crate::config::cfg().state.no_disk_state {
+        return None;
+    }
     Some(crate::paths::cache_dir().join("search-gdelt.json"))
 }
 
@@ -707,10 +710,7 @@ fn save_lease(lease: &Lease) {
     let Ok(json) = serde_json::to_vec(lease) else {
         return;
     };
-    let tmp = path.with_extension("tmp");
-    if crate::config::write_private(&tmp, &json).is_ok() && std::fs::rename(&tmp, &path).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
+    let _ = crate::config::write_private_atomic(&path, &json);
 }
 
 fn parse_gdelt(body: &str) -> Vec<Hit> {
@@ -723,7 +723,7 @@ fn parse_gdelt(body: &str) -> Vec<Hit> {
         let title = unescape(article["title"].as_str().unwrap_or(""));
         // GDELT stamps are compact: `20261109T101500Z`.
         let seen = article["seendate"].as_str().unwrap_or("");
-        let day = if seen.len() >= 8 && seen.as_bytes()[4].is_ascii_digit() {
+        let day = if seen.len() >= 8 && seen.as_bytes()[..8].iter().all(u8::is_ascii_digit) {
             format!("{}-{}-{}", &seen[0..4], &seen[4..6], &seen[6..8])
         } else {
             match iso_day(seen) {

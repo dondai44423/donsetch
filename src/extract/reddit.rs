@@ -308,28 +308,46 @@ fn render_comment(
     }
     let indent = "  ".repeat(depth.min(6));
 
+    static SCORE_SEL: std::sync::LazyLock<Selector> =
+        std::sync::LazyLock::new(|| Selector::parse("span.score.unvoted").unwrap());
+    static TIME_SEL: std::sync::LazyLock<Selector> =
+        std::sync::LazyLock::new(|| Selector::parse("time.live-timestamp").unwrap());
+    static MD_SEL: std::sync::LazyLock<Selector> =
+        std::sync::LazyLock::new(|| Selector::parse("div.usertext-body div.md").unwrap());
+    static CHILD_SEL: std::sync::LazyLock<Selector> =
+        std::sync::LazyLock::new(|| Selector::parse("div.child").unwrap());
+    static SITETABLE_SEL: std::sync::LazyLock<Selector> =
+        std::sync::LazyLock::new(|| Selector::parse("div.sitetable").unwrap());
+
     let author = el.value().attr("data-author").unwrap_or("[deleted]");
     let is_deleted = author == "[deleted]" || author.is_empty();
 
+    // Scope score/time/body lookup to this comment's own `.entry` direct child
+    // so a score-hidden or deleted parent never steals a child comment's fields.
+    let entry_scope = el
+        .children()
+        .filter_map(ElementRef::wrap)
+        .find(|c| c.value().classes().any(|cl| cl == "entry"))
+        .unwrap_or(*el);
+
     // Score: .score.unvoted title attr has the plain number.
-    let score_sel = Selector::parse("span.score.unvoted").ok();
-    let score_text = score_sel
-        .and_then(|s| el.select(&s).next())
+    let score_text = entry_scope
+        .select(&SCORE_SEL)
+        .next()
         .and_then(|e| e.value().attr("title"))
         .unwrap_or("0");
     let score_n: i64 = score_text.parse().unwrap_or(0);
 
     // Time.
-    let time_sel = Selector::parse("time.live-timestamp").ok();
-    let time = time_sel
-        .and_then(|s| el.select(&s).next())
+    let time = entry_scope
+        .select(&TIME_SEL)
+        .next()
         .map(|e| e.text().collect::<String>().trim().to_string())
         .unwrap_or_default();
     let time_abbr = abbreviate_time(&time);
 
     // Body.
-    let md_sel = Selector::parse("div.usertext-body div.md").ok();
-    let body = md_sel.and_then(|s| el.select(&s).next());
+    let body = entry_scope.select(&MD_SEL).next();
 
     md.push_str(&format!(
         "{indent}**u/{author}** · {score_n} pts · {time_abbr}\n"
@@ -337,25 +355,27 @@ fn render_comment(
 
     if is_deleted {
         md.push_str(&format!("{indent}[removed]\n\n"));
-        *count += 1;
-        return;
-    }
-    let body_md = body.map_or_else(String::new, |b| render_md(b, url, opts));
-    if body_md.is_empty() {
-        md.push_str(&format!("{indent}[removed]\n\n"));
     } else {
-        for line in body_md.lines() {
-            md.push_str(&format!("{indent}{line}\n"));
+        let body_md = body.map_or_else(String::new, |b| render_md(b, url, opts));
+        if body_md.is_empty() {
+            md.push_str(&format!("{indent}[removed]\n\n"));
+        } else {
+            for line in body_md.lines() {
+                md.push_str(&format!("{indent}{line}\n"));
+            }
+            md.push('\n');
         }
-        md.push('\n');
     }
     *count += 1;
 
-    // Nested replies: .child > .sitetable > .thing.comment
-    let child_sel = Selector::parse("div.child").ok();
-    let sitetable_sel = Selector::parse("div.sitetable").ok();
-    if let Some(child_div) = child_sel.and_then(|s| el.select(&s).next())
-        && let Some(sitetable) = sitetable_sel.and_then(|s| child_div.select(&s).next())
+    // Always recurse into nested replies even when the parent is `[deleted]`
+    // or `[removed]` so valid reply subtrees are preserved.
+    if let Some(child_div) = el
+        .children()
+        .filter_map(ElementRef::wrap)
+        .find(|c| c.value().classes().any(|cl| cl == "child"))
+        .or_else(|| el.select(&CHILD_SEL).next())
+        && let Some(sitetable) = child_div.select(&SITETABLE_SEL).next()
     {
         for nested in get_direct_things(sitetable) {
             if nested.value().classes().any(|c| c == "comment") {
@@ -621,6 +641,44 @@ mod host_tests {
                 &opts
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn deleted_parent_comment_preserves_nested_replies() {
+        let opts = ExtractOptions::default();
+        let html = r#"<html><body>
+          <div class="thing link" data-author="op">
+            <a class="title">Thread</a><time class="live-timestamp">1h</time>
+            <div class="usertext-body"><div class="md"><p>body</p></div></div>
+          </div>
+          <div class="commentarea"><div class="sitetable">
+            <div class="thing comment" data-author="[deleted]">
+              <div class="entry">
+                <div class="usertext-body"><div class="md"><p>[deleted]</p></div></div>
+              </div>
+              <div class="child"><div class="sitetable">
+                <div class="thing comment" data-author="alice">
+                  <div class="entry">
+                    <span class="score unvoted" title="42">42 points</span>
+                    <time class="live-timestamp">30m</time>
+                    <div class="usertext-body"><div class="md"><p>This nested reply must survive.</p></div></div>
+                  </div>
+                </div>
+              </div></div>
+            </div>
+          </div></div>
+        </body></html>"#;
+        let ex = extract(html, "https://old.reddit.com/r/rust/comments/abc/t/", &opts).unwrap();
+        assert!(
+            ex.markdown.contains("**u/alice** · 42 pts"),
+            "{}",
+            ex.markdown
+        );
+        assert!(
+            ex.markdown.contains("This nested reply must survive."),
+            "{}",
+            ex.markdown
         );
     }
 }

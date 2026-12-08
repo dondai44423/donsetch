@@ -282,12 +282,17 @@ pub async fn run(args: &[String]) {
         .split_whitespace()
         .next()
         .unwrap_or("")
-        .to_string();
-    let short_expected = if expected.len() >= 16 {
-        format!("{}…{}", &expected[..8], &expected[expected.len() - 8..])
-    } else {
-        expected.clone()
-    };
+        .trim()
+        .to_ascii_lowercase();
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        cli::check_fail(
+            "checksum manifest",
+            "invalid SHA-256 manifest format",
+            "Expected a 64-character hex digest",
+        );
+        std::process::exit(1);
+    }
+    let short_expected = format!("{}…{}", &expected[..8], &expected[expected.len() - 8..]);
     cli::check_pass("checksum manifest", &format!("sha256 · {short_expected}"));
 
     // ── 2. Download tarball (8-lane parallel ConduitBar) ─────

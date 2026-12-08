@@ -787,8 +787,7 @@ pub fn strip_trackers(u: &str) -> String {
     }
     parsed.set_query(None);
     if !kept.is_empty() {
-        let qs: Vec<String> = kept.iter().map(|(k, v)| format!("{k}={v}")).collect();
-        parsed.set_query(Some(&qs.join("&")));
+        parsed.query_pairs_mut().extend_pairs(kept);
     }
     parsed.to_string()
 }
@@ -1359,5 +1358,24 @@ mod visible_text_tests {
         let root = document.root_element();
         let el = root.children().filter_map(ElementRef::wrap).next().unwrap();
         assert_eq!(visible_text_raw(el), "line one\n   indented");
+    }
+
+    #[test]
+    fn strip_trackers_preserves_percent_encoded_query_values() {
+        let stripped = strip_trackers(
+            "https://example.com/search?q=a%26b%3Dc&next=https%3A%2F%2Ffoo.test%2F%3Fx%3D1&utm_source=x",
+        );
+        let parsed = url::Url::parse(&stripped).unwrap();
+        let pairs: Vec<(String, String)> = parsed
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("q".into(), "a&b=c".into()),
+                ("next".into(), "https://foo.test/?x=1".into()),
+            ]
+        );
     }
 }

@@ -157,26 +157,34 @@ impl Sensor {
         let (stop, mut stopped) = tokio::sync::oneshot::channel::<(Vec<String>, bool)>();
         let task = tokio::spawn(async move {
             let mut captured = Captured::default();
-            let Ok((mut ws, _)) = tokio_tungstenite::connect_async(socket.as_str()).await else {
+            let Ok(Ok((mut ws, _))) = tokio::time::timeout(
+                Duration::from_secs(2),
+                tokio_tungstenite::connect_async(socket.as_str()),
+            )
+            .await
+            else {
                 captured.note = "the lane's DevTools socket refused the sensor".into();
                 return captured;
             };
-            if ws
-                .send(Message::Text(
-                    json!({
-                        "id": 0,
-                        "method": "Network.enable",
-                        "params": {
-                            "maxTotalBufferSize": 12 * 1024 * 1024,
-                            "maxResourceBufferSize": BODY_MAX,
-                        }
-                    })
-                    .to_string()
-                    .into(),
-                ))
-                .await
-                .is_err()
-            {
+            if !matches!(
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    ws.send(Message::Text(
+                        json!({
+                            "id": 0,
+                            "method": "Network.enable",
+                            "params": {
+                                "maxTotalBufferSize": 12 * 1024 * 1024,
+                                "maxResourceBufferSize": BODY_MAX,
+                            }
+                        })
+                        .to_string()
+                        .into(),
+                    )),
+                )
+                .await,
+                Ok(Ok(()))
+            ) {
                 captured.note = "the lane's DevTools socket closed on enable".into();
                 return captured;
             }
@@ -283,13 +291,15 @@ impl Sensor {
             }
             // Drop Chrome's 12 MiB Network buffer before parking/closing.
             let dis_id = wire.alloc_id();
-            let _ = ws
-                .send(Message::Text(
+            let _ = tokio::time::timeout(
+                Duration::from_millis(500),
+                ws.send(Message::Text(
                     json!({ "id": dis_id, "method": "Network.disable" })
                         .to_string()
                         .into(),
-                ))
-                .await;
+                )),
+            )
+            .await;
             if should_park {
                 captured.tab_parked = park_over_ws(&mut ws, || wire.alloc_id()).await;
             }
@@ -300,7 +310,7 @@ impl Sensor {
             } else {
                 format!("{} responses captured", captured.entries.len())
             };
-            let _ = ws.close(None).await;
+            let _ = tokio::time::timeout(Duration::from_millis(500), ws.close(None)).await;
             captured
         });
         Ok(Self { stop, task })
@@ -311,14 +321,29 @@ impl Sensor {
     /// without shutting down Chrome.
     pub async fn finish(self, cookie_urls: Vec<String>, park_tab: bool) -> Captured {
         let _ = self.stop.send((cookie_urls, park_tab));
-        self.task.await.unwrap_or_else(|error| Captured {
-            entries: Vec::new(),
-            cookies: Vec::new(),
-            cookies_captured: false,
-            tab_parked: false,
-            nav_events: Vec::new(),
-            note: format!("the sensor task ended: {error}"),
-        })
+        let mut task = self.task;
+        match tokio::time::timeout(Duration::from_secs(3), &mut task).await {
+            Ok(Ok(captured)) => captured,
+            Ok(Err(error)) => Captured {
+                entries: Vec::new(),
+                cookies: Vec::new(),
+                cookies_captured: false,
+                tab_parked: false,
+                nav_events: Vec::new(),
+                note: format!("the sensor task ended: {error}"),
+            },
+            Err(_) => {
+                task.abort();
+                Captured {
+                    entries: Vec::new(),
+                    cookies: Vec::new(),
+                    cookies_captured: false,
+                    tab_parked: false,
+                    nav_events: Vec::new(),
+                    note: "the sensor timed out waiting on DevTools".into(),
+                }
+            }
+        }
     }
 }
 
@@ -450,20 +475,24 @@ pub async fn park_lane_tab(lane_home: &Path) -> bool {
 /// The page target's WebSocket URL on a DevTools port.
 async fn page_socket(port: u16) -> Result<String, String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
-        .await
-        .map_err(|error| format!("no DevTools port {port}: {error}"))?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut stream = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::net::TcpStream::connect(("127.0.0.1", port)),
+    )
+    .await
+    .map_err(|_| format!("DevTools port {port} connect timed out"))?
+    .map_err(|error| format!("no DevTools port {port}: {error}"))?;
     let request =
         format!("GET /json/list HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
-    stream
-        .write_all(request.as_bytes())
+    tokio::time::timeout(Duration::from_secs(2), stream.write_all(request.as_bytes()))
         .await
+        .map_err(|_| format!("DevTools port {port} request write timed out"))?
         .map_err(|error| format!("DevTools port {port} did not take a request: {error}"))?;
     // The endpoint ignores `Connection: close` and keeps the socket open, so the
     // reply is read by its own `Content-Length`, not by waiting for EOF.
     let mut raw = Vec::new();
     let mut chunk = [0u8; 8192];
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         if left.is_zero() {

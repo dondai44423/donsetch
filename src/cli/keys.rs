@@ -49,11 +49,14 @@ pub async fn run(args: &[String]) {
     // Unknown flags used to be ignored: `keys list --json` printed the human
     // table and exited 0.
     let spec = match sub {
-        "add" => Some(crate::cli::args::Spec::new(
-            "keys add",
-            "donsetch keys add <provider> <key>",
-            &["--cmd", "-c", "--timeout", "-t", "--test"],
-        )),
+        "add" => Some(
+            crate::cli::args::Spec::new(
+                "keys add",
+                "donsetch keys add <provider> <key>",
+                &["--test"],
+            )
+            .with_valued(&["--cmd", "-c", "--timeout", "-t"]),
+        ),
         "remove" | "rm" | "list" | "ls" | "default" | "reset" | "export" | "import" | "clear" => {
             Some(crate::cli::args::Spec::new(
                 sub,
@@ -440,13 +443,7 @@ fn cmd_remove(args: &[String]) {
     if !PROVIDERS.contains(&provider.as_str()) {
         let cfg = PluginConfig::load();
         if cfg.is_registered(&provider) {
-            let fixed = vec![
-                "keys".to_string(),
-                "remove".to_string(),
-                "plugin".to_string(),
-                provider,
-            ];
-            cmd_remove_plugin(&fixed);
+            remove_plugin_by_name(&provider);
             return;
         }
     }
@@ -510,9 +507,12 @@ fn cmd_remove_plugin(args: &[String]) {
             std::process::exit(1);
         }
     };
+    remove_plugin_by_name(&name);
+}
 
+fn remove_plugin_by_name(name: &str) {
     let mut cfg = PluginConfig::load();
-    if !cfg.remove(&name) {
+    if !cfg.remove(name) {
         crate::diag!("  {} no plugin named {name}", red("\u{2717}"));
         std::process::exit(1);
     }
@@ -535,7 +535,7 @@ fn cmd_remove_plugin(args: &[String]) {
         byok_cfg.save();
     }
 
-    println!("  {} removed plugin {}", green("\u{2713}"), bold(&name));
+    println!("  {} removed plugin {}", green("\u{2713}"), bold(name));
     if !byok_cfg.default.is_empty() {
         println!(
             "  {} default is now {}",

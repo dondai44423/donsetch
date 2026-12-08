@@ -252,8 +252,14 @@ fn extract_thread(
     let head_age = Selector::parse("span.age").ok()?;
     let commtext = Selector::parse(".commtext").ok()?;
 
-    let mut parsed_comments: Vec<Comment> = Vec::with_capacity(comments.len());
-    for tr in comments.iter().take(MAX_COMMENTS) {
+    let has_focus = opts.focus.as_ref().is_some_and(|q| !q.trim().is_empty());
+    let parse_limit = if has_focus {
+        comments.len()
+    } else {
+        MAX_COMMENTS
+    };
+    let mut parsed_comments: Vec<Comment> = Vec::with_capacity(comments.len().min(parse_limit));
+    for tr in comments.iter().take(parse_limit) {
         let depth = tr
             .select(&ind_sel)
             .next()
@@ -311,6 +317,7 @@ fn extract_thread(
             .collect();
         if matched.is_empty() {
             focus_missed = true;
+            parsed_comments.truncate(MAX_COMMENTS);
         } else {
             let kept = matched.len();
             md.push_str(&format!(
@@ -319,6 +326,7 @@ fn extract_thread(
                 parsed_comments.len()
             ));
             parsed_comments = matched;
+            parsed_comments.truncate(MAX_COMMENTS);
         }
     }
 
@@ -491,6 +499,40 @@ mod tests {
                 &ExtractOptions::default()
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn focus_searches_comments_past_max_comments_cap() {
+        let mut rows = String::new();
+        for i in 0..160 {
+            let body = if i == 155 {
+                "The secret needle_token_155 lives past comment 150."
+            } else {
+                "Ordinary background discussion comment."
+            };
+            rows.push_str(&format!(
+                r#"<tr class="athing comtr" id="{i}"><td><table><tr>
+                  <td class="ind"><img src="s.gif" width="0"></td>
+                  <td class="default"><a class="hnuser">u{i}</a><span class="age">1h</span>
+                  <div class="commtext">{body}</div></td></tr></table></td></tr>"#
+            ));
+        }
+        let html = format!(
+            r#"<html><body><table>
+              <tr class="athing"><td class="title"><span class="titleline"><a href="https://example.com">Big Thread</a></span></td></tr>
+              <tr><td class="subtext"><span class="score">100 points</span></td></tr>
+            </table><table class="comment-tree">{rows}</table></body></html>"#
+        );
+        let opts = ExtractOptions {
+            focus: Some("needle_token_155".into()),
+            ..ExtractOptions::default()
+        };
+        let ex = extract(&html, "https://news.ycombinator.com/item?id=999", &opts).unwrap();
+        assert!(
+            ex.markdown.contains("needle_token_155"),
+            "focus must search comments past MAX_COMMENTS:\n{}",
+            ex.markdown
         );
     }
 }

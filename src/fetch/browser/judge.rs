@@ -129,7 +129,8 @@ fn is_transient_error_dom(html: &str, read_chars: usize) -> bool {
     if read_chars >= 600 {
         return false;
     }
-    let sample = &html[..html.len().min(16 * 1024)];
+    let end = html.floor_char_boundary(html.len().min(16 * 1024));
+    let sample = &html[..end];
     let low = sample.to_ascii_lowercase();
     const PATTERNS: &[&str] = &[
         "this page is currently unavailable",
@@ -312,5 +313,12 @@ mod tests {
         let ok_judged = block_on(judge(&article, "https://blog.test/postmortem"));
         assert!(ok_judged.ok, "long real article must not false-positive");
         assert!(ok_judged.cacheable);
+    }
+
+    #[test]
+    fn transient_error_dom_handles_multibyte_utf8_across_16k_boundary() {
+        let mut html = "a".repeat(16 * 1024 - 1);
+        html.push('中'); // 3-byte UTF-8 char straddling byte 16,384
+        assert!(!is_transient_error_dom(&html, 100));
     }
 }

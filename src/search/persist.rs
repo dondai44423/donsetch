@@ -197,6 +197,9 @@ pub(crate) fn load_health_disk() -> HealthSnapshot {
     for (e, t) in h.trust {
         trust.insert(e, t.clamp(0.2, 2.0));
     }
+    for (k, t) in h.trust_intent {
+        trust_intent.insert(k, t.clamp(0.2, 2.0));
+    }
     // Anti-amnesia: a store that has engine-global trust but no
     // per-intent samples (v1 files, or a fresh v2 write) seeds every
     // intent from the engine-global EWMA so a restart never re-learns
@@ -215,9 +218,6 @@ pub(crate) fn load_health_disk() -> HealthSnapshot {
                     .or_insert(*t);
             }
         }
-    }
-    for (k, t) in h.trust_intent {
-        trust_intent.insert(k, t.clamp(0.2, 2.0));
     }
     let now_wall = now_unix();
     for (e, (n, last)) in h.failures {

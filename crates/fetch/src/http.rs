@@ -1208,19 +1208,20 @@ impl Wire {
                     .map(|(n, v)| (n.as_str(), v.as_str()))
                     .collect()
             };
+            let left = budget.saturating_sub(started.elapsed());
             let mut response = self.send(
                 identity,
                 Call {
                     method: &method,
                     url: &url,
                     cookie: hop_cookie.as_deref(),
-                    timeout: call.timeout.saturating_sub(started.elapsed()),
+                    timeout: left.min(policy.request_max),
                     extra: &headers,
                     body,
                     cap: call.cap,
                     kind: call.kind,
                 },
-                budget.saturating_sub(started.elapsed()),
+                left,
             )?;
             if same {
                 kept.append(&mut response.cookies);

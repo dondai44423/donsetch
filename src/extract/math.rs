@@ -88,9 +88,14 @@ fn strip_displaystyle(s: &str) -> String {
 
 /// `<annotation encoding="application/x-tex">` child content.
 fn tex_annotation(el: ElementRef<'_>) -> Option<String> {
-    for enc in ["application/x-tex", "application/latex"] {
-        let sel = scraper::Selector::parse(&format!("annotation[encoding=\"{enc}\"]")).ok()?;
-        if let Some(a) = el.select(&sel).next() {
+    static TEX_SELS: std::sync::LazyLock<[scraper::Selector; 2]> = std::sync::LazyLock::new(|| {
+        [
+            scraper::Selector::parse("annotation[encoding=\"application/x-tex\"]").unwrap(),
+            scraper::Selector::parse("annotation[encoding=\"application/latex\"]").unwrap(),
+        ]
+    });
+    for sel in TEX_SELS.iter() {
+        if let Some(a) = el.select(sel).next() {
             let t: String = a.text().collect::<Vec<_>>().join("");
             let t = t.trim();
             if !t.is_empty() {
@@ -150,14 +155,15 @@ fn serialize_at(el: ElementRef<'_>, depth: usize) -> String {
             format!("sqrt({inner})")
         }
         "mtable" => {
+            static MTR_SEL: std::sync::LazyLock<scraper::Selector> =
+                std::sync::LazyLock::new(|| scraper::Selector::parse("mtr").unwrap());
+            static MTD_SEL: std::sync::LazyLock<scraper::Selector> =
+                std::sync::LazyLock::new(|| scraper::Selector::parse("mtd").unwrap());
             // Matrix: rows → "; ", cells → ", ".
             let mut rows = Vec::new();
-            for tr in el
-                .select(&scraper::Selector::parse("mtr").unwrap())
-                .take(12)
-            {
+            for tr in el.select(&MTR_SEL).take(12) {
                 let cells: Vec<String> = tr
-                    .select(&scraper::Selector::parse("mtd").unwrap())
+                    .select(&MTD_SEL)
                     .take(12)
                     .map(|c| serialize_at(c, depth + 1))
                     .collect();

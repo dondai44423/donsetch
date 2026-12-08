@@ -26,7 +26,9 @@ pub const GHOST_TEXT_CT: &str = "text/html; charset=utf-8";
 
 /// Decode body bytes to a String using the detection order above.
 pub fn decode(body: &[u8], content_type: &str) -> String {
-    if let Some(enc) = from_content_type(content_type) {
+    if let Some(enc) =
+        from_content_type(content_type).filter(|enc| *enc != encoding_rs::REPLACEMENT)
+    {
         return enc.decode(body).0.into_owned();
     }
     if let Some(enc) = from_bom(body) {
@@ -91,20 +93,25 @@ fn xml_declared(body: &[u8]) -> Option<&'static encoding_rs::Encoding> {
 /// around `=`, and values terminated by `;`, space, quote, or EOL.
 fn from_content_type(ct: &str) -> Option<&'static encoding_rs::Encoding> {
     let lower = ct.to_ascii_lowercase();
-    let idx = lower.find("charset")?;
-    let rest = &ct[idx + 7..];
-    let rest = rest.trim_start();
-    let rest = rest.strip_prefix('=')?;
-    let rest = rest.trim_start();
-    let rest = rest.trim_start_matches(['"', '\'']);
-    let label: String = rest
-        .chars()
-        .take_while(|c| !matches!(c, ';' | '"' | '\'' | ' '))
-        .collect();
-    if label.is_empty() {
-        return None;
+    let mut from = 0;
+    while let Some(rel) = lower[from..].find("charset") {
+        let idx = from + rel;
+        let rest = lower[idx + 7..].trim_start();
+        if let Some(after_eq) = rest.strip_prefix('=') {
+            let after_eq = after_eq.trim_start().trim_start_matches(['"', '\'']);
+            let label: String = after_eq
+                .chars()
+                .take_while(|c| !matches!(c, ';' | '"' | '\'' | ' '))
+                .collect();
+            if !label.is_empty()
+                && let Some(enc) = encoding_rs::Encoding::for_label(label.as_bytes())
+            {
+                return Some(enc);
+            }
+        }
+        from = idx + 7;
     }
-    encoding_rs::Encoding::for_label(label.as_bytes())
+    None
 }
 
 fn from_bom(body: &[u8]) -> Option<&'static encoding_rs::Encoding> {
@@ -119,38 +126,63 @@ fn from_bom(body: &[u8]) -> Option<&'static encoding_rs::Encoding> {
     }
 }
 
-/// HTML5 charset prescan. Searches the first 4 KB for charset
-/// declarations in both `<meta charset>` and
-/// `<meta http-equiv=content-type content="...; charset=...">`
-/// forms. Works on raw bytes (ASCII-safe) to avoid corrupting
-/// non-UTF-8 content before the charset is known.
+/// HTML5 charset prescan. Searches `<meta ...>` tags in the first 4 KB
+/// (skipping HTML comments) for `charset=...` in both `<meta charset=...>`
+/// and `<meta http-equiv=content-type content="...; charset=...">` forms.
+/// Applies WHATWG HTML5 §13.2.3.2 `.output_encoding()` so ASCII-scanned
+/// UTF-16 / replacement labels map safely to UTF-8.
 fn sniff_meta(body: &[u8]) -> Option<&'static encoding_rs::Encoding> {
     let head = &body[..body.len().min(4096)];
     let text = String::from_utf8_lossy(head);
     let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut pos = 0;
 
-    let mut search_from = 0;
-    while let Some(idx) = lower[search_from..].find("charset") {
-        let abs = search_from + idx;
-        let lower_rest = &lower[abs + 7..];
-
-        let trimmed = lower_rest.trim_start();
-        let after_eq = trimmed.strip_prefix('=').unwrap_or(trimmed);
-        let after_eq = after_eq.trim_start();
-        let after_eq = after_eq.trim_start_matches(['"', '\'']);
-
-        let label: String = after_eq
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-            .collect();
-
-        if !label.is_empty()
-            && let Some(enc) = encoding_rs::Encoding::for_label(label.as_bytes())
-        {
-            return Some(enc);
+    while pos < bytes.len() {
+        let Some(rel) = lower[pos..].find('<') else {
+            break;
+        };
+        let tag_start = pos + rel;
+        // Skip HTML comments (`<!-- ... -->`) so commented-out meta tags or
+        // prose mentioning `charset=` never hijack decoding.
+        if lower[tag_start..].starts_with("<!--") {
+            if let Some(end) = lower[tag_start + 4..].find("-->") {
+                pos = tag_start + 4 + end + 3;
+                continue;
+            }
+            break;
         }
-
-        search_from = abs + 7;
+        let Some(gt_rel) = lower[tag_start + 1..].find('>') else {
+            break;
+        };
+        let tag_end = tag_start + 1 + gt_rel;
+        let tag = &lower[tag_start + 1..tag_end];
+        let is_meta = tag.starts_with("meta")
+            && tag
+                .as_bytes()
+                .get(4)
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'/');
+        if is_meta {
+            let mut search_from = 4;
+            while let Some(idx) = tag[search_from..].find("charset") {
+                let abs = search_from + idx;
+                let rest = tag[abs + 7..].trim_start();
+                if let Some(after_eq) = rest.strip_prefix('=') {
+                    let after_eq = after_eq.trim_start().trim_start_matches(['"', '\'']);
+                    let label: String = after_eq
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                        .collect();
+                    if !label.is_empty()
+                        && let Some(enc) = encoding_rs::Encoding::for_label(label.as_bytes())
+                    {
+                        return Some(enc.output_encoding());
+                    }
+                }
+                search_from = abs + 7;
+            }
+        }
+        pos = tag_end + 1;
     }
 
     None
@@ -779,6 +811,30 @@ mod tests {
             !decoded.contains("末日乐园"),
             "bare text/html must not pass browser DOM through cleanly : \
              that is exactly the bug GHOST_TEXT_CT exists to prevent; got: {decoded}"
+        );
+    }
+
+    #[test]
+    fn sniff_meta_ignores_prose_and_comments_and_maps_unsafe_labels() {
+        // Prose mentioning "charset gbk" must never hijack UTF-8 decoding.
+        let prose = "<html><head><title>Working with charset gbk in Python</title></head><body>café 日本語</body></html>";
+        assert_eq!(sniff_meta(prose.as_bytes()), None);
+        assert_eq!(decode(prose.as_bytes(), "text/html"), prose);
+
+        // Commented-out meta tag must be ignored.
+        let commented = b"<html><head><!-- <meta charset=\"gbk\"> --></head><body>ok</body></html>";
+        assert_eq!(sniff_meta(commented), None);
+
+        // ASCII-scanned UTF-16 and replacement labels map to UTF-8 per HTML5.
+        let utf16_meta = b"<html><head><meta charset=\"utf-16\"></head><body>ok</body></html>";
+        assert_eq!(sniff_meta(utf16_meta), Some(encoding_rs::UTF_8));
+        let repl_meta = b"<html><head><meta charset=\"iso-2022-kr\"></head><body>ok</body></html>";
+        assert_eq!(sniff_meta(repl_meta), Some(encoding_rs::UTF_8));
+
+        // Replacement encoding in Content-Type must not wipe the body to one U+FFFD.
+        assert_eq!(
+            decode(b"hello world", "text/html; charset=iso-2022-kr"),
+            "hello world"
         );
     }
 }

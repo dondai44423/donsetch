@@ -140,15 +140,14 @@ pub(crate) async fn search(
     // (#286): keep what reqwest saw instead of mapping it to "".
     let text = read_serp_body(resp).await?;
 
-    let results = parse_results(status, &text, max, intent).map_err(|mut e| {
-        match &mut e {
-            KeyError::UnknownError(detail) | KeyError::ServerError(detail) => {
-                *detail = detail.replace(&token, "[redacted]")
-            }
-            _ => {}
-        }
-        e
-    })?;
+    // Scrub the API token before parse_results truncates error bodies, so a
+    // reflected token straddling the truncation boundary can never leak a prefix.
+    let safe_text = if token.is_empty() {
+        text
+    } else {
+        text.replace(&token, "[redacted]")
+    };
+    let results = parse_results(status, &safe_text, max, intent)?;
     Ok(ProviderOutcome {
         hits: results,
         ms: started.elapsed().as_millis() as u64,

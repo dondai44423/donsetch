@@ -59,13 +59,35 @@ impl<'a> Spec<'a> {
 
     /// The first token that is neither a known flag nor a positional
     /// value. `--flag=value` is judged on its key; a lone `-` (stdin)
-    /// and anything not starting with `-` are positional.
+    /// and anything not starting with `-` are positional. Tokens
+    /// following a `valued` flag (without `=`) or `--` are treated as
+    /// values rather than flags.
     pub fn first_unknown(&self, raw: &[String]) -> Option<String> {
         let allowed = self.allowed();
-        raw.iter()
-            .filter(|t| t.starts_with('-') && t.as_str() != "-")
-            .map(|t| t.split('=').next().unwrap_or(t.as_str()).to_string())
-            .find(|key| !allowed.contains(&key.as_str()))
+        let mut skip_next = false;
+        for token in raw {
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
+            if token == "--" {
+                break;
+            }
+            if !token.starts_with('-') || token == "-" {
+                continue;
+            }
+            let (key, has_eq) = match token.split_once('=') {
+                Some((k, _)) => (k, true),
+                None => (token.as_str(), false),
+            };
+            if !allowed.contains(&key) {
+                return Some(key.to_string());
+            }
+            if !has_eq && self.valued.contains(&key) {
+                skip_next = true;
+            }
+        }
+        None
     }
 
     /// Refuse an unknown flag: name it, suggest the nearest known one,
@@ -188,5 +210,27 @@ mod tests {
         let spec = Spec::new("keys export", "donsetch keys export [path|-]", &[]);
         let raw: Vec<String> = ["-"].iter().map(|s| s.to_string()).collect();
         assert_eq!(spec.first_unknown(&raw), None);
+    }
+
+    #[test]
+    fn valued_flag_arguments_and_double_dash_values_are_not_rejected_as_flags() {
+        let spec = Spec::new(
+            "keys add",
+            "donsetch keys add <provider> <key>",
+            &["--test"],
+        )
+        .with_valued(&["--cmd", "--timeout"]);
+        let raw: Vec<String> = ["--cmd", "-dash-arg", "--test", "--", "--literal-key"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(spec.first_unknown(&raw), None);
+
+        // Negative: an unknown flag before `--` is still caught.
+        let bad: Vec<String> = ["--cmd", "foo", "--bogus"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(spec.first_unknown(&bad).as_deref(), Some("--bogus"));
     }
 }
