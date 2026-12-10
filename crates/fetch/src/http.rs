@@ -461,6 +461,10 @@ pub fn default_hop(next: &str) -> Hop {
 /// respecting `Secure` and RFC 6265 §5.1.4 path boundaries.
 fn hop_cookie_header(original: Option<&str>, set: &[SetCookie], url: &str) -> Option<String> {
     let parsed = url::Url::parse(url).ok();
+    let host = parsed
+        .as_ref()
+        .and_then(|u| u.host_str())
+        .map(str::to_ascii_lowercase);
     let path = parsed.as_ref().map(|u| u.path()).unwrap_or("/");
     let is_https = parsed.as_ref().is_some_and(|u| u.scheme() == "https");
     let mut jar: Vec<(String, String)> = original
@@ -473,6 +477,19 @@ fn hop_cookie_header(original: Option<&str>, set: &[SetCookie], url: &str) -> Op
         .collect();
     let now = unix_now();
     for cookie in set {
+        if !crate::state::cookie_prefix_valid_parts(
+            &cookie.name,
+            cookie.secure,
+            cookie.domain.as_deref(),
+            cookie.path.as_deref(),
+        ) {
+            continue;
+        }
+        if let Some(ref h) = host {
+            if crate::state::cookie_storage_target(h, cookie.domain.as_deref()).is_none() {
+                continue;
+            }
+        }
         if cookie.secure && !is_https {
             continue;
         }
@@ -494,6 +511,23 @@ fn hop_cookie_header(original: Option<&str>, set: &[SetCookie], url: &str) -> Op
 
 /// Headers that validate one URL's cached copy; a redirect hop never carries them.
 const CONDITIONALS: &[&str] = &["if-none-match", "if-modified-since"];
+
+/// Sensitive headers that must never be forwarded across a cross-origin redirect.
+const CROSS_ORIGIN_STRIP: &[&str] = &[
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "origin",
+    "x-api-key",
+    "api-key",
+];
+
+fn origin_tuple(url: &str) -> Option<(String, String, u16)> {
+    let parsed = url::Url::parse(url).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let port = parsed.port_or_known_default()?;
+    Some((parsed.scheme().to_ascii_lowercase(), host, port))
+}
 
 /// Recompute `Sec-Fetch-Site` across a redirect chain monotonically: once a
 /// chain crosses sites it stays `cross-site`, once it crosses origins on the
@@ -1132,6 +1166,7 @@ impl Wire {
         }
         let started = Instant::now();
         let first = host_and_scheme(call.url);
+        let first_origin = origin_tuple(call.url);
         let mut extra: Vec<(&str, &str)> = call.extra.to_vec();
         if call.kind == Kind::Navigate {
             for (name, value) in &policy.navigation {
@@ -1161,6 +1196,7 @@ impl Wire {
         for hop in 0..=REDIRECTS_MAX {
             let here = host_and_scheme(&url);
             let same = here.is_some() && here == first;
+            let same_origin = first_origin.is_some() && origin_tuple(&url) == first_origin;
             // A browser's next hop carries what the redirect just set on that
             // same `(host, scheme)` — including after `http -> https` or
             // `apex -> www` transitions — without leaking across origins.
@@ -1186,7 +1222,17 @@ impl Wire {
                     {
                         continue;
                     }
-                    if downgraded_to_get && name.eq_ignore_ascii_case("content-type") {
+                    if downgraded_to_get
+                        && (name.eq_ignore_ascii_case("content-type")
+                            || name.eq_ignore_ascii_case("content-length"))
+                    {
+                        continue;
+                    }
+                    if !same_origin
+                        && CROSS_ORIGIN_STRIP
+                            .iter()
+                            .any(|sensitive| name.eq_ignore_ascii_case(sensitive))
+                    {
                         continue;
                     }
                     if name.eq_ignore_ascii_case("sec-fetch-site") {

@@ -16,20 +16,20 @@
 
 ```bash
 npm install -g donsetch
-donsetch mcp
+donsetch setup
 ```
 
-The first `donsetch` command downloads a SHA256-verified release binary and opens the interactive MCP setup UI. There are no install scripts to approve, including with npm, pnpm, or bun. No Rust build tools needed. Linux, macOS, and Windows are supported; [the setup guide](https://github.com/dondai44423/donsetch/blob/master/docs/setup.md) lists platform requirements and OCR availability.
+The first `donsetch` command downloads a SHA256-verified release binary (including the native Bladebro tier-2 companion) and opens the interactive agent setup UI. There are no install scripts to approve, including with npm, pnpm, or bun. No Rust build tools needed. Linux, macOS, and Windows are supported; [the setup guide](https://github.com/dondai44423/donsetch/blob/master/docs/setup.md) lists platform requirements and OCR availability.
 
 | Platform / Agent | Install or connect |
 |---|---|
-| **Interactive MCP Setup** *(all supported agents)* | `donsetch mcp` |
-| **Hermes Agent** *(`~/.hermes/config.yaml`)* | `donsetch mcp connect hermes` |
-| **OpenCode** *(`~/.config/opencode/opencode.json`)* | `donsetch mcp connect opencode` |
-| **Oh My Pi (`omp`)** *(`~/.omp/agent/mcp.json`)* | `donsetch mcp connect omp` |
-| **Pi** *(native extension)* | `pi install npm:donsetch` *(or `donsetch mcp connect pi`)* |
-| **Claude Code / Desktop** | `donsetch mcp connect claude-code` / `claude-desktop` |
-| **Codex (CLI & Desktop)** *(`~/.codex/config.toml`)* | `donsetch mcp connect codex` |
+| **Interactive Agent Setup** *(all supported agents)* | `donsetch setup` |
+| **Hermes Agent** *(`~/.hermes/config.yaml`)* | `donsetch setup connect hermes` |
+| **OpenCode** *(`~/.config/opencode/opencode.json`)* | `donsetch setup connect opencode` |
+| **Oh My Pi (`omp`)** *(`~/.omp/agent/mcp.json`)* | `donsetch setup connect omp` |
+| **Pi** *(native extension)* | `pi install npm:donsetch` *(or `donsetch setup connect pi`)* |
+| **Claude Code / Desktop** | `donsetch setup connect claude-code` / `claude-desktop` |
+| **Codex (CLI & Desktop)** *(`~/.codex/config.toml`)* | `donsetch setup connect codex` |
 | **DeepSeek Harness** *(native plugin)* | `dsh plugin --profile web add github:dondai44423/donsetch-dsh` |
 | **Homebrew** *(macOS / Linux)* | `brew tap dondai44423/donsetch && brew install donsetch` |
 | **Docker** *(GHCR, amd64/arm64)* | `docker run -i --rm --init ghcr.io/dondai44423/donsetch:latest` |
@@ -38,9 +38,9 @@ A read-only global package uses your user cache automatically. Windows releases 
 
 ## Connect your agent
 
-Run **`donsetch mcp`** in your terminal to pick your AI agent interactively, or run **`donsetch mcp connect <agent>`** (`hermes`, `opencode`, `omp`, `pi`, `claude-code`, `claude-desktop`, `codex`, `cursor`, `all`). Run `donsetch mcp test` to verify the live MCP handshake.
+Run **`donsetch setup`** in your terminal to pick your AI agent interactively, or run **`donsetch setup connect <agent>`** (`hermes`, `opencode`, `omp`, `pi`, `claude-code`, `claude-desktop`, `codex`, `cursor`, `all`). Run `donsetch setup test` to verify the live MCP handshake.
 
-For manual setup in any MCP client, run `donsetch mcp snippet [agent]` or add this to your client's config (Claude Code, Claude Desktop, Oh My Pi, Cursor, `.mcp.json`):
+For manual setup in any MCP client, run `donsetch setup snippet [agent]` or add this to your client's config (Claude Code, Claude Desktop, Oh My Pi, Cursor, `.mcp.json`):
 
 ```json
 {
@@ -53,7 +53,7 @@ For manual setup in any MCP client, run `donsetch mcp snippet [agent]` or add th
 }
 ```
 
-For **Hermes** (`~/.hermes/config.yaml`), **OpenCode** (`opencode.json`), **Codex** (`~/.codex/config.toml`), or **HTTP transport** (`donsetch mcp --http --port 8765`), run `donsetch mcp snippet` or see the [setup guide](https://github.com/dondai44423/donsetch/blob/master/docs/setup.md#connect-your-agent-mcp-over-stdio).
+For **Hermes** (`~/.hermes/config.yaml`), **OpenCode** (`opencode.json`), **Codex** (`~/.codex/config.toml`), or **HTTP transport** (`donsetch mcp --http --port 8765`), run `donsetch setup snippet` or see the [setup guide](https://github.com/dondai44423/donsetch/blob/master/docs/setup.md#connect-your-agent-mcp-over-stdio).
 
 ## Four tools
 
@@ -111,13 +111,13 @@ Useful in your toolkit? [Star DonSeTch](https://github.com/dondai44423/donsetch)
 
 ### Sponsorship
 
-| Tier | Monthly price | What you get |
+| Option | Price | What's included |
 |---|---:|---|
-| **Silver** | **$25/month** | A text link to your site in the GitHub README's sponsorship section. |
-| **Gold** | **$79/month** | A large banner linked to your site, with priority placement. A native integration may be considered only when your product fits DonSeTch; scope and fit must be agreed first. |
+| **Sponsor** | **$99/month** | Linked banner and short description near the top of the GitHub README (5 active slots max). |
+| **Integration Partner** | **$599 upfront**, then **$99/month** *(month 4+)* | Everything in Sponsor for your first 3 months, one scoped native BYOK integration (built, tested, `doctor`-checked, and documented with you), plus 1 optional contextual CLI mention (`DONSETCH_NO_SPONSOR=1` opt-out). |
 
-Email [bhandaribishesh879@gmail.com](mailto:bhandaribishesh879@gmail.com) with your product URL, chosen tier, and number of months. For Gold, include a banner if available and describe any integration idea. We'll confirm placement and terms, then I'll share PayPal payment details. Email is the reliable route while GitHub Sponsors payouts aren't available in my region.
+Email [bhandaribishesh879@gmail.com](mailto:bhandaribishesh879@gmail.com) with your product URL, banner (if you have one), and whether you want a Sponsor slot or an Integration Partner scope check. We'll confirm scope/availability and share PayPal details (GitHub Sponsors payouts are not available in my region yet).
 
-Prepay any number of months to lock the rate for that whole term: six months of Silver is **$150**; six months of Gold is **$474**. Later price changes do not affect an already prepaid term. One-time support is welcome at any amount through Ko-fi above.
+Prepay to lock the current rate against future price rises: **6 months for $495** (1 month free) or **12 months for $990** (2 months free). One-time support is welcome at any amount through Ko-fi above.
 
 [Full sponsorship details](https://github.com/dondai44423/donsetch#sponsorship) · [AGPL-3.0-only](https://github.com/dondai44423/donsetch/blob/master/LICENSE) · Built by Dondai and contributors.

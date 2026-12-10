@@ -442,6 +442,15 @@ impl LayerFetcher {
         cookies: &[donsetch_fetch::state::StoredCookie],
         timeout: Duration,
     ) -> donsetch_fetch::CookieProof {
+        if crate::fetch::guards::ensure_url_safe(url).await.is_err() {
+            return donsetch_fetch::CookieProof {
+                ok: false,
+                status: 0,
+                final_url: String::new(),
+                headers: Vec::new(),
+                body: Vec::new(),
+            };
+        }
         let session = Arc::clone(&self.session);
         let url = url.to_string();
         let host = host.to_string();
@@ -471,6 +480,19 @@ impl LayerFetcher {
         extra_cookies: &[donsetch_fetch::state::StoredCookie],
         timeout: Duration,
     ) -> donsetch_fetch::ContractProof {
+        if crate::fetch::guards::ensure_url_safe(doc_url)
+            .await
+            .is_err()
+        {
+            return donsetch_fetch::ContractProof::default();
+        }
+        if let Some((req_url, _, _)) = contract.materialize(doc_url, doc_url)
+            && crate::fetch::guards::ensure_url_safe(&req_url)
+                .await
+                .is_err()
+        {
+            return donsetch_fetch::ContractProof::default();
+        }
         let session = Arc::clone(&self.session);
         let doc_url = doc_url.to_string();
         let contract = contract.clone();
@@ -481,6 +503,59 @@ impl LayerFetcher {
         })
         .await
         .unwrap_or_default()
+    }
+
+    /// Fetch an untrusted image URL for on-demand OCR: cookie-less (`cookies: false`),
+    /// strictly capped at `max_bytes` on the wire, SSRF- and rule-guarded on every
+    /// redirect hop, with zero page-cache or state-jar mutation.
+    pub async fn fetch_image_bounded(
+        &self,
+        url: &str,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, FetchError> {
+        crate::fetch::guards::validate_url_basic(url)?;
+        let route = RequestRoute::configured();
+        let lane = route.proxy_for(url)?;
+        let proxy = engine_proxy(lane.as_ref())?;
+        crate::fetch::guards::ensure_url_safe_via(url, lane.as_ref()).await?;
+        let direct = lane.is_none().then(|| route.clone());
+        let refusal: Arc<Mutex<Option<FetchError>>> = Arc::default();
+        let cancel = donsetch_fetch::Cancel::new();
+        let once = donsetch_fetch::Once {
+            identity: Some(ONCE_IDENTITY.to_string()),
+            proxy,
+            kind: donsetch_fetch::Kind::Subresource,
+            headers: vec![
+                ("sec-fetch-site".into(), "cross-site".into()),
+                ("sec-fetch-mode".into(), "no-cors".into()),
+                ("sec-fetch-dest".into(), "image".into()),
+                (
+                    "accept".into(),
+                    "image/avif,image/webp,image/apng,image/*,*/*;q=0.8".into(),
+                ),
+            ],
+            cookies: false,
+            timeout,
+            cap: Some(max_bytes),
+            policy: donsetch_fetch::Policy {
+                hop: Some(hop_guard(Arc::clone(&refusal), None, direct)),
+                request_start: request_start(Arc::clone(&refusal)),
+                request_max: timeout,
+                cancel: Some(cancel.clone()),
+                ..donsetch_fetch::Policy::default()
+            },
+            allow_private: crate::fetch::guards::private_egress_allowed(),
+            ..donsetch_fetch::Once::new(url)
+        };
+        let session = Arc::clone(&self.session);
+        let reply = blocking(cancel, move || session.once(&once))
+            .await
+            .map_err(|raw| refused_or(raw, &refusal))?;
+        if !(200..300).contains(&reply.status) || reply.bytes.len() > max_bytes {
+            return Err(FetchError::Http(format!("HTTP {}", reply.status)));
+        }
+        Ok(reply.bytes)
     }
 
     /// One request exactly as described: no identity search, no page cache, no

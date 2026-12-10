@@ -457,6 +457,9 @@ impl Guard {
             "http" | "https" => {}
             other => return Err(format!("blocked: scheme {other}: is not reachable")),
         }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err("blocked: credentials in URL are not allowed".to_string());
+        }
         if let Some(port) = parsed.port_or_known_default() {
             if UNSAFE_PORTS.contains(&port) {
                 return Err(format!("blocked: port {port} is not reachable"));
@@ -464,7 +467,17 @@ impl Guard {
         }
         match parsed.host() {
             None => Err("blocked: no host".to_string()),
-            Some(url::Host::Domain(_)) => Ok(parsed),
+            Some(url::Host::Domain(domain)) => {
+                let norm = domain.trim_end_matches('.').to_ascii_lowercase();
+                let is_localhost = norm == "localhost" || norm.ends_with(".localhost");
+                if is_localhost
+                    && !(self.allow_private_page
+                        && (self.is_page_host(&norm) || self.page_host.starts_with("127.")))
+                {
+                    return Err(format!("blocked: {domain} is not a public address"));
+                }
+                Ok(parsed)
+            }
             Some(url::Host::Ipv4(ip)) => self.literal(&parsed, IpAddr::V4(ip)),
             Some(url::Host::Ipv6(ip)) => self.literal(&parsed, IpAddr::V6(ip)),
         }

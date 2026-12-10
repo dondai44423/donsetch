@@ -343,17 +343,17 @@ jobs:
         if: matrix.name == 'win32-x64'
         shell: pwsh
         run: ./scripts/windows-runtime.ps1 -Destination target/dist-thin
-      - name: Stage native Bladebro (v4.8.4)
+      - name: Stage native Bladebro (v4.9.1)
         shell: bash
         run: |
           set -euo pipefail
-          tag="v4.8.4"
+          tag="v4.9.1"
           case "${{ matrix.name }}" in
-            linux-x64)    asset="bladebro-linux-x64";       out="bladebro";     sha="87439d4632f18d21af8fe021d2dc069572e1688cef4da874a1ee8ef97f6c4362" ;;
-            linux-arm64)  asset="bladebro-linux-arm64";     out="bladebro";     sha="0a5e3a4753a62ddfa161f3f00568b75249b058a4a9d4e0008cfc43c0bfe75ba5" ;;
-            darwin-arm64) asset="bladebro-darwin-arm64";    out="bladebro";     sha="db25fdefc2371660e91aca25b1b21aee128ab48722740715b195beccca19fd08" ;;
-            darwin-x64)   asset="bladebro-darwin-x64";      out="bladebro";     sha="89c49eb64bdb9aee88f759aff29bdab27310bcdee20d99aceb2140850eb5ee98" ;;
-            win32-x64)    asset="bladebro-windows-x64.exe"; out="bladebro.exe"; sha="82ff9ce900a87a28e0813da282fef7dd5d93f17c92279d4262adb9d8ecc0eb5e" ;;
+            linux-x64)    asset="bladebro-linux-x64";       out="bladebro";     sha="f01a4f9b987f53b8c4a92e129fadd626b01bc1b16edb79d324f0a1ba83ba9a6a" ;;
+            linux-arm64)  asset="bladebro-linux-arm64";     out="bladebro";     sha="ebff3f91728a9f0e79bcc80d2c734fd57b0577cf515b4794c4b189ea8156059f" ;;
+            darwin-arm64) asset="bladebro-darwin-arm64";    out="bladebro";     sha="f5a2e97514539bf1fad21e00433f5d6281cd92ceb85300d1ba430e80dd103b8a" ;;
+            darwin-x64)   asset="bladebro-darwin-x64";      out="bladebro";     sha="e1816b0cfcf530afc0d1b1a43278aaa7542b3f5f4a2e146634451dc5d35dac89" ;;
+            win32-x64)    asset="bladebro-windows-x64.exe"; out="bladebro.exe"; sha="50d6f07108501b4ca6c04f1d5926c060143259ff61b823e56b32de1156b3f643" ;;
             *) echo "::error::unsupported matrix platform ${{ matrix.name }}"; exit 1 ;;
           esac
           url="https://github.com/dondai44423/bladebro/releases/download/${tag}/${asset}"

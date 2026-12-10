@@ -892,3 +892,174 @@ fn a_transfer_cut_by_the_deadline_says_how_far_it_got() {
         outcome.failures
     );
 }
+
+/// GHSA-5v3c-67g8-pmr9: a JS gate on host A (`127.0.0.1`) sets `sess=S`, V8
+/// mints `clearance=C` and reloads, and the reload redirects 302 to host B
+/// (`localhost`). Host A's cookies must NEVER be stored under or sent to host B,
+/// while host A retains its own cookies and host B retains only its own.
+#[test]
+fn ghsa_5v3c_67g8_pmr9_js_gate_reload_redirect_never_leaks_cookies_cross_site() {
+    let b_seen_cookies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let b_seen_clone = Arc::clone(&b_seen_cookies);
+    let server_b = Server::start(move |req| {
+        if let Some(c) = req.header("cookie") {
+            b_seen_clone.lock().unwrap().push(c.to_string());
+        }
+        Reply::Full {
+            status: 200,
+            headers: vec![
+                ("content-type".into(), "text/html; charset=utf-8".into()),
+                ("set-cookie".into(), "b_only=B; Path=/".into()),
+            ],
+            body: format!(
+                "<html><head><title>Host B Landing</title></head><body><main><p>{}</p></main></body></html>",
+                "Real landing article on host B with plenty of prose. ".repeat(20)
+            )
+            .into_bytes(),
+        }
+    });
+    let b_url = server_b.url("/landing").replace("127.0.0.1", "localhost");
+    let b_location = b_url.clone();
+
+    let server_a = Server::start(move |req| {
+        let cookie = req.header("cookie").unwrap_or("");
+        if cookie.contains("clearance=C") && cookie.contains("sess=S") {
+            return Reply::Full {
+                status: 302,
+                headers: vec![("location".into(), b_location.clone())],
+                body: Vec::new(),
+            };
+        }
+        // Shell page with JS gate that mints `clearance=C` and reloads itself.
+        let gate_html = "<html><head><title>Checking</title></head><body><div id=\"root\"></div>\
+            <script>document.cookie = 'clearance=C; Path=/'; window.location.reload();</script>\
+            </body></html>";
+        Reply::Full {
+            status: 200,
+            headers: vec![
+                ("content-type".into(), "text/html; charset=utf-8".into()),
+                ("set-cookie".into(), "sess=S; Path=/".into()),
+            ],
+            body: gate_html.as_bytes().to_vec(),
+        }
+    });
+    let a_url = server_a.url("/gate");
+
+    let mut worker = Worker::new(false);
+    let mut opts = options();
+    opts.deadline = Duration::from_secs(12);
+    let outcome = worker.fetch(&a_url, &opts);
+    assert_eq!(
+        outcome.class,
+        Class::Content,
+        "attempts={:?}",
+        outcome.attempts
+    );
+    assert_eq!(outcome.final_url, b_url);
+
+    let id = outcome.identity.as_deref().expect("identity recorded");
+    let jar_b = worker
+        .state
+        .cookie_header_for(&b_url, id)
+        .unwrap_or_default();
+    assert!(
+        !jar_b.contains("sess=") && !jar_b.contains("clearance="),
+        "host A cookies leaked into host B jar: {jar_b}"
+    );
+    assert!(
+        jar_b.contains("b_only=B"),
+        "host B should retain its own cookie: {jar_b}"
+    );
+
+    let jar_a = worker
+        .state
+        .cookie_header_for(&a_url, id)
+        .unwrap_or_default();
+    assert!(
+        jar_a.contains("sess=S") && jar_a.contains("clearance=C"),
+        "host A should retain its gate + minted cookies: {jar_a}"
+    );
+    assert!(
+        !jar_a.contains("b_only="),
+        "host B cookie must not leak into host A jar: {jar_a}"
+    );
+
+    // Follow-up fetch directly to host B must not transmit any of host A's cookies.
+    let _follow = worker.fetch(&b_url, &opts);
+    let seen = b_seen_cookies.lock().unwrap();
+    for hdr in seen.iter() {
+        assert!(
+            !hdr.contains("sess=") && !hdr.contains("clearance="),
+            "host B received host A's cookies on the wire: {hdr}"
+        );
+    }
+}
+
+/// SEC-03: `prove_cookies` must refuse literal private/loopback IPs when
+/// `allow_private` is false (even though `wreq` skips DNS resolution for literal IPs).
+#[test]
+fn prove_cookies_blocks_literal_private_ip_when_private_egress_disabled() {
+    let hit = Arc::new(AtomicU32::new(0));
+    let hit_c = Arc::clone(&hit);
+    let server = Server::start(move |_| {
+        hit_c.fetch_add(1, Ordering::SeqCst);
+        Reply::ok(content_page())
+    });
+    let mut worker = Worker::new(false);
+    let proof = worker.prove_cookies(
+        &server.url("/"),
+        "127.0.0.1",
+        "chrome-local",
+        &[],
+        false,
+        Duration::from_secs(3),
+    );
+    assert!(!proof.ok, "private literal IP must be rejected");
+    assert_eq!(
+        hit.load(Ordering::SeqCst),
+        0,
+        "local server must never be dialed when allow_private is false"
+    );
+}
+
+/// SEC-09: `Wire::call` must strip Authorization, Cookie, X-Api-Key, and Origin
+/// headers when following a cross-origin redirect.
+#[test]
+fn cross_origin_redirect_strips_sensitive_extra_headers() {
+    let leaked: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let leaked_c = Arc::clone(&leaked);
+    let target = Server::start(move |req| {
+        for (k, v) in &req.headers {
+            let low = k.to_ascii_lowercase();
+            if matches!(
+                low.as_str(),
+                "authorization" | "proxy-authorization" | "cookie" | "x-api-key" | "origin"
+            ) {
+                leaked_c.lock().unwrap().push((low, v.clone()));
+            }
+        }
+        Reply::ok("ok")
+    });
+    let target_url = target.url("/dest").replace("127.0.0.1", "localhost");
+    let redir_loc = target_url.clone();
+    let origin = Server::start(move |_| Reply::Full {
+        status: 302,
+        headers: vec![("location".into(), redir_loc.clone())],
+        body: Vec::new(),
+    });
+    let mut worker = Worker::new(false);
+    let mut once = crate::Once::new(origin.url("/start"));
+    once.allow_private = true;
+    once.headers = vec![
+        ("Authorization".into(), "Bearer super-secret".into()),
+        ("X-Api-Key".into(), "key-123".into()),
+        ("Origin".into(), "http://127.0.0.1".into()),
+    ];
+    let reply = worker.once(&once).expect("redirect completes");
+    assert_eq!(reply.status, 200);
+    let seen = leaked.lock().unwrap();
+    assert!(
+        seen.is_empty(),
+        "sensitive headers leaked across cross-origin redirect: {seen:?}"
+    );
+}

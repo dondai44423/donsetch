@@ -947,7 +947,15 @@ fn downstream(
     };
 
     // Render markdown (frontmatter + blocks) then paginate.
-    let mut full = render::render(meta, url, &kept, opts);
+    // Fast path: when focus is unset and include_links is false (the default),
+    // `identity` was already rendered from the exact same `all_blocks` with
+    // `ExtractOptions::default()` — reuse it instead of running `collapse_repeats`
+    // and full markdown serialization a second time.
+    let mut full = if opts.focus.is_none() && !opts.include_links {
+        identity.clone()
+    } else {
+        render::render(meta, url, &kept, opts)
+    };
 
     // Empty page → silence looks like a bug. Judged on the render
     // alone, before the engine notes go on top: a document that

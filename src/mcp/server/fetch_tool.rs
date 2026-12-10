@@ -3774,17 +3774,19 @@ pub(super) async fn image_ocr(
                 {
                     return (alt, src, None);
                 }
+                // Cookie-less, wire-capped (5 MiB), SSRF- and rule-guarded fetch
+                // so untrusted <img> URLs never receive session cookies or buffer 64 MiB.
                 let bytes = match tokio::time::timeout(
                     std::time::Duration::from_secs(12),
-                    fetcher.fetch(&src),
+                    fetcher.layer().fetch_image_bounded(
+                        &src,
+                        MAX_BYTES,
+                        std::time::Duration::from_secs(12),
+                    ),
                 )
                 .await
                 {
-                    Ok(Ok(o))
-                        if matches!(o.verdict, Verdict::ContentOk) && o.body.len() <= MAX_BYTES =>
-                    {
-                        Some(o.body)
-                    }
+                    Ok(Ok(body)) if body.len() <= MAX_BYTES => Some(body),
                     _ => None,
                 };
                 (alt, src, bytes)

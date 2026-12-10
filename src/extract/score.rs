@@ -17,7 +17,9 @@ struct Stats {
 }
 
 pub fn find_main<'a>(doc: &'a Html) -> Option<ElementRef<'a>> {
-    let body = doc.select(&scraper::Selector::parse("body").ok()?).next()?;
+    static BODY_SEL: std::sync::LazyLock<scraper::Selector> =
+        std::sync::LazyLock::new(|| scraper::Selector::parse("body").expect("static selector"));
+    let body = doc.select(&BODY_SEL).next()?;
     let (body_stats, best) = walk(body, 0);
     if crate::config::cfg().debug.extract {
         crate::diag!(

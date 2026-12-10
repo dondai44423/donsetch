@@ -805,13 +805,14 @@ fn bypass_http_client(endpoint: &str) -> Result<reqwest::Client, BypassFail> {
         .no_deflate()
         .no_brotli();
     if let Some(ref p) = proxy_url {
-        let rp = reqwest::Proxy::all(p)
-            .map_err(|e| BypassFail::Internal(format!("bypass proxy init failed ({e})")))?;
+        let rp = reqwest::Proxy::all(p).map_err(|e| {
+            BypassFail::Internal(format!("bypass proxy init failed ({})", e.without_url()))
+        })?;
         builder = builder.proxy(rp);
     }
-    let client = builder
-        .build()
-        .map_err(|e| BypassFail::Internal(format!("bypass client init failed ({e})")))?;
+    let client = builder.build().map_err(|e| {
+        BypassFail::Internal(format!("bypass client init failed ({})", e.without_url()))
+    })?;
     let mut map = cache.lock().unwrap_or_else(|p| p.into_inner());
     if map.len() > 16 {
         map.clear();

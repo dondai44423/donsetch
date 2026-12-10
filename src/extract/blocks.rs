@@ -101,7 +101,31 @@ impl Block {
     }
 
     pub fn chars(&self) -> usize {
-        self.text().len()
+        let body_len = match self {
+            Block::Heading { text, .. } => text.len(),
+            Block::Para { md, .. } | Block::Quote { md, .. } => md.len(),
+            Block::List { items, .. } => {
+                items.iter().map(String::len).sum::<usize>() + items.len().saturating_sub(1)
+            }
+            Block::Table { headers, rows, .. } => {
+                let mut len = headers.iter().map(String::len).sum::<usize>()
+                    + headers.len().saturating_sub(1);
+                for r in rows {
+                    len += 1 + r.iter().map(String::len).sum::<usize>() + r.len().saturating_sub(1);
+                }
+                len
+            }
+            Block::Code { code, .. } => code.len(),
+            Block::Media { alt, .. } => alt.len(),
+        };
+        let path = self.path();
+        if path.is_empty() {
+            body_len
+        } else {
+            let path_len =
+                path.iter().map(String::len).sum::<usize>() + path.len().saturating_sub(1);
+            path_len + 1 + body_len
+        }
     }
 }
 
@@ -309,6 +333,7 @@ fn walk<'a>(
                     out,
                 );
             }
+            collect_inline_media(el, base, headings, out);
         }
         // A tabbed layout keeps each tab's whole content in a `<ul>` of
         // `<li role="tabpanel">`, and an accordion keeps each section's in an
@@ -339,6 +364,7 @@ fn walk<'a>(
                     out,
                 );
             }
+            collect_inline_media(el, base, headings, out);
         }
         "table" if is_link_farm_table(el, base, opts) => {}
         "table" => {
@@ -371,6 +397,7 @@ fn walk<'a>(
                 }
             } else if let Some(t) = table_block(el, headings, base, opts) {
                 push_block(t, out);
+                collect_inline_media(el, base, headings, out);
             }
         }
         "math" => {
@@ -436,6 +463,7 @@ fn walk<'a>(
                     out,
                 );
             }
+            collect_inline_media(el, base, headings, out);
         }
         "summary" => {
             // <summary> is the clickable label of a <details>
@@ -475,6 +503,7 @@ fn walk<'a>(
                     out,
                 );
             }
+            collect_inline_media(el, base, headings, out);
         }
         // Media blocks are ALWAYS segmented (cheap) : the render
         // layer drops them unless include_media. On-demand image
@@ -525,7 +554,12 @@ fn walk<'a>(
                     // kicker or timestamp printed above it.
                     heading_only: has_heading(el),
                 });
+            let target_url = target.as_ref().map(|c| c.url.clone());
             let outer = std::mem::replace(card, target.or_else(|| card.clone()));
+            let before_non_media = out
+                .iter()
+                .filter(|b| !matches!(b, Block::Media { .. }))
+                .count();
             for child in el.children() {
                 let Some(child_el) = ElementRef::wrap(child) else {
                     continue;
@@ -534,6 +568,31 @@ fn walk<'a>(
                     continue;
                 }
                 walk(child_el, base, opts, headings, out, depth + 1, card);
+            }
+            let after_non_media = out
+                .iter()
+                .filter(|b| !matches!(b, Block::Media { .. }))
+                .count();
+            // A block-wrapping anchor whose children contained only images
+            // (e.g. `<a><div><img alt="…"></div></a>`) emitted no text block
+            // to claim `card`: preserve the link from the image's label (#507).
+            if after_non_media == before_non_media
+                && let Some(url) = target_url
+                && let Some(label) = inline::image_only_link_label(el, base, opts)
+            {
+                let md = if label != url {
+                    format!("[{label}]({url})")
+                } else {
+                    label
+                };
+                push_block(
+                    Block::Para {
+                        md,
+                        link_density: 1.0,
+                        path: current_path(headings),
+                    },
+                    out,
+                );
             }
             // An unclaimed card link ends with its card.
             *card = outer;
@@ -1345,6 +1404,91 @@ fn table_block(
     })
 }
 
+/// Pick the best real image URL from an `<img>` element, skipping inline
+/// `data:` / `blob:` / `about:` lazy-load placeholders on `src` so real
+/// `data-src` / `data-lazy-src` / `data-original` URLs survive.
+fn best_img_src<'a>(img: ElementRef<'a>) -> Option<&'a str> {
+    let usable = |v: &str| {
+        let s = v.trim();
+        !s.is_empty()
+            && !s.starts_with("data:")
+            && !s.starts_with("blob:")
+            && !s.starts_with("about:")
+    };
+    ["src", "data-src", "data-lazy-src", "data-original"]
+        .iter()
+        .find_map(|attr| img.value().attr(attr).map(str::trim).filter(|v| usable(v)))
+}
+
+/// Record non-icon `<img>` descendants of a block that `walk` consumes without
+/// recursing (`<p>`, `<ul>/<ol>`, `<table>`, `<blockquote>`, `<dl>`) so
+/// `ex.images` and `image_text` OCR still see content images inside lists and
+/// paragraphs (issue #507). Capped at 12 total media blocks per page (matching
+/// `ex.images`) and deduplicated by resolved `src`.
+fn collect_inline_media(
+    el: ElementRef<'_>,
+    base: &str,
+    headings: &[(u8, String)],
+    out: &mut Vec<Block>,
+) {
+    const MAX_PAGE_MEDIA: usize = 12;
+    let mut media_count = out
+        .iter()
+        .filter(|b| matches!(b, Block::Media { .. }))
+        .count();
+    if media_count >= MAX_PAGE_MEDIA {
+        return;
+    }
+    let mut stack: Vec<ElementRef<'_>> = el.children().filter_map(ElementRef::wrap).collect();
+    stack.reverse();
+    while let Some(node) = stack.pop() {
+        if media_count >= MAX_PAGE_MEDIA {
+            break;
+        }
+        if crate::extract::junk::skip(node) {
+            continue;
+        }
+        if node.value().name() == "img" {
+            let Some(src) = best_img_src(node) else {
+                continue;
+            };
+            let small = ["width", "height"].iter().any(|a| {
+                node.value()
+                    .attr(a)
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .is_some_and(|n| n < 40)
+            });
+            if small {
+                continue;
+            }
+            let Some(abs) = inline::absolutize(base, src) else {
+                continue;
+            };
+            let already = out
+                .iter()
+                .any(|b| matches!(b, Block::Media { src: s, .. } if s == &abs));
+            if already {
+                continue;
+            }
+            let alt = node
+                .value()
+                .attr("alt")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            out.push(Block::Media {
+                alt,
+                src: abs,
+                path: current_path(headings),
+            });
+            media_count += 1;
+            continue;
+        }
+        let at = stack.len();
+        stack.extend(node.children().filter_map(ElementRef::wrap));
+        stack[at..].reverse();
+    }
+}
+
 fn media_block(el: ElementRef<'_>, base: &str, headings: &[(u8, String)], out: &mut Vec<Block>) {
     static IMG_SEL: std::sync::LazyLock<scraper::Selector> =
         std::sync::LazyLock::new(|| scraper::Selector::parse("img").unwrap());
@@ -1366,11 +1510,9 @@ fn media_block(el: ElementRef<'_>, base: &str, headings: &[(u8, String)], out: &
         el.select(&IMG_SEL).collect()
     };
     for img in imgs.into_iter().take(3) {
-        let src = img
-            .value()
-            .attr("src")
-            .or_else(|| img.value().attr("data-src"));
-        let Some(src) = src else { continue };
+        let Some(src) = best_img_src(img) else {
+            continue;
+        };
         // Skip icons/spacers.
         let small = ["width", "height"].iter().any(|a| {
             img.value()

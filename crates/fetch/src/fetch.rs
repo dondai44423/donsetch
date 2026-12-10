@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// Result of an isolated plain-HTTP cookie proof (never mutates shared state).
 #[derive(Clone, Debug)]
@@ -892,14 +892,27 @@ impl Worker {
         } else {
             WireGuardKey::PublicOnly
         };
-        self.guard = Some(crate::envelope::Guard::with_policy(
+        let guard = crate::envelope::Guard::with_policy(
             crate::envelope::Limits::default(),
             if allow_private { &host } else { "" },
             allow_private,
-        ));
+        );
+        // Validate literal IPs, localhost, credentials, and unsafe ports up front
+        // and on every redirect hop (`wreq` bypasses `GuardedResolver` for literal IPs).
+        if guard.check_url(url).is_err() {
+            return empty;
+        }
+        let hop_guard_ref = Arc::clone(&guard);
+        self.guard = Some(guard);
         self.policy = crate::http::Policy {
             follow: true,
             request_max: timeout,
+            hop: Some(Arc::new(move |_from, next| {
+                match hop_guard_ref.check_url(next) {
+                    Ok(_) => crate::http::Hop::Follow,
+                    Err(reason) => crate::http::Hop::Deny(reason),
+                }
+            })),
             hop_cookies: self.cookie_lookup(identity.name),
             ..crate::http::Policy::default()
         };
@@ -1208,6 +1221,9 @@ impl Worker {
         // the encounter. This is the shape of most JS challenge gates (a
         // proof of work writes a cookie, then reloads); without it the lane
         // can only ever see the waiting page.
+        let gate_host = response_host(&response.url, host);
+        let mut lane_url = response.url.clone();
+        let mut lane_host = gate_host.clone();
         let mut reload_note: Option<String> = None;
         if std::env::var("V5_ENGINE_LOG").is_ok() {
             eprintln!(
@@ -1228,50 +1244,33 @@ impl Worker {
         {
             let budget = options.deadline.saturating_sub(started.elapsed());
             if budget.as_millis() >= 800 {
-                // A reload carries the whole jar a browser would: the cookies
-                // the document's own headers set, the caller's cookies, and the
-                // ones the program wrote while it ran. Sending only the last
-                // group dropped the session cookies the app then needed.
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|elapsed| elapsed.as_secs() as i64)
-                    .unwrap_or(0);
-                let mut jar: Vec<(String, String)> = Vec::new();
-                if let Some(header) = cookie.as_deref() {
-                    for pair in header.split(';') {
-                        if let Some((name, value)) = pair.trim().split_once('=') {
-                            let name = name.trim();
-                            if !name.is_empty() {
-                                jar.retain(|(key, _)| key != name);
-                                jar.push((name.to_string(), value.trim().to_string()));
-                            }
-                        }
-                    }
-                }
-                for set in &response.cookies {
-                    if set.expires_unix.is_some_and(|expires| expires <= now) {
-                        continue;
-                    }
-                    jar.retain(|(key, _)| key != &set.name);
-                    jar.push((set.name.clone(), set.value.clone()));
-                }
-                for stored in &lane.cookies {
-                    jar.retain(|(key, _)| key != &stored.name);
-                    jar.push((stored.name.clone(), stored.value.clone()));
-                }
-                let reload_cookie = jar
-                    .iter()
-                    .map(|(name, value)| format!("{name}={value}"))
-                    .collect::<Vec<_>>()
-                    .join("; ");
+                // Persist the gate document's cookies and the JS gate's minted
+                // cookies under the gate's own host (`response.url`) BEFORE the
+                // reload hop, so:
+                // 1) `cookie_header_for` enforces Secure, Path, Domain, and
+                //    expiration for the reload request;
+                // 2) if the reload redirects to another host/site, site A's
+                //    cookies are never misfiled under site B (GHSA-5v3c-67g8-pmr9).
+                let resp_cookies: Vec<StoredCookie> = response.cookies.iter().map(stored).collect();
+                self.state
+                    .store_cookies(&gate_host, identity.name, resp_cookies);
+                self.state
+                    .store_cookies(&gate_host, identity.name, lane.cookies.clone());
+                let reload_cookie = self.state.cookie_header_for(&response.url, identity.name);
                 if std::env::var("V5_ENGINE_LOG").is_ok() {
-                    eprintln!("[engine] reload cookies: {} in the jar", jar.len());
+                    eprintln!(
+                        "[engine] reload cookies: {} in the jar",
+                        reload_cookie
+                            .as_deref()
+                            .map(|h| h.split(';').count())
+                            .unwrap_or(0)
+                    );
                 }
                 let reloaded = match self.wire(identity) {
                     Ok(wire) => wire
                         .get_arriving(
                             &response.url,
-                            Some(&reload_cookie),
+                            reload_cookie.as_deref(),
                             identity,
                             budget,
                             &response.url,
@@ -1287,21 +1286,18 @@ impl Worker {
                             reloaded.body.len()
                         );
                     }
-                    // Persist the document's cookies, the JS gate's minted
-                    // cookies, and any cookies set by the reload response
-                    // before replacing `lane = second;`, so subsequent visits
-                    // reuse the clearance instead of re-booting V8.
-                    let cookie_host = response_host(&reloaded.url, host);
-                    let resp_cookies: Vec<StoredCookie> =
-                        response.cookies.iter().map(stored).collect();
-                    self.state
-                        .store_cookies(&cookie_host, identity.name, resp_cookies);
-                    self.state
-                        .store_cookies(&cookie_host, identity.name, lane.cookies.clone());
+                    // Store only the reload response's own Set-Cookies under
+                    // the reload's final host; the gate's cookies stay scoped
+                    // to `gate_host` above.
+                    let reload_host = response_host(&reloaded.url, &gate_host);
                     let reload_cookies: Vec<StoredCookie> =
                         reloaded.cookies.iter().map(stored).collect();
                     self.state
-                        .store_cookies(&cookie_host, identity.name, reload_cookies);
+                        .store_cookies(&reload_host, identity.name, reload_cookies);
+                    // Look up the cookie jar for the reload's actual final URL
+                    // so a cross-host redirect never hands site A's cookies
+                    // into site B's V8 document.
+                    let second_cookie = self.state.cookie_header_for(&reloaded.url, identity.name);
                     // The reloaded answer is the real document, not the gate:
                     // a heavy app needs longer to settle than the lane's own
                     // 5 s, and the encounter has the time once the challenge
@@ -1319,7 +1315,7 @@ impl Worker {
                             &reloaded.url,
                             &reloaded.body,
                             identity,
-                            Some(&reload_cookie),
+                            second_cookie.as_deref(),
                             self.proxy.as_deref(),
                             200,
                             options.allow_private,
@@ -1337,6 +1333,8 @@ impl Worker {
                                     reloaded.status,
                                     reloaded.body.len()
                                 ));
+                                lane_url = reloaded.url.clone();
+                                lane_host = reload_host;
                                 lane = second;
                             }
                             Err(error) => {
@@ -1360,9 +1358,10 @@ impl Worker {
                 );
             }
         }
-        // What the program stored is the identity's own state, bound to it.
+        // What the program stored is the identity's own state, bound to the
+        // host of the document that actually ran in the lane.
         self.state
-            .store_cookies(host, identity.name, lane.cookies.clone());
+            .store_cookies(&lane_host, identity.name, lane.cookies.clone());
         // Verify what the page's own JS rendered first. Only invoke Dual-Plane
         // Fusion when the rendered DOM itself failed the content contract or is
         // still thin (< 600 chars, e.g. Canvas/SVG graphs or collapsed OpenAPI);
@@ -1371,7 +1370,7 @@ impl Worker {
             200,
             &[],
             &lane.document,
-            &response.url,
+            &lane_url,
             contract,
             generic,
         );
@@ -1379,7 +1378,7 @@ impl Worker {
             if !has_custom_predicates && (!dom_content.passed || dom_content.text_chars < 600) {
                 match crate::synthesize::fuse_dom_and_transcript(
                     &lane.document,
-                    &response.url,
+                    &lane_url,
                     &lane.transcript,
                 ) {
                     Some(fused) => {
@@ -1387,7 +1386,7 @@ impl Worker {
                             200,
                             &[],
                             &fused.html,
-                            &response.url,
+                            &lane_url,
                             contract,
                             generic,
                         );
@@ -1454,7 +1453,7 @@ impl Worker {
         } else {
             &lane.document
         };
-        let mined = crate::mine::mine(mine_target, &response.url, identity.name, &lane.transcript);
+        let mined = crate::mine::mine(mine_target, &lane_url, identity.name, &lane.transcript);
         let mined_note = mined.as_ref().map(|contract| {
             format!(
                 "mined replay contract ({:?}): {} ({} response, shape {}), at least {} items",
@@ -1478,7 +1477,7 @@ impl Worker {
         // that produced it, through the same capture the network path uses.
         self.captured = Some(Captured {
             identity: identity.name,
-            final_url: response.url.clone(),
+            final_url: lane_url.clone(),
             status: 200,
             headers: html_headers.clone(),
             bytes: produced_document.clone().into_bytes(),
@@ -1508,6 +1507,7 @@ impl Worker {
                 capture: options.capture_body,
             },
         );
+        outcome.final_url = lane_url;
         outcome.title = content.title;
         outcome.text_chars = content.text_chars;
         outcome.transport = "program".to_string();
@@ -2122,9 +2122,15 @@ impl Worker {
         };
         match wire.get_arriving(&next, cookie.as_deref(), identity, remaining, &referer) {
             Ok(mut followed) if (200..300).contains(&followed.status) => {
-                let mut cookies = response.cookies;
-                cookies.append(&mut followed.cookies);
-                followed.cookies = cookies;
+                // `response.cookies` were already stored under `page_host` above.
+                // Only fold them into `followed.cookies` when `followed` stayed
+                // on the same host; otherwise the caller's post-response store
+                // would misfile `page_host`'s cookies under the redirect host.
+                if response_host(&followed.url, &page_host) == page_host {
+                    let mut cookies = response.cookies;
+                    cookies.append(&mut followed.cookies);
+                    followed.cookies = cookies;
+                }
                 followed.elapsed_ms += response.elapsed_ms;
                 followed
             }
@@ -2191,8 +2197,9 @@ impl Worker {
                         &response.url,
                     )
                     .ok()?;
+                let served_host = response_host(&served.url, &page_host);
                 self.state.store_cookies(
-                    &page_host,
+                    &served_host,
                     identity.name,
                     served.cookies.iter().map(stored).collect(),
                 );
@@ -2215,8 +2222,9 @@ impl Worker {
             .ok()?
             .get(&answer_url, cookie.as_deref(), identity, remaining())
             .ok()?;
+        let answered_host = response_host(&answered.url, &page_host);
         self.state.store_cookies(
-            &page_host,
+            &answered_host,
             identity.name,
             answered.cookies.iter().map(stored).collect(),
         );
@@ -2355,8 +2363,9 @@ impl Worker {
                 },
             )
             .ok()?;
+        let answered_host = response_host(&answered.url, &page_host);
         self.state.store_cookies(
-            &page_host,
+            &answered_host,
             identity.name,
             answered.cookies.iter().map(stored).collect(),
         );
@@ -2666,7 +2675,9 @@ impl Worker {
                         if let Ok(prime) = wire.get(&origin, None, identity, remaining / 2) {
                             let cookies: Vec<StoredCookie> =
                                 prime.cookies.iter().map(stored).collect();
-                            self.state.store_cookies(&host, identity.name, cookies);
+                            let prime_host = response_host(&prime.url, &host);
+                            self.state
+                                .store_cookies(&prime_host, identity.name, cookies);
                             self.state.mark_seen(&host);
                             self.save_state();
                         }
@@ -2900,7 +2911,9 @@ impl Worker {
             {
                 if self.persist && !stateless_redirect {
                     let cookies: Vec<StoredCookie> = response.cookies.iter().map(stored).collect();
-                    self.state.store_cookies(&host, identity.name, cookies);
+                    let cookie_host = response_host(&response.url, &host);
+                    self.state
+                        .store_cookies(&cookie_host, identity.name, cookies);
                     self.save_state();
                 }
                 attempts.push(Attempt {
@@ -3234,8 +3247,9 @@ impl Worker {
                         handoff_taken = true;
                         // The answer's own cookies (`ak_bmsc`) ride the hand-off,
                         // as they would in a browser, persisted or not.
+                        let cookie_host = response_host(&response.url, &host);
                         self.state
-                            .store_cookies(&host, identity.name, cookies.clone());
+                            .store_cookies(&cookie_host, identity.name, cookies.clone());
                         self.nap(wait);
                         let timeout = options.deadline.saturating_sub(started.elapsed());
                         // One request to the handoff URL, same identity, same jar.
@@ -3589,7 +3603,12 @@ impl Worker {
                         });
                     }
                     if gate.is_ok() && is_program_page(program_vendor, &engine_body) {
-                        let cookie = self.state.cookie_header_for(url, engine_identity.name);
+                        // Look up cookies for the challenge document's actual URL
+                        // (which may have redirected), never the initial URL.
+                        let cookie = self
+                            .state
+                            .cookie_header_for(&engine_url, engine_identity.name);
+                        let mint_host = response_host(&engine_url, &host);
                         let mut failure_reason: Option<String> = None;
                         // The mint spends what the encounter has left, never more
                         // (the same rule the content lane follows): the engine's
@@ -3765,9 +3784,9 @@ impl Worker {
                                         });
                                         if verdict2.class == Class::Content {
                                             let now = crate::state::now_unix();
-                                            self.state.mint_succeeded(&host);
+                                            self.state.mint_succeeded(&mint_host);
                                             self.state.credential_verdict(
-                                                &host,
+                                                &mint_host,
                                                 engine_identity.name,
                                                 true,
                                                 now,
@@ -3779,8 +3798,10 @@ impl Worker {
                                             // request.
                                             let spent: Vec<StoredCookie> =
                                                 retry.cookies.iter().map(stored).collect();
+                                            let retry_cookie_host =
+                                                response_host(&retry.url, &host);
                                             self.state.store_cookies(
-                                                &host,
+                                                &retry_cookie_host,
                                                 engine_identity.name,
                                                 spent,
                                             );
@@ -3859,7 +3880,7 @@ impl Worker {
                         let reason = failure_reason
                             .unwrap_or_else(|| "the mint produced no request to spend".to_string());
                         self.state.mint_failed(
-                            &host,
+                            &mint_host,
                             engine_identity.name,
                             &reason,
                             crate::state::now_unix(),

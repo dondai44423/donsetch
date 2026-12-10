@@ -852,8 +852,14 @@ impl State {
         let host = host.to_ascii_lowercase();
         let now = now_unix();
         for mut cookie in cookies {
-            let (bucket, normalized_domain) =
-                cookie_storage_target(&host, cookie.domain.as_deref());
+            if !cookie_prefix_valid(&cookie) {
+                continue;
+            }
+            let Some((bucket, normalized_domain)) =
+                cookie_storage_target(&host, cookie.domain.as_deref())
+            else {
+                continue;
+            };
             cookie.domain = normalized_domain;
             let per_identity = Arc::make_mut(self.cookies.entry(bucket.clone()).or_default())
                 .entry(identity.to_string())
@@ -1129,24 +1135,68 @@ fn parent_domains_same_site(host: &str) -> Vec<String> {
     out
 }
 
+/// RFC 6265bis §5.4 cookie name prefixes:
+/// - `__Secure-`: must carry `Secure`.
+/// - `__Host-`: must carry `Secure`, no `Domain` attribute, and `Path=/`.
+pub(crate) fn cookie_prefix_valid_parts(
+    name: &str,
+    secure: bool,
+    domain: Option<&str>,
+    path: Option<&str>,
+) -> bool {
+    if name.len() >= 9 && name[..9].eq_ignore_ascii_case("__secure-") && !secure {
+        return false;
+    }
+    if name.len() >= 7 && name[..7].eq_ignore_ascii_case("__host-") {
+        let has_domain = domain.map(str::trim).is_some_and(|s| !s.is_empty());
+        if !secure || has_domain || path != Some("/") {
+            return false;
+        }
+    }
+    true
+}
+
+fn cookie_prefix_valid(cookie: &StoredCookie) -> bool {
+    cookie_prefix_valid_parts(
+        &cookie.name,
+        cookie.secure,
+        cookie.domain.as_deref(),
+        cookie.path.as_deref(),
+    )
+}
+
 /// Validate a cookie's `Domain` attribute against the setting `host` (RFC 6265
-/// §5.1.3 + eTLD+1 boundary). Returns `(storage_bucket, normalized_domain)`.
-fn cookie_storage_target(host: &str, domain: Option<&str>) -> (String, Option<String>) {
+/// §5.1.3, §5.3 steps 5–6, + eTLD+1 boundary).
+///
+/// Returns `Some((storage_bucket, normalized_domain))` when valid, or `None`
+/// when an explicit `Domain` does not domain-match `host`, crosses the site
+/// boundary, or names a public suffix — rejecting the cookie instead of
+/// misfiling it as a host-only cookie under the wrong host.
+pub(crate) fn cookie_storage_target(
+    host: &str,
+    domain: Option<&str>,
+) -> Option<(String, Option<String>)> {
+    let host_lc = host.to_ascii_lowercase();
     let Some(raw) = domain.map(str::trim).filter(|s| !s.is_empty()) else {
-        return (host.to_string(), None);
+        return Some((host_lc, None));
     };
-    if host.parse::<std::net::IpAddr>().is_ok() || host.starts_with('[') {
-        return (host.to_string(), None);
-    }
     let norm = raw.trim_start_matches('.').to_ascii_lowercase();
+    if host_lc.parse::<std::net::IpAddr>().is_ok() || host_lc.starts_with('[') {
+        let bare_host = host_lc.trim_matches(['[', ']']);
+        let bare_norm = norm.trim_matches(['[', ']']);
+        return (bare_norm == bare_host).then_some((host_lc, None));
+    }
     if norm.is_empty() || !norm.contains('.') {
-        return (host.to_string(), None);
+        return None;
     }
-    let host_covers = host == norm || host.ends_with(&format!(".{norm}"));
-    if !host_covers || site_of(&norm) != site_of(host) {
-        return (host.to_string(), None);
+    // RFC 6265 §5.3 step 5: reject cookies scoped to a public suffix itself
+    // (e.g. `Domain=.co.uk`, `Domain=.github.io`, `Domain=.pages.dev`).
+    psl::domain_str(&norm)?;
+    let host_covers = host_lc == norm || host_lc.ends_with(&format!(".{norm}"));
+    if !host_covers || site_of(&norm) != site_of(&host_lc) {
+        return None;
     }
-    (norm.clone(), Some(format!(".{norm}")))
+    Some((norm.clone(), Some(format!(".{norm}"))))
 }
 
 /// True when a cookie stored under `stored_host` with `cookie_domain` may be
@@ -1160,40 +1210,24 @@ fn cookie_domain_matches(
         return stored_host == request_host;
     };
     let norm = raw.trim_start_matches('.').to_ascii_lowercase();
-    if norm.is_empty() || !norm.contains('.') || site_of(&norm) != site_of(request_host) {
+    if norm.is_empty()
+        || !norm.contains('.')
+        || psl::domain_str(&norm).is_none()
+        || site_of(&norm) != site_of(request_host)
+    {
         return false;
     }
     request_host == norm || request_host.ends_with(&format!(".{norm}"))
 }
 
-/// The site a host belongs to, for ordering priors only: its last two labels,
-/// or three under a two-letter country code whose second level is a short
-/// generic one (`bbc.co.uk`, `abc.net.au`). An IP address is its own site.
+/// Registrable site (eTLD+1) of `host` using the Public Suffix List so shared
+/// hosting suffixes (`github.io`, `pages.dev`, `vercel.app`, `co.uk`, `me.uk`,
+/// etc.) stay isolated across tenants. An IP address is its own site.
 pub(crate) fn site_of(host: &str) -> &str {
     if host.parse::<std::net::IpAddr>().is_ok() || host.starts_with('[') {
         return host;
     }
-    let labels: Vec<&str> = host.split('.').collect();
-    let keep = match labels.as_slice() {
-        [.., second, tld]
-            if tld.len() == 2
-                && matches!(
-                    *second,
-                    "co" | "com" | "net" | "org" | "ac" | "gov" | "edu" | "ne" | "or" | "go"
-                ) =>
-        {
-            3
-        }
-        _ => 2,
-    };
-    if labels.len() <= keep {
-        return host;
-    }
-    let skip: usize = labels[..labels.len() - keep]
-        .iter()
-        .map(|label| label.len() + 1)
-        .sum();
-    &host[skip..]
+    psl::domain_str(host).unwrap_or(host)
 }
 
 /// RFC 6265 §5.1.4: a cookie path covers the request path when they are equal,
@@ -1823,7 +1857,8 @@ mod tests {
         assert_eq!(site_of("www.example.com"), "example.com");
         assert_eq!(site_of("example.com"), "example.com");
         assert_eq!(site_of("news.bbc.co.uk"), "bbc.co.uk");
-        assert_eq!(site_of("a.b.github.io"), "github.io");
+        assert_eq!(site_of("a.b.example.org"), "example.org");
+        assert_eq!(site_of("a.b.github.io"), "b.github.io");
         assert_eq!(site_of("10.0.0.1"), "10.0.0.1");
         assert_eq!(site_of("localhost"), "localhost");
         let mut state = State::default();
@@ -2039,7 +2074,8 @@ mod tests {
         assert!(apex_hdr.contains("apex_only=2"), "{apex_hdr}");
         assert!(!apex_hdr.contains("www_only"), "{apex_hdr}");
 
-        // Forged public-suffix (.co.uk) and cross-site (.other.com) cookies stay host-only.
+        // Forged public-suffix (.co.uk, .github.io) and cross-site (.other.com)
+        // cookies are rejected outright per RFC 6265 §5.3 steps 5-6.
         state.store_cookies(
             "bbc.co.uk",
             "chrome-local",
@@ -2050,6 +2086,19 @@ mod tests {
                 path: Some("/".into()),
                 expires_unix: None,
                 secure: false,
+                http_only: false,
+            }],
+        );
+        state.store_cookies(
+            "attacker.github.io",
+            "chrome-local",
+            vec![StoredCookie {
+                name: "gh_psl".into(),
+                value: "evil".into(),
+                domain: Some(".github.io".into()),
+                path: Some("/".into()),
+                expires_unix: None,
+                secure: true,
                 http_only: false,
             }],
         );
@@ -2071,9 +2120,86 @@ mod tests {
             None
         );
         assert_eq!(
+            state.cookie_header_for("https://bbc.co.uk/", "chrome-local"),
+            None
+        );
+        assert_eq!(
+            state.cookie_header_for("https://victim.github.io/", "chrome-local"),
+            None
+        );
+        assert_eq!(
+            state.cookie_header_for("https://attacker.github.io/", "chrome-local"),
+            None
+        );
+        assert_eq!(
             state.cookie_header_for("https://other.com/", "chrome-local"),
             None
         );
+        assert!(!state
+            .cookie_header_for("https://www.reuters.com/", "chrome-local")
+            .unwrap_or_default()
+            .contains("cross_bad"));
+
+        // RFC 6265bis __Secure- and __Host- prefix enforcement.
+        state.store_cookies(
+            "prefix.test",
+            "chrome-local",
+            vec![
+                StoredCookie {
+                    name: "__Secure-bad".into(),
+                    value: "1".into(),
+                    domain: None,
+                    path: Some("/".into()),
+                    expires_unix: None,
+                    secure: false,
+                    http_only: false,
+                },
+                StoredCookie {
+                    name: "__Secure-good".into(),
+                    value: "2".into(),
+                    domain: None,
+                    path: Some("/".into()),
+                    expires_unix: None,
+                    secure: true,
+                    http_only: false,
+                },
+                StoredCookie {
+                    name: "__Host-bad-domain".into(),
+                    value: "3".into(),
+                    domain: Some(".prefix.test".into()),
+                    path: Some("/".into()),
+                    expires_unix: None,
+                    secure: true,
+                    http_only: false,
+                },
+                StoredCookie {
+                    name: "__Host-bad-path".into(),
+                    value: "4".into(),
+                    domain: None,
+                    path: Some("/sub".into()),
+                    expires_unix: None,
+                    secure: true,
+                    http_only: false,
+                },
+                StoredCookie {
+                    name: "__Host-good".into(),
+                    value: "5".into(),
+                    domain: None,
+                    path: Some("/".into()),
+                    expires_unix: None,
+                    secure: true,
+                    http_only: false,
+                },
+            ],
+        );
+        let prefix_hdr = state
+            .cookie_header_for("https://prefix.test/sub", "chrome-local")
+            .expect("valid prefixed cookies stored");
+        assert!(prefix_hdr.contains("__Secure-good=2"), "{prefix_hdr}");
+        assert!(prefix_hdr.contains("__Host-good=5"), "{prefix_hdr}");
+        assert!(!prefix_hdr.contains("__Secure-bad"), "{prefix_hdr}");
+        assert!(!prefix_hdr.contains("__Host-bad-domain"), "{prefix_hdr}");
+        assert!(!prefix_hdr.contains("__Host-bad-path"), "{prefix_hdr}");
 
         // Resetting www.reuters.com clears both host-only and covering .reuters.com cookies.
         assert!(state.forget_all_cookies_for_host("www.reuters.com") >= 1);

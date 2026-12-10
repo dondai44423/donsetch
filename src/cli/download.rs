@@ -161,11 +161,12 @@ fn client_for(route: &Route, policy: &Policy) -> Result<reqwest::Client, String>
         .pool_max_idle_per_host(PARALLEL_CHUNKS + 2)
         .redirect(reqwest::redirect::Policy::limited(8));
     builder = match &route.proxy {
-        Some(url) => builder.proxy(reqwest::Proxy::all(url).map_err(|e| format!("proxy: {e}"))?),
+        Some(url) => builder
+            .proxy(reqwest::Proxy::all(url).map_err(|e| format!("proxy: {}", e.without_url()))?),
         None if route.from_environment => builder,
         None => builder.no_proxy(),
     };
-    builder.build().map_err(|e| e.to_string())
+    builder.build().map_err(|e| e.without_url().to_string())
 }
 
 /// When GitHub's release redirect points to `release-assets.githubusercontent.com`
@@ -213,11 +214,12 @@ fn no_redirect_client_for(route: &Route, policy: &Policy) -> Result<reqwest::Cli
         .tcp_nodelay(true)
         .redirect(reqwest::redirect::Policy::none());
     builder = match &route.proxy {
-        Some(url) => builder.proxy(reqwest::Proxy::all(url).map_err(|e| format!("proxy: {e}"))?),
+        Some(url) => builder
+            .proxy(reqwest::Proxy::all(url).map_err(|e| format!("proxy: {}", e.without_url()))?),
         None if route.from_environment => builder,
         None => builder.no_proxy(),
     };
-    builder.build().map_err(|e| e.to_string())
+    builder.build().map_err(|e| e.without_url().to_string())
 }
 
 /// Follow up to a few 3xx hops on `github.com` / `api.github.com` without ever

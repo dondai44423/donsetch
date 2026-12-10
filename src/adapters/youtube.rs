@@ -176,10 +176,14 @@ fn http_client(proxy: Option<&Proxy>) -> Result<HttpClient, String> {
         if proxy.scheme == ProxyScheme::Socks5 {
             return Err("socks5 proxy not supported by reqwest youtube client".into());
         }
-        builder = builder
-            .proxy(reqwest::Proxy::all(proxy.wire_url()).map_err(|e| format!("proxy: {e}"))?);
+        builder = builder.proxy(
+            reqwest::Proxy::all(proxy.wire_url())
+                .map_err(|e| format!("proxy: {}", e.without_url()))?,
+        );
     }
-    let built = builder.build().map_err(|e| format!("http client: {e}"))?;
+    let built = builder
+        .build()
+        .map_err(|e| format!("http client: {}", e.without_url()))?;
     let mut map = HTTP_CLIENTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

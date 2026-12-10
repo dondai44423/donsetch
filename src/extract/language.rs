@@ -207,14 +207,16 @@ pub fn detect(doc: &Html) -> LanguageInfo {
 /// Element-level `lang` on the primary content container (`main`, `article`,
 /// `body`, or first `div[dir='rtl'][lang]`) when it overrides a generic wrapper.
 fn content_lang(doc: &Html) -> Option<String> {
-    for selector in &[
-        "main[lang]",
-        "article[lang]",
-        "body[lang]",
-        "div[dir='rtl'][lang]",
-    ] {
-        if let Ok(sel) = scraper::Selector::parse(selector)
-            && let Some(el) = doc.select(&sel).next()
+    static SELS: std::sync::LazyLock<[scraper::Selector; 4]> = std::sync::LazyLock::new(|| {
+        [
+            scraper::Selector::parse("main[lang]").expect("static selector"),
+            scraper::Selector::parse("article[lang]").expect("static selector"),
+            scraper::Selector::parse("body[lang]").expect("static selector"),
+            scraper::Selector::parse("div[dir='rtl'][lang]").expect("static selector"),
+        ]
+    });
+    for sel in &*SELS {
+        if let Some(el) = doc.select(sel).next()
             && let Some(lang) = el.value().attr("lang")
         {
             let code = normalize_lang(lang);
@@ -227,8 +229,10 @@ fn content_lang(doc: &Html) -> Option<String> {
 }
 
 fn html_lang(doc: &Html) -> Option<String> {
-    let sel = scraper::Selector::parse("html[lang]").ok()?;
-    let lang = doc.select(&sel).next()?.value().attr("lang")?;
+    static SEL: std::sync::LazyLock<scraper::Selector> = std::sync::LazyLock::new(|| {
+        scraper::Selector::parse("html[lang]").expect("static selector")
+    });
+    let lang = doc.select(&SEL).next()?.value().attr("lang")?;
     let code = normalize_lang(lang);
     if code.is_empty() || code == "und" {
         return None;
@@ -237,13 +241,17 @@ fn html_lang(doc: &Html) -> Option<String> {
 }
 
 fn meta_content_language(doc: &Html) -> Option<String> {
-    for selector in &[
-        "meta[http-equiv='content-language']",
-        "meta[http-equiv='Content-Language']",
-        "meta[name='language']",
-    ] {
-        if let Ok(sel) = scraper::Selector::parse(selector)
-            && let Some(el) = doc.select(&sel).next()
+    static SELS: std::sync::LazyLock<[scraper::Selector; 3]> = std::sync::LazyLock::new(|| {
+        [
+            scraper::Selector::parse("meta[http-equiv='content-language']")
+                .expect("static selector"),
+            scraper::Selector::parse("meta[http-equiv='Content-Language']")
+                .expect("static selector"),
+            scraper::Selector::parse("meta[name='language']").expect("static selector"),
+        ]
+    });
+    for sel in &*SELS {
+        if let Some(el) = doc.select(sel).next()
             && let Some(content) = el.value().attr("content")
         {
             let code = normalize_lang(content);
@@ -256,18 +264,14 @@ fn meta_content_language(doc: &Html) -> Option<String> {
 }
 
 fn script_analysis(doc: &Html) -> LanguageInfo {
-    let body_sel = scraper::Selector::parse("body").ok();
-    let root: scraper::ElementRef<'_> = if let Some(sel) = &body_sel {
-        doc.select(sel).next().unwrap_or_else(|| {
-            doc.select(&scraper::Selector::parse("html").unwrap())
-                .next()
-                .unwrap()
-        })
-    } else {
-        doc.select(&scraper::Selector::parse("html").unwrap())
-            .next()
-            .unwrap()
-    };
+    static BODY_SEL: std::sync::LazyLock<scraper::Selector> =
+        std::sync::LazyLock::new(|| scraper::Selector::parse("body").expect("static selector"));
+    static HTML_SEL: std::sync::LazyLock<scraper::Selector> =
+        std::sync::LazyLock::new(|| scraper::Selector::parse("html").expect("static selector"));
+    let root: scraper::ElementRef<'_> = doc
+        .select(&BODY_SEL)
+        .next()
+        .unwrap_or_else(|| doc.select(&HTML_SEL).next().unwrap());
 
     // Walk once and skip non-content subtrees. Checking every text node's
     // ancestors would make deeply wrapped documents quadratic.

@@ -341,10 +341,13 @@ fn request_allowed(
     cors_enabled: bool,
     bound: &Bound,
 ) -> Result<(), &'static str> {
-    if let Some(origin) = headers.get("origin") {
+    for origin in headers.get_all("origin") {
         let origin = origin.to_str().unwrap_or("");
         let loopback_origin = origin
             .split_once("://")
+            .filter(|(scheme, _)| {
+                scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+            })
             .and_then(|(_, rest)| split_host_port(rest))
             .is_some_and(|(host, _)| is_loopback_name(host));
         if !cors_enabled && !loopback_origin {
@@ -353,14 +356,19 @@ fn request_allowed(
     }
     // A browser always sends Host and a rebound name needs one, so
     // only a Host that is present and foreign is refused.
-    if bound.loopback
-        && let Some(raw) = headers.get("host")
-    {
-        let Some((host, port)) = raw.to_str().ok().and_then(split_host_port) else {
-            return Err("host not allowed");
-        };
-        if !is_loopback_name(host) || port.is_some_and(|p| p != bound.port) {
-            return Err("host not allowed");
+    if bound.loopback {
+        let mut seen_host = false;
+        for raw in headers.get_all("host") {
+            if seen_host {
+                return Err("host not allowed");
+            }
+            seen_host = true;
+            let Some((host, port)) = raw.to_str().ok().and_then(split_host_port) else {
+                return Err("host not allowed");
+            };
+            if !is_loopback_name(host) || port.is_some_and(|p| p != bound.port) {
+                return Err("host not allowed");
+            }
         }
     }
     Ok(())

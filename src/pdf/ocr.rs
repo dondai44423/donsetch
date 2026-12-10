@@ -466,14 +466,14 @@ mod imp {
                 .map_err(|e| format!("model download proxy failed: {e}"))?
             {
                 let p = reqwest::Proxy::all(proxy.to_url())
-                    .map_err(|e| format!("model download proxy failed: {e}"))?;
+                    .map_err(|e| format!("model download proxy failed: {}", e.without_url()))?;
                 builder = builder.proxy(p);
             }
-            let client = builder.build().map_err(|e| e.to_string())?;
+            let client = builder.build().map_err(|e| e.without_url().to_string())?;
             let mut r = client
                 .get(&url)
                 .send()
-                .map_err(|e| format!("model download failed: {e}"))?;
+                .map_err(|e| format!("model download failed: {}", e.without_url()))?;
             if !r.status().is_success() {
                 return Err(format!("model download failed: HTTP {}", r.status()));
             }

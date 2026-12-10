@@ -32,7 +32,7 @@ pub const BLADEBRO_REPO: &str = "dondai44423/bladebro";
 
 /// Verified native Bladebro release bundled by CI and used as the fallback tag
 /// when `releases.atom` cannot be reached.
-pub const PINNED_TAG: &str = "v4.8.4";
+pub const PINNED_TAG: &str = "v4.9.1";
 
 /// Minimum cooldown after a failed background auto-install attempt so repeated
 /// fetches on an offline machine never stall trying GitHub over and over.
@@ -513,14 +513,18 @@ async fn fetch_text(
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::limited(8));
     builder = match &route.proxy {
-        Some(proxy_url) => {
-            builder.proxy(reqwest::Proxy::all(proxy_url).map_err(|e| format!("proxy: {e}"))?)
-        }
+        Some(proxy_url) => builder.proxy(
+            reqwest::Proxy::all(proxy_url).map_err(|e| format!("proxy: {}", e.without_url()))?,
+        ),
         None if route.from_environment => builder,
         None => builder.no_proxy(),
     };
-    let client = builder.build().map_err(|e| e.to_string())?;
-    let resp = client.get(url).send().await.map_err(|e| e.to_string())?;
+    let client = builder.build().map_err(|e| e.without_url().to_string())?;
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| e.without_url().to_string())?;
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status().as_u16()));
     }

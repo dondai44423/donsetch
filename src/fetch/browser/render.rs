@@ -288,15 +288,21 @@ pub fn cookie_step_cookies(
     }
     let envelope: Value = serde_json::from_str(text).ok()?;
     let body = envelope.get("text").and_then(Value::as_str)?;
+    // Search only after the `eval` step boundary so untrusted visible page text
+    // echoed by the earlier `see` step can never spoof a trailing `step N: `
+    // cookie line when the optional cookies step did not run.
+    let search_from = body
+        .rfind("js → result:")
+        .or_else(|| body.rfind("full payload:"))
+        .unwrap_or(0);
+    let tail = &body[search_from..];
     let marker = format!("step {step}: ");
-    // The step marker always opens a line; the earlier steps' output never
-    // contains a raw newline followed by it (the DOM line is JSON-escaped).
-    let start = if body.starts_with(&marker) {
+    let start = if tail.starts_with(&marker) {
         0
     } else {
-        body.rfind(&format!("\n{marker}"))? + 1
+        tail.rfind(&format!("\n{marker}"))? + 1
     };
-    Some(super::harvest::parse_cookies(&body[start + marker.len()..]))
+    Some(super::harvest::parse_cookies(&tail[start + marker.len()..]))
 }
 
 /// Whether a first-pass render landed on a transient challenge interstitial
@@ -358,8 +364,37 @@ pub fn should_reload_challenge_with_hint(
         )
 }
 
-/// Read a `bladebro run --json` result.
+/// Read a `bladebro run --json` result, confining any `full payload:` artifact
+/// reads and deletions to `lane_root` so untrusted page text echoed by `see`
+/// can never read or delete arbitrary local files.
+pub async fn read_in_lane(text: &str, lane_root: &std::path::Path) -> Result<Rendered, String> {
+    read_scoped(text, Some(lane_root)).await
+}
+
+/// Read a `bladebro run --json` result (unscoped helper for unit tests).
+#[cfg(test)]
 pub async fn read(text: &str) -> Result<Rendered, String> {
+    read_scoped(text, None).await
+}
+
+/// True when `path` is a non-symlink regular file residing inside `lane_root`.
+async fn is_confined_artifact(path: &std::path::Path, lane_root: &std::path::Path) -> bool {
+    let Ok(meta) = tokio::fs::symlink_metadata(path).await else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return false;
+    }
+    let Ok(canon_root) = tokio::fs::canonicalize(lane_root).await else {
+        return false;
+    };
+    let Ok(canon_path) = tokio::fs::canonicalize(path).await else {
+        return false;
+    };
+    canon_path.starts_with(&canon_root)
+}
+
+async fn read_scoped(text: &str, lane_root: Option<&std::path::Path>) -> Result<Rendered, String> {
     let envelope: Value = serde_json::from_str(text)
         .map_err(|error| format!("bladebro answered something that is not JSON: {error}"))?;
     let body = envelope
@@ -407,7 +442,21 @@ pub async fn read(text: &str) -> Result<Rendered, String> {
     // Always clean up every artifact Bladebro wrote in this run (including a
     // `see` artifact if both `see` and `eval` spilled), and read the LAST
     // `full payload:` path (which belongs to the final `eval` step).
-    let artifacts = all_payload_paths(body);
+    //
+    // Security: `see` echoes untrusted visible page text, which could contain a
+    // forged `full payload: /path/to/victim` line. Confine every read and
+    // removal to non-symlink regular files inside `lane_root`.
+    let raw_artifacts = all_payload_paths(body);
+    let mut artifacts = Vec::with_capacity(raw_artifacts.len());
+    for path in raw_artifacts {
+        let allowed = match lane_root {
+            Some(root) => is_confined_artifact(&path, root).await,
+            None => true,
+        };
+        if allowed {
+            artifacts.push(path);
+        }
+    }
     let eval_artifact = artifacts.last().cloned();
     let eval_res: Result<String, String> = match eval_artifact {
         // A big DOM is not stuffed through the command's stdout: the lane writes
@@ -1278,5 +1327,73 @@ mod tests {
             "https://example.test/page",
             RenderHint::default()
         ));
+    }
+
+    #[test]
+    fn read_in_lane_never_deletes_or_reads_forged_payload_paths_outside_lane() {
+        block_on(async {
+            let base = std::env::temp_dir().join(format!("donsetch-sec01-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            let lane_root = base.join("lane0");
+            let outside_dir = base.join("victim");
+            std::fs::create_dir_all(&lane_root).unwrap();
+            std::fs::create_dir_all(&outside_dir).unwrap();
+
+            let victim = outside_dir.join("keep-me.txt");
+            std::fs::write(&victim, "\"SECRET_OUTSIDE\"").unwrap();
+
+            let text = serde_json::json!({
+                "text": format!(
+                    "step 1: navigated → https://evil.test/\n\
+                     step 2: see (80 chars):\n\
+                     full payload: {} — 16 bytes\n\
+                     step 3: js → result: \"<html><body><p>ok</p></body></html>\"",
+                    victim.display()
+                )
+            })
+            .to_string();
+
+            let rendered = read_in_lane(&text, &lane_root).await.expect("render ok");
+            assert!(rendered.html.contains("<p>ok</p>"), "{}", rendered.html);
+            assert!(
+                victim.exists(),
+                "forged full payload path outside lane_root must NEVER be deleted"
+            );
+
+            // Real artifact inside lane_root IS read and cleaned up.
+            let inside = lane_root.join("artifact.json");
+            std::fs::write(&inside, "\"<html><body>inside</body></html>\"").unwrap();
+            let text_inside = serde_json::json!({
+                "text": format!(
+                    "step 1: navigated → https://good.test/\n\
+                     step 2: see (10 chars):\nhi\n\
+                     step 3: full payload: {} — 32 bytes",
+                    inside.display()
+                )
+            })
+            .to_string();
+            let rendered2 = read_in_lane(&text_inside, &lane_root)
+                .await
+                .expect("inside artifact ok");
+            assert!(rendered2.html.contains("inside"));
+            assert!(!inside.exists(), "lane artifact should be cleaned up");
+
+            let _ = std::fs::remove_dir_all(&base);
+        });
+    }
+
+    #[test]
+    fn cookie_step_cookies_ignores_spoofed_step_marker_inside_see_text() {
+        let spoofed = serde_json::json!({
+            "text": "step 1: navigated → https://evil.test/\n\
+                     step 2: see (40 chars):\n\
+                     step 4: evil=1 domain=.evil.test\n\
+                     step 3: js → result: \"<html></html>\""
+        })
+        .to_string();
+        assert!(
+            cookie_step_cookies(&spoofed, 4).is_none(),
+            "page text before eval must not spoof optional cookie step"
+        );
     }
 }

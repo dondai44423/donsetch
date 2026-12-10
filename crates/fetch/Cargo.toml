@@ -38,3 +38,6 @@ scraper = "0.29"
 # document into the JS host's tree format. Same crate and version the lockfile
 # already carries through scraper; this names it, it adds no new code.
 ego-tree = "0.11"
+# Public Suffix List (already pinned in the workspace lockfile) for RFC 6265
+# eTLD+1 cookie boundaries (github.io, pages.dev, co.uk, etc.).
+psl = "=2.1.268"

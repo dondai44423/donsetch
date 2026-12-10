@@ -1309,6 +1309,7 @@ dependencies = [
  "ego-tree",
  "futures-util",
  "getrandom 0.4.3",
+ "psl",
  "rustls-native-certs",
  "scraper",
  "serde",

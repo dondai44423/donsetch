@@ -800,14 +800,24 @@ fn prepare_temp_dir(temp_dir: &Path) -> Result<(), String> {
 }
 
 /// Decompress gzip and extract the tar archive into `dest`.
+/// Rejects non-regular/non-directory entries (symlinks, hardlinks, devices) and
+/// bounds total decompressed bytes to guard against archive bombs.
 fn extract_tarball(data: &[u8], dest: &Path) -> Result<Vec<String>, String> {
-    let tar = flate2::read::GzDecoder::new(std::io::Cursor::new(data));
+    const MAX_UNPACKED_BYTES: u64 = 512 * 1024 * 1024;
+    let tar = std::io::Read::take(
+        flate2::read::GzDecoder::new(std::io::Cursor::new(data)),
+        MAX_UNPACKED_BYTES,
+    );
     let mut archive = tar::Archive::new(tar);
     let mut files = Vec::new();
 
     for entry in archive.entries().map_err(|e| format!("entries: {e}"))? {
         let mut entry = entry.map_err(|e| format!("entry: {e}"))?;
         let path = entry.path().unwrap_or_default().display().to_string();
+        let kind = entry.header().entry_type();
+        if !matches!(kind, tar::EntryType::Regular | tar::EntryType::Directory) {
+            return Err(format!("refusing unsafe archive entry ({kind:?}): {path}"));
+        }
         let unpacked = entry
             .unpack_in(dest)
             .map_err(|e| format!("unpack {path}: {e}"))?;
@@ -932,16 +942,26 @@ fn replace_binary(exe: &Path, temp_dir: &Path) -> Result<(), String> {
                 let _ = std::fs::remove_file(&lib_tmp);
                 return Err(format!("{name}: copy: {e}"));
             }
-            if *name == "bladebro"
-                && let Err(e) =
+            if *name == "bladebro" {
+                if let Err(e) =
                     std::fs::set_permissions(&lib_tmp, std::fs::Permissions::from_mode(0o755))
-            {
-                let _ = std::fs::remove_file(&tmp);
-                for staged in &staged_libs {
-                    let _ = std::fs::remove_file(sibling_tmp(exe_dir, staged));
+                {
+                    let _ = std::fs::remove_file(&tmp);
+                    for staged in &staged_libs {
+                        let _ = std::fs::remove_file(sibling_tmp(exe_dir, staged));
+                    }
+                    let _ = std::fs::remove_file(&lib_tmp);
+                    return Err(format!("{name}: chmod: {e}"));
                 }
-                let _ = std::fs::remove_file(&lib_tmp);
-                return Err(format!("{name}: chmod: {e}"));
+                if let Some((installed, bundled)) = bladebro_is_newer(&exe_dir.join(name), &lib_tmp)
+                {
+                    let _ = std::fs::remove_file(&lib_tmp);
+                    println!(
+                        "  {} keeping newer bladebro v{installed} (release bundled v{bundled})",
+                        cli::icon_pass()
+                    );
+                    continue;
+                }
             }
             staged_libs.push(name);
         }
@@ -1035,6 +1055,17 @@ fn replace_binary(exe: &Path, temp_dir: &Path) -> Result<(), String> {
                 }
                 return Err(e);
             }
+            if *name == "bladebro.exe"
+                && let Some((installed, bundled)) =
+                    bladebro_is_newer(&exe_dir.join(name), &temp_dir.join(name))
+            {
+                let _ = std::fs::remove_file(sibling_tmp(exe_dir, name));
+                println!(
+                    "  {} keeping newer bladebro v{installed} (release bundled v{bundled})",
+                    cli::icon_pass()
+                );
+                continue;
+            }
             staged_libs.push(name);
         }
 
@@ -1108,6 +1139,72 @@ pub(crate) const SIBLING_LIBS: &[&str] = &[
 
 fn sibling_tmp(exe_dir: &Path, name: &str) -> std::path::PathBuf {
     exe_dir.join(format!(".{name}.update.tmp"))
+}
+
+/// Extract a semver version from `bladebro --version` output
+/// (e.g. `"bladebro v4.9.1 (4a44505)\n..."` or `"bladebro 4.8.4"`).
+fn parse_bladebro_version(output: &str) -> Option<semver::Version> {
+    let first_line = output.lines().next()?;
+    for token in first_line.split_whitespace() {
+        let candidate = token
+            .trim_start_matches('v')
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-');
+        if let Ok(ver) = semver::Version::parse(candidate) {
+            return Some(ver);
+        }
+    }
+    None
+}
+
+/// Run `BLADE_NO_UPDATE_CHECK=1 <path> --version` with a short timeout and
+/// return its parsed semver version if available.
+fn probe_bladebro_version(path: &Path) -> Option<semver::Version> {
+    if !path.is_file() {
+        return None;
+    }
+    let mut child = std::process::Command::new(path)
+        .arg("--version")
+        .env("BLADE_NO_UPDATE_CHECK", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut stdout = String::new();
+                if let Some(mut out) = child.stdout.take() {
+                    let _ = std::io::Read::read_to_string(&mut out, &mut stdout);
+                }
+                return parse_bladebro_version(&stdout);
+            }
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+/// True (`Some((installed, bundled))`) when the already-installed Bladebro
+/// companion is strictly newer than the copy bundled in the update tarball, so
+/// `donsetch update` never downgrades a user-upgraded Bladebro.
+fn bladebro_is_newer(
+    live_path: &Path,
+    staged_path: &Path,
+) -> Option<(semver::Version, semver::Version)> {
+    let installed = probe_bladebro_version(live_path)?;
+    let bundled = probe_bladebro_version(staged_path)?;
+    (installed > bundled).then_some((installed, bundled))
 }
 
 /// Stage one sibling runtime from the extract dir beside the exe as
@@ -1935,5 +2032,71 @@ mod major_guard_tests {
         let no_args: Vec<String> = ["donsetch", "update"].map(String::from).to_vec();
         // Unit tests run without a terminal: the prompt is refused.
         assert!(!confirm_major_update("4.9.0", "5.0.0", &no_args));
+    }
+
+    #[test]
+    fn parse_bladebro_version_handles_real_and_short_banners() {
+        let banner = "bladebro v4.9.1 (4a44505-dirty)\n  platform: Linux (x86_64)\n";
+        assert_eq!(
+            super::parse_bladebro_version(banner),
+            Some(semver::Version::new(4, 9, 1))
+        );
+        assert_eq!(
+            super::parse_bladebro_version("bladebro 4.8.4\n"),
+            Some(semver::Version::new(4, 8, 4))
+        );
+        assert_eq!(super::parse_bladebro_version("not a version"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bladebro_is_newer_prevents_downgrading_user_upgraded_binary() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("donsetch-bb-ver-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let make = |name: &str, out: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, format!("#!/bin/sh\necho '{out}'\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let live = make("live", "bladebro v4.9.1 (4a44505)");
+        let older = make("older", "bladebro v4.8.4 (1234567)");
+        let same = make("same", "bladebro v4.9.1 (4a44505)");
+        let newer = make("newer", "bladebro v4.10.0 (9999999)");
+
+        assert_eq!(
+            super::bladebro_is_newer(&live, &older),
+            Some((semver::Version::new(4, 9, 1), semver::Version::new(4, 8, 4)))
+        );
+        assert_eq!(super::bladebro_is_newer(&live, &same), None);
+        assert_eq!(super::bladebro_is_newer(&live, &newer), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_tarball_rejects_symlink_entries() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        {
+            let mut builder = tar::Builder::new(&mut gz);
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            header.set_cksum();
+            builder
+                .append_link(&mut header, "donsetch", "/etc/passwd")
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let archive_bytes = gz.finish().unwrap();
+        let dir = std::env::temp_dir().join(format!("donsetch-tar-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let err = super::extract_tarball(&archive_bytes, &dir).unwrap_err();
+        assert!(err.contains("refusing unsafe archive entry"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

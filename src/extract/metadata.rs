@@ -1,6 +1,21 @@
 //! Page metadata: title, byline, published, site, base URL.
 
-use scraper::Html;
+use scraper::{Html, Selector};
+use std::sync::LazyLock;
+
+static SEL_BASE_HREF: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("base[href]").expect("static selector"));
+static SEL_META: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("meta[content]").expect("static selector"));
+static SEL_TITLE: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("title").expect("static selector"));
+static SEL_TIME_DATETIME: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("time[datetime]").expect("static selector"));
+static SEL_CANONICAL: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("link[rel='canonical']").expect("static selector"));
+static SEL_JSON_LD: LazyLock<Selector> = LazyLock::new(|| {
+    Selector::parse("script[type='application/ld+json']").expect("static selector")
+});
 
 pub struct Meta {
     pub title: Option<String>,
@@ -23,10 +38,9 @@ pub struct Meta {
 /// the page has no such element or the base is rejected, `page_url` as
 /// given.
 pub fn base_url(doc: &Html, page_url: &str) -> String {
-    let sel = scraper::Selector::parse("base[href]").ok();
-    let href = sel
-        .as_ref()
-        .and_then(|sel| doc.select(sel).next())
+    let href = doc
+        .select(&SEL_BASE_HREF)
+        .next()
         .and_then(|b| b.value().attr("href"));
     let base = href.and_then(|href| match url::Url::parse(page_url) {
         Ok(page) => resolve_base_href(&page, href),
@@ -51,31 +65,81 @@ fn is_web_base(base: &url::Url) -> bool {
 }
 
 pub fn metadata(doc: &Html) -> Meta {
-    let title = meta_attr(doc, "meta[property='og:title']", "content")
-        .or_else(|| meta_attr(doc, "meta[name='twitter:title']", "content"))
+    // Single DOM pass over `<meta content=...>` instead of 10 separate
+    // selector parses and full-document traversals per page.
+    let mut og_title: Option<String> = None;
+    let mut twitter_title: Option<String> = None;
+    let mut author: Option<String> = None;
+    let mut article_author: Option<String> = None;
+    let mut article_published: Option<String> = None;
+    let mut meta_date: Option<String> = None;
+    let mut itemprop_published: Option<String> = None;
+    let mut og_site: Option<String> = None;
+    let mut app_name: Option<String> = None;
+    let mut meta_desc: Option<String> = None;
+    let mut og_desc: Option<String> = None;
+    let mut twitter_desc: Option<String> = None;
+
+    for m in doc.select(&SEL_META) {
+        let el = m.value();
+        let Some(content) = el.attr("content").map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if let Some(prop) = el.attr("property") {
+            match prop {
+                "og:title" if og_title.is_none() => og_title = Some(content.to_string()),
+                "article:author" if article_author.is_none() => {
+                    article_author = Some(content.to_string());
+                }
+                "article:published_time" if article_published.is_none() => {
+                    article_published = Some(content.to_string());
+                }
+                "og:site_name" if og_site.is_none() => og_site = Some(content.to_string()),
+                "og:description" if og_desc.is_none() => og_desc = Some(content.to_string()),
+                _ => {}
+            }
+        }
+        if let Some(name) = el.attr("name") {
+            match name {
+                "twitter:title" if twitter_title.is_none() => {
+                    twitter_title = Some(content.to_string());
+                }
+                "author" if author.is_none() => author = Some(content.to_string()),
+                "date" if meta_date.is_none() => meta_date = Some(content.to_string()),
+                "application-name" if app_name.is_none() => app_name = Some(content.to_string()),
+                "description" if meta_desc.is_none() => meta_desc = Some(content.to_string()),
+                "twitter:description" if twitter_desc.is_none() => {
+                    twitter_desc = Some(content.to_string());
+                }
+                _ => {}
+            }
+        }
+        if itemprop_published.is_none() && el.attr("itemprop") == Some("datePublished") {
+            itemprop_published = Some(content.to_string());
+        }
+    }
+
+    let title = og_title
+        .or(twitter_title)
         .or_else(|| {
-            let sel = scraper::Selector::parse("title").ok()?;
-            doc.select(&sel)
+            doc.select(&SEL_TITLE)
                 .next()
                 .map(|t| t.text().collect::<String>().trim().to_string())
         })
         .filter(|t| !t.is_empty());
 
-    let byline = meta_attr(doc, "meta[name='author']", "content")
-        .and_then(|s| clean_byline(&s))
-        .or_else(|| {
-            meta_attr(doc, "meta[property='article:author']", "content")
-                .and_then(|s| clean_byline(&s))
-        })
+    let byline = author
+        .as_deref()
+        .and_then(clean_byline)
+        .or_else(|| article_author.as_deref().and_then(clean_byline))
         .or_else(|| json_ld_author(doc).and_then(|s| clean_byline(&s)))
         .or_else(|| json_ld_find(doc, "\"author\"", "\"name\"").and_then(|s| clean_byline(&s)));
 
-    let published = meta_attr(doc, "meta[property='article:published_time']", "content")
-        .or_else(|| meta_attr(doc, "meta[name='date']", "content"))
-        .or_else(|| meta_attr(doc, "meta[itemprop='datePublished']", "content"))
+    let published = article_published
+        .or(meta_date)
+        .or(itemprop_published)
         .or_else(|| {
-            let sel = scraper::Selector::parse("time[datetime]").ok()?;
-            doc.select(&sel)
+            doc.select(&SEL_TIME_DATETIME)
                 .next()
                 .and_then(|t| t.value().attr("datetime"))
                 .map(|s| s.to_string())
@@ -83,18 +147,13 @@ pub fn metadata(doc: &Html) -> Meta {
         .or_else(|| json_ld_find(doc, "\"datePublished\"", ""))
         .map(|d| d.chars().take(10).collect()); // date part only
 
-    let site = meta_attr(doc, "meta[property='og:site_name']", "content")
-        .or_else(|| meta_attr(doc, "meta[name='application-name']", "content"));
+    let site = og_site.or(app_name);
 
-    let description = meta_attr(doc, "meta[name='description']", "content")
-        .or_else(|| meta_attr(doc, "meta[property='og:description']", "content"))
-        .or_else(|| meta_attr(doc, "meta[name='twitter:description']", "content"))
-        .map(|d| d.trim().to_string())
-        .filter(|d| !d.is_empty());
+    let description = meta_desc.or(og_desc).or(twitter_desc);
 
-    let canonical = scraper::Selector::parse("link[rel='canonical']")
-        .ok()
-        .and_then(|s| doc.select(&s).next())
+    let canonical = doc
+        .select(&SEL_CANONICAL)
+        .next()
         .and_then(|l| l.value().attr("href"))
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
@@ -107,15 +166,6 @@ pub fn metadata(doc: &Html) -> Meta {
         description,
         canonical,
     }
-}
-
-fn meta_attr(doc: &Html, selector: &str, attr: &str) -> Option<String> {
-    let sel = scraper::Selector::parse(selector).ok()?;
-    doc.select(&sel)
-        .next()
-        .and_then(|m| m.value().attr(attr))
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
 }
 
 fn clean_byline(raw: &str) -> Option<String> {
@@ -144,8 +194,7 @@ fn clean_byline(raw: &str) -> Option<String> {
 /// `serde_json` (handles string authors, Person/Organization objects, arrays
 /// of authors, and `@graph` containers without spilling into `publisher`).
 fn json_ld_author(doc: &Html) -> Option<String> {
-    let sel = scraper::Selector::parse("script[type='application/ld+json']").ok()?;
-    for script in doc.select(&sel) {
+    for script in doc.select(&SEL_JSON_LD) {
         let text: String = script.text().collect();
         let Ok(val) = serde_json::from_str::<serde_json::Value>(text.trim()) else {
             continue;
@@ -209,8 +258,7 @@ fn collect_author_names(val: &serde_json::Value, out: &mut Vec<String>) {
 /// wild is malformed often enough that a real parser fails
 /// more than a tolerant string search.
 fn json_ld_find(doc: &Html, key: &str, subkey: &str) -> Option<String> {
-    let sel = scraper::Selector::parse("script[type='application/ld+json']").ok()?;
-    for script in doc.select(&sel) {
+    for script in doc.select(&SEL_JSON_LD) {
         let text: String = script.text().collect();
         let Some(ki) = text.find(key) else { continue };
         // The window end is a byte offset into text that is usually

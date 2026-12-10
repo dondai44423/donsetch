@@ -25,14 +25,10 @@ pub fn is_ssrf_host(host: &str) -> bool {
     if let Ok(ip) = unbracketed.parse::<IpAddr>() {
         return is_private_ip(&ip);
     }
-    // Well-known localhost names.
-    let h = host.to_lowercase();
-    h == "localhost"
-        || h == "localhost."
-        || h.ends_with(".localhost")
-        || h == "0.0.0.0"
-        || h == "[::1]"
-        || h == "::1"
+    // Well-known localhost names (strip trailing DNS root dot so `foo.localhost.`
+    // is caught the same as `foo.localhost`).
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    h == "localhost" || h.ends_with(".localhost") || h == "0.0.0.0" || h == "[::1]" || h == "::1"
 }
 
 /// IP-level SSRF check for post-resolution validation.

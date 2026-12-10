@@ -409,3 +409,27 @@ install({ binDir: ${JSON.stringify(join(pkg, 'binaries'))}, stream }).then(() =>
   void fakeTty;
   void ttyOut;
 });
+
+test('install never downgrades a newer pre-existing bladebro companion', async (t) => {
+  if (!h.IS_POSIX) return t.skip('posix-only fixture');
+  const { root, pkg } = scaffold('bladebro-no-downgrade');
+  const m = await mirror(root, pkg);
+  if (!m) return t.skip('unsupported test platform');
+  t.after(() => m.server.close());
+
+  const binDir = join(pkg, 'binaries');
+  mkdirSync(binDir, { recursive: true });
+  const newerBladebro = '#!/bin/sh\necho "bladebro v4.9.1 (4a44505)"\n';
+  const bbPath = join(binDir, 'bladebro');
+  writeFileSync(bbPath, newerBladebro);
+  chmodSync(bbPath, 0o755);
+
+  const r = await h.spawnNode([join(pkg, 'install.js')], { env: m.env });
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(readFileSync(join(binDir, 'donsetch'), 'utf8'), BIN_BODY);
+  assert.equal(
+    readFileSync(bbPath, 'utf8'),
+    newerBladebro,
+    'newer installed bladebro must not be overwritten by older bundled copy'
+  );
+});

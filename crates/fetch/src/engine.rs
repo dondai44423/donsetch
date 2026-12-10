@@ -1007,6 +1007,17 @@ impl ContentModuleLoader {
     }
 }
 
+/// Strict RFC 6454 origin equality (`scheme`, lowercase `host`, effective `port`)
+/// so HTTPS pages never send `Secure` cookies to `http://` subresources on the same host.
+fn same_origin_url(page_url: &str, candidate_url: &str) -> bool {
+    let (Ok(a), Ok(b)) = (url::Url::parse(page_url), url::Url::parse(candidate_url)) else {
+        return false;
+    };
+    a.scheme().eq_ignore_ascii_case(b.scheme())
+        && a.host_str().map(str::to_ascii_lowercase) == b.host_str().map(str::to_ascii_lowercase)
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn fetch_module_dedup(
     url: String,
@@ -1015,7 +1026,7 @@ async fn fetch_module_dedup(
     wire: WireHandle,
     identity: &'static Identity,
     guard: Arc<Guard>,
-    page_host: String,
+    _page_host: String,
     page_url: String,
     origin: String,
     cookie_header: Option<String>,
@@ -1060,11 +1071,7 @@ async fn fetch_module_dedup(
         if cap == 0 {
             return Err("blocked: response byte budget spent".to_string());
         }
-        let same_origin = url::Url::parse(&url)
-            .ok()
-            .and_then(|p| p.host_str().map(str::to_ascii_lowercase))
-            .as_deref()
-            == Some(page_host.as_str());
+        let same_origin = same_origin_url(&page_url, &url);
         let cookie = if same_origin { cookie_header } else { None };
         let site = if same_origin {
             "same-origin"
@@ -1635,7 +1642,7 @@ fn start_prefetch(
                 let board = Arc::clone(&board_bg);
                 let guard = Arc::clone(&guard);
                 let wire = wire_handle.clone();
-                let page_host = Arc::clone(&page_host);
+                let _page_host = Arc::clone(&page_host);
                 let origin = Arc::clone(&origin);
                 let page_url = Arc::clone(&page_url);
                 let cookie_header = Arc::clone(&cookie_header);
@@ -1665,11 +1672,7 @@ fn start_prefetch(
                         return;
                     }
                     let timeout = PREFETCH_TIMEOUT.min(op_timeout).min(remaining);
-                    let same_origin = url::Url::parse(&url)
-                        .ok()
-                        .and_then(|parsed| parsed.host_str().map(str::to_ascii_lowercase))
-                        .as_deref()
-                        == Some(page_host.as_str());
+                    let same_origin = same_origin_url(page_url.as_str(), &url);
                     let cookie = if same_origin {
                         cookie_header.as_deref().map(str::to_string)
                     } else {

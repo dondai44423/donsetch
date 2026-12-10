@@ -1051,6 +1051,36 @@ function unwritable(cause, binDir) {
   return error;
 }
 
+function parseSemverFromVersionOutput(text) {
+  const firstLine = String(text || '').split(/\r?\n/, 1)[0] || '';
+  const m = firstLine.match(/\bv?(\d+)\.(\d+)\.(\d+)\b/);
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2]), Number(m[3])];
+}
+
+function probeBladebroVersion(binPath) {
+  if (!fs.existsSync(binPath)) return null;
+  try {
+    const out = execFileSync(binPath, ['--version'], {
+      encoding: 'utf8',
+      timeout: 2000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+      env: { ...process.env, BLADE_NO_UPDATE_CHECK: '1' },
+    });
+    return parseSemverFromVersionOutput(out);
+  } catch (_) {
+    return null;
+  }
+}
+
+function isSemverGreater(a, b) {
+  if (!a || !b) return false;
+  for (let i = 0; i < 3; i++) {
+    if (a[i] !== b[i]) return a[i] > b[i];
+  }
+  return false;
+}
+
 // Download, verify and land the pinned binary in `binDir`.
 //
 // Returns { status, binaryPath } where status is 'skipped', 'present',
@@ -1238,9 +1268,18 @@ async function install(opts = {}) {
       .filter((name) => name !== plat.binary)
       .concat([plat.binary]);
     for (const name of ordered) {
+      const stagedPath = path.join(extractDir, name);
+      const destPath = path.join(binDir, name);
+      if (name === 'bladebro' || name === 'bladebro.exe') {
+        const installedVer = probeBladebroVersion(destPath);
+        const bundledVer = probeBladebroVersion(stagedPath);
+        if (isSemverGreater(installedVer, bundledVer)) {
+          continue;
+        }
+      }
       landEntryAtomically(
-        path.join(extractDir, name),
-        path.join(binDir, name),
+        stagedPath,
+        destPath,
         platform
       );
     }

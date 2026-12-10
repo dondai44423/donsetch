@@ -171,6 +171,52 @@ pub fn identity_for(
     alpn.and_then(identity_of)
 }
 
+/// Keep only cookies valid for `host`, preserving Chrome CDP host-only semantics:
+/// - `domain: None` or blank → host-only cookie for `host`;
+/// - `domain: Some(".example.com")` (leading dot) → domain cookie kept only when
+///   `host` domain-matches it (never crossing sites);
+/// - `domain: Some("example.com")` (no leading dot, CDP host-only representation)
+///   → kept only on exact host match and normalized to `domain: None` so host-only
+///   cookies (including `__Host-` tokens) are never promoted to subdomain-wide cookies.
+pub(crate) fn cookies_for_host(cookies: &[StoredCookie], host: &str) -> Vec<StoredCookie> {
+    let host_lc = host.to_ascii_lowercase();
+    let is_ip = host_lc.parse::<std::net::IpAddr>().is_ok() || host_lc.starts_with('[');
+    cookies
+        .iter()
+        .filter_map(|cookie| match cookie.domain.as_deref().map(str::trim) {
+            None | Some("") => Some(cookie.clone()),
+            Some(raw) if raw.starts_with('.') => {
+                let norm = raw.trim_start_matches('.').to_ascii_lowercase();
+                if is_ip {
+                    return None;
+                }
+                if norm.contains('.') && (host_lc == norm || host_lc.ends_with(&format!(".{norm}")))
+                {
+                    Some(cookie.clone())
+                } else {
+                    None
+                }
+            }
+            Some(raw) => {
+                // No leading dot: CDP / `bladebro state cookies` host-only cookie.
+                let norm = raw.to_ascii_lowercase();
+                let matches = if is_ip {
+                    norm.trim_matches(['[', ']']) == host_lc.trim_matches(['[', ']'])
+                } else {
+                    norm == host_lc
+                };
+                if matches {
+                    let mut c = cookie.clone();
+                    c.domain = None;
+                    Some(c)
+                } else {
+                    None
+                }
+            }
+        })
+        .collect()
+}
+
 /// Take the rungs a render offers, prove them in isolation, and commit ONLY
 /// what holds.
 ///
@@ -213,21 +259,22 @@ pub async fn run(
             });
         }
     };
+    let scoped_cookies = cookies_for_host(&rendered.cookies, &proof_host);
     let mut report = Report {
         host: proof_host.clone(),
         identity: identity.to_string(),
-        cookies: rendered.cookies.len(),
+        cookies: scoped_cookies.len(),
         cookies_kept: false,
         contract: None,
         note: String::new(),
     };
-    if !rendered.cookies.is_empty() {
+    if !scoped_cookies.is_empty() {
         let proof = layer
             .prove_cookies(
                 proof_url,
                 &proof_host,
                 identity,
-                &rendered.cookies,
+                &scoped_cookies,
                 proof_timeout,
             )
             .await;
@@ -239,12 +286,12 @@ pub async fn run(
             && !crate::detect::walls::auth_shell(&proof.body);
         report.cookies_kept = proof.ok && clean_wall && not_login;
         if report.cookies_kept {
-            layer.learn_cookies(&proof_host, identity, rendered.cookies.clone());
+            layer.learn_cookies(&proof_host, identity, scoped_cookies.clone());
             layer.prefer_identity(&proof_host, identity);
             if !proof_host.eq_ignore_ascii_case(host) {
                 layer.prefer_identity(host, identity);
             }
-            report.note = format!("{} cookies kept", rendered.cookies.len());
+            report.note = format!("{} cookies kept", scoped_cookies.len());
         }
     }
     // Only mine a replay contract when plain HTTP with the harvested cookies
@@ -256,14 +303,14 @@ pub async fn run(
     {
         let summary = describe(&contract);
         let proof = layer
-            .prove_contract(proof_url, &contract, &rendered.cookies, proof_timeout)
+            .prove_contract(proof_url, &contract, &scoped_cookies, proof_timeout)
             .await;
         if proof.ok {
             // If HTML cookie proof failed (e.g. unhydrated SPA shell) yet the
             // mined API contract needed the browser's CSRF/clearance cookies,
             // commit those cookies alongside the contract so replay carries them.
-            if proof.sent_cookie && !rendered.cookies.is_empty() {
-                layer.learn_cookies(&proof_host, identity, rendered.cookies.clone());
+            if proof.sent_cookie && !scoped_cookies.is_empty() {
+                layer.learn_cookies(&proof_host, identity, scoped_cookies.clone());
             }
             layer.learn_contract(contract.clone());
             report.contract = Some(contract);
@@ -402,5 +449,55 @@ mod tests {
         assert_eq!(contract.identity, "chrome-local");
         assert!(!contract.item_keys.is_empty());
         assert!(describe(&contract).contains("items"));
+    }
+
+    #[test]
+    fn cookies_for_host_isolates_foreign_hosts_and_preserves_host_only_cdp_cookies() {
+        let cookies = vec![
+            StoredCookie {
+                name: "foreign".into(),
+                value: "1".into(),
+                domain: Some(".a.example".into()),
+                path: Some("/".into()),
+                expires_unix: None,
+                secure: true,
+                http_only: true,
+            },
+            StoredCookie {
+                name: "apex_host_only".into(),
+                value: "2".into(),
+                domain: Some("b.example".into()),
+                path: Some("/".into()),
+                expires_unix: None,
+                secure: true,
+                http_only: false,
+            },
+            StoredCookie {
+                name: "__Host-csrf".into(),
+                value: "3".into(),
+                domain: Some("www.b.example".into()),
+                path: Some("/".into()),
+                expires_unix: None,
+                secure: true,
+                http_only: true,
+            },
+            StoredCookie {
+                name: "shared".into(),
+                value: "4".into(),
+                domain: Some(".b.example".into()),
+                path: Some("/".into()),
+                expires_unix: None,
+                secure: true,
+                http_only: false,
+            },
+        ];
+        let filtered = cookies_for_host(&cookies, "www.b.example");
+        let names: Vec<&str> = filtered.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["__Host-csrf", "shared"]);
+        assert_eq!(
+            filtered[0].domain, None,
+            "non-dotted CDP host-only cookie must stay host-only (domain: None)"
+        );
+        assert_eq!(filtered[1].domain.as_deref(), Some(".b.example"));
     }
 }

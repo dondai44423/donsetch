@@ -22,12 +22,34 @@ pub fn element_markdown(
     let emph = Emphasis::of(el);
     let (text, density) = markdown_impl(el, base, opts, false, emph);
     let md = match el.value().name() {
-        "a" if opts.include_links && !text.trim().is_empty() => el
-            .value()
-            .attr("href")
-            .and_then(|href| absolutize(base, href))
-            .map(|url| format!("[{text}]({})", strip_trackers(&url)))
-            .unwrap_or_else(|| text.clone()),
+        "a" if !text.trim().is_empty() => {
+            if opts.include_links {
+                el.value()
+                    .attr("href")
+                    .and_then(|href| absolutize(base, href))
+                    .map(|url| format!("[{text}]({})", strip_trackers(&url)))
+                    .unwrap_or_else(|| text.clone())
+            } else {
+                text
+            }
+        }
+        "a" => match image_only_link_label(el, base, opts) {
+            Some(label) if opts.include_links => el
+                .value()
+                .attr("href")
+                .and_then(|href| absolutize(base, href))
+                .map(|url| {
+                    let clean = strip_trackers(&url);
+                    if label != clean {
+                        format!("[{label}]({clean})")
+                    } else {
+                        label.clone()
+                    }
+                })
+                .unwrap_or(label),
+            Some(label) => label,
+            None => text,
+        },
         "code" => format!("`{}`", plain(el).replace('`', "'")),
         _ => text,
     };
@@ -151,6 +173,116 @@ pub fn plain(el: ElementRef<'_>) -> String {
     visible_text(el)
 }
 
+/// Fallback label for an `<a>` element whose visible text is empty because it
+/// wraps only `<img>` element(s) (issue #507).
+///
+/// Priority:
+/// 1. Non-empty `alt` text on non-spacer descendant `<img>` elements (kept even
+///    when `include_links` is false so image-card search results still render).
+/// 2. `aria-label` / `title` on the `<a>` or `title` on the `<img>` (when the
+///    anchor actually wraps an `<img>`).
+/// 3. `"image"` when `include_links` is true, the anchor has a real non-fragment
+///    HTTP(S) `href`, and it wraps a non-icon (`>= 40px` or unsized), non-spacer
+///    `<img>` without `alt`/`title`/`aria-label`.
+pub(crate) fn image_only_link_label(
+    a: ElementRef<'_>,
+    base: &str,
+    opts: &super::ExtractOptions,
+) -> Option<String> {
+    let mut alts: Vec<String> = Vec::new();
+    let mut img_title: Option<String> = None;
+    let mut has_any_img = false;
+    let mut has_content_img = false;
+
+    let mut stack: Vec<ElementRef<'_>> = a.children().filter_map(ElementRef::wrap).collect();
+    stack.reverse();
+    while let Some(el) = stack.pop() {
+        if crate::extract::junk::skip(el) {
+            continue;
+        }
+        if el.value().name() == "img" {
+            has_any_img = true;
+            let tiny_px = |limit: u32| {
+                ["width", "height"].iter().any(|attr| {
+                    el.value()
+                        .attr(attr)
+                        .and_then(|v| v.trim().trim_end_matches("px").parse::<u32>().ok())
+                        .is_some_and(|n| n < limit)
+                })
+            };
+            if let Some(alt) = el
+                .value()
+                .attr("alt")
+                .map(collapse)
+                .filter(|s| !s.is_empty())
+                && !tiny_px(24)
+            {
+                alts.push(alt);
+            }
+            if img_title.is_none() {
+                img_title = el
+                    .value()
+                    .attr("title")
+                    .map(collapse)
+                    .filter(|s| !s.is_empty());
+            }
+            let usable_src = |v: &str| {
+                let s = v.trim();
+                !s.is_empty()
+                    && !s.starts_with("data:")
+                    && !s.starts_with("blob:")
+                    && !s.starts_with("about:")
+            };
+            let src = ["src", "data-src", "data-lazy-src", "data-original"]
+                .iter()
+                .find_map(|attr| {
+                    el.value()
+                        .attr(attr)
+                        .map(str::trim)
+                        .filter(|v| usable_src(v))
+                })
+                .unwrap_or("");
+            let decorative = el.value().attr("role").is_some_and(|r| {
+                r.eq_ignore_ascii_case("presentation") || r.eq_ignore_ascii_case("none")
+            }) || el
+                .value()
+                .attr("aria-hidden")
+                .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+                || src.is_empty()
+                || tiny_px(40);
+            if !decorative {
+                has_content_img = true;
+            }
+            continue;
+        }
+        let at = stack.len();
+        stack.extend(el.children().filter_map(ElementRef::wrap));
+        stack[at..].reverse();
+    }
+
+    if !has_any_img {
+        return None;
+    }
+    if !alts.is_empty() {
+        return Some(alts.join(" "));
+    }
+    for attr in ["aria-label", "title"] {
+        if let Some(label) = a.value().attr(attr).map(collapse).filter(|s| !s.is_empty()) {
+            return Some(label);
+        }
+    }
+    if let Some(title) = img_title {
+        return Some(title);
+    }
+    if opts.include_links && has_content_img {
+        let href = a.value().attr("href").map(str::trim).unwrap_or("");
+        if !href.is_empty() && !href.starts_with('#') && absolutize(base, href).is_some() {
+            return Some("image".to_string());
+        }
+    }
+    None
+}
+
 /// True when text running straight on from an element's words starts a
 /// new word a browser would show apart: a badge or label (`TL;DR`,
 /// `Note:`, `NEW`) set off by style, then a capitalised word. A word split
@@ -228,10 +360,15 @@ fn render(
                         // Render children recursively so nested
                         // formatting (bold, emphasis) survives
                         // inside the link text: `[**B**](url)`.
-                        let text = RenderInner::run(c, base, opts, depth, inner);
-                        if text.is_empty() {
-                            continue;
-                        }
+                        let rendered = RenderInner::run(c, base, opts, depth, inner);
+                        let text = if rendered.trim().is_empty() {
+                            match image_only_link_label(c, base, opts) {
+                                Some(label) => label,
+                                None => continue,
+                            }
+                        } else {
+                            rendered
+                        };
                         *link += text.len();
                         *total += text.len();
                         // Edge whitespace goes outside the brackets, as
@@ -581,14 +718,26 @@ fn leaked_bold(s: &str) -> Option<&str> {
     (edges_visible && !inner.contains('*')).then_some(inner)
 }
 
-fn escape_md_text(s: &str, buf: &str, in_emphasis: bool) -> String {
+fn escape_md_text<'a>(s: &'a str, buf: &str, in_emphasis: bool) -> std::borrow::Cow<'a, str> {
+    // Fast path: >90% of prose text nodes contain none of the four markdown
+    // characters this pass escapes, avoiding 3 heap allocations per text node.
+    if !s
+        .as_bytes()
+        .iter()
+        .any(|b| matches!(b, b'*' | b'_' | b'`' | b'['))
+    {
+        return std::borrow::Cow::Borrowed(s);
+    }
     // A page whose CMS printed its markdown unrendered (`**Plan**` as
     // the whole text of a table header) meant bold: keep the markers,
     // escape only what is inside them.
     if !in_emphasis && let Some(inner) = leaked_bold(s) {
         let lead = &s[..s.len() - s.trim_start().len()];
         let tail = &s[s.trim_end().len()..];
-        return format!("{lead}**{}**{tail}", escape_md_text(inner, "*", false));
+        return std::borrow::Cow::Owned(format!(
+            "{lead}**{}**{tail}",
+            escape_md_text(inner, "*", false)
+        ));
     }
     let chars: Vec<char> = s.chars().collect();
     // Inside emphasis, the node's outermost visible characters can
@@ -641,7 +790,7 @@ fn escape_md_text(s: &str, buf: &str, in_emphasis: bool) -> String {
         }
         prev = Some(*c);
     }
-    out
+    std::borrow::Cow::Owned(out)
 }
 
 /// Punctuation for flanking purposes: anything that is neither
@@ -774,6 +923,9 @@ const TRACKER_PARAMS: &[&str] = &[
 /// Drop tracking query params (utm_*, fbclid, …). Big token
 /// saver on link-heavy pages.
 pub fn strip_trackers(u: &str) -> String {
+    if !u.contains('?') {
+        return u.to_string();
+    }
     let Ok(mut parsed) = url::Url::parse(u) else {
         return u.to_string();
     };
