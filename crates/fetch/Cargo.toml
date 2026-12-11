@@ -40,4 +40,4 @@ scraper = "0.29"
 ego-tree = "0.11"
 # Public Suffix List (already pinned in the workspace lockfile) for RFC 6265
 # eTLD+1 cookie boundaries (github.io, pages.dev, co.uk, etc.).
-psl = "=2.1.268"
+psl = "=2.1.274"
