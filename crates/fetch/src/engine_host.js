@@ -3551,6 +3551,35 @@
       DOCUMENT_POSITION_FOLLOWING: 4, DOCUMENT_POSITION_CONTAINS: 8,
       DOCUMENT_POSITION_CONTAINED_BY: 16, DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC: 32,
     });
+    // A node's identity and tree links are accessors on Node.prototype, as in a
+    // browser, because libraries read them through the prototype rather than
+    // from the instance: DOMPurify 3 takes the `nodeName`/`nodeType` getters off
+    // `Node.prototype` and, when it finds none, falls back to a getter that
+    // returns null, so every name read as null and `sanitize` threw inside a
+    // React render (the app's error boundary then rendered "404"). It also takes
+    // `parentNode` off the prototype and drops every node whose parent reads
+    // null. nodeType and nodeName are read-only as in Chrome; the constructors
+    // set the backing fields. ownerDocument, parentNode and childNodes keep a
+    // setter because the host's own tree code assigns them; Chrome's have none.
+    Object.defineProperties(VNode.prototype, {
+      nodeType: { get() { return this._nodeType; }, enumerable: true, configurable: true },
+      nodeName: { get() { return this._nodeName; }, enumerable: true, configurable: true },
+      ownerDocument: {
+        get() { return this._ownerDocument; },
+        set(value) { this._ownerDocument = value; },
+        enumerable: true, configurable: true,
+      },
+      parentNode: {
+        get() { return this._parentNode; },
+        set(value) { this._parentNode = value; },
+        enumerable: true, configurable: true,
+      },
+      childNodes: {
+        get() { return this._childNodes; },
+        set(value) { this._childNodes = value; },
+        enumerable: true, configurable: true,
+      },
+    });
 
     const NodeFilterShim = {
       FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3,
@@ -3606,8 +3635,8 @@
     class VText extends VNode {
       constructor(ownerDocument, data) {
         super(ownerDocument);
-        this.nodeType = 3;
-        this.nodeName = "#text";
+        this._nodeType = 3;
+        this._nodeName = "#text";
         this._data = String(data);
       }
       get nodeValue() { return this._data; }
@@ -3629,8 +3658,8 @@
     class VComment extends VNode {
       constructor(ownerDocument, data) {
         super(ownerDocument);
-        this.nodeType = 8;
-        this.nodeName = "#comment";
+        this._nodeType = 8;
+        this._nodeName = "#comment";
         this._data = String(data == null ? "" : data);
       }
       get nodeValue() { return this._data; }
@@ -3646,8 +3675,8 @@
     class VFragment extends VNode {
       constructor(ownerDocument) {
         super(ownerDocument);
-        this.nodeType = 11;
-        this.nodeName = "#document-fragment";
+        this._nodeType = 11;
+        this._nodeName = "#document-fragment";
       }
       querySelector(selector) { return collectSelect(this.ownerDocument, this, selector)[0] || null; }
       querySelectorAll(selector) { return collectSelect(this.ownerDocument, this, selector); }
@@ -3705,9 +3734,9 @@
         const resolvedOwner = ownerDocument || (typeof doc !== "undefined" ? doc : null);
         const resolvedTag = tag || (new.target && new.target._customTag) || "div";
         super(resolvedOwner);
-        this.nodeType = 1;
+        this._nodeType = 1;
         this.tagName = String(resolvedTag).toUpperCase();
-        this.nodeName = this.tagName;
+        this._nodeName = this.tagName;
         this.localName = String(resolvedTag).toLowerCase();
         this.namespaceURI = "http://www.w3.org/1999/xhtml";
         this._attrs = new Map();
@@ -4360,8 +4389,8 @@
       constructor(url) {
         super(null);
         this.ownerDocument = this;
-        this.nodeType = 9;
-        this.nodeName = "#document";
+        this._nodeType = 9;
+        this._nodeName = "#document";
         this.url = url;
         this.documentURI = url;
         this.readyState = "loading";

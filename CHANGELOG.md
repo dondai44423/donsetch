@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- **Web pages that sanitize HTML with DOMPurify read as "page not found" at tier 1:** DOMPurify 3 reads `nodeName` and `nodeType` through getters it looks up on `Node.prototype`, and falls back to a getter that returns `null` when it finds none. The V8 host kept those as own properties of each node, so every node name read as `null` and `sanitize` threw `TypeError: String.prototype.toLowerCase called on null or undefined` while rendering. A React Router app whose error element shows "404" then rendered that, the page was classified `SoftNotFound`, and since that verdict is final, tier 2 never ran. `nodeType` and `nodeName` are now read-only getters on `Node.prototype`, as in Chrome, and `ownerDocument`, `parentNode` and `childNodes` are prototype getters too, so DOMPurify also keeps nodes whose parent it checks (`crates/fetch/src/engine_host.js`). Two content-lane tests reproduce it with DOMPurify's own `lookupGetter` and its sanitize walk (`crates/fetch/src/content_tests.rs`).
+
 ## [5.7.11] - 2026-12-11
 
 ### Security
