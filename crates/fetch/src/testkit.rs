@@ -176,6 +176,13 @@ fn serve(
     seen: &Mutex<Vec<String>>,
     stop: &AtomicBool,
 ) {
+    // On Windows an accepted socket inherits the listener's non-blocking mode
+    // (Linux does not), so a read before the request arrives fails with
+    // WouldBlock and the connection is dropped unanswered.
+    #[cfg(windows)]
+    if stream.set_nonblocking(false).is_err() {
+        return;
+    }
     let Some(request) = read_request(&mut stream) else {
         return;
     };
