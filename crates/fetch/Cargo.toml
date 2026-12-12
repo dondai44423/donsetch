@@ -19,7 +19,7 @@ serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 # The challenge engine: V8 in-process, so the site's own program runs here and
 # never in a browser.
-deno_core = "0.413"
+deno_core = "0.414"
 # WebCrypto for the engine: the BoringSSL bindings the TLS stack already links.
 btls = "=0.5.6"
 getrandom = "0.4"
