@@ -324,11 +324,12 @@ ship version:
     fi
     sed -i 's/^version = ".*"/version = "{{version}}"/' Cargo.toml
     sed -i 's/^  "version": ".*",/  "version": "{{version}}",/' npm/package.json
+    sed -i 's/^version: ".*"/version: "{{version}}"/' hermes-plugin/plugin.yaml
     cargo update -p donsetch --precise {{version}} >/dev/null
     grep -q 'version = "{{version}}"' Cargo.lock || {
         echo "ship: Cargo.lock did not take the bump"; exit 1
     }
-    git add Cargo.toml Cargo.lock npm/package.json CHANGELOG.md
+    git add Cargo.toml Cargo.lock npm/package.json hermes-plugin/plugin.yaml CHANGELOG.md
     # Idempotent: the manifests may already carry this version (a release
     # prepared ahead of its push); an empty commit would abort the ship.
     if ! git diff --cached --quiet; then

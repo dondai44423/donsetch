@@ -30,10 +30,12 @@ assets/
 # npm package (installed separately)
 npm/
 
-# Documentation (not needed for runtime)
+# Documentation (not needed for runtime; keep hermes-plugin embedded by harnesses.rs)
 docs/
 *.md
 !README.md
+!hermes-plugin/
+!hermes-plugin/**
 
 # IDE
 .vscode

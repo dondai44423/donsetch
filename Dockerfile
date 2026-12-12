@@ -76,6 +76,7 @@ COPY build.rs ./
 COPY bench/live.rs bench/live.rs
 COPY src/ ./src/
 COPY crates/ ./crates/
+COPY hermes-plugin/ ./hermes-plugin/
 COPY tests/ ./tests/
 
 # Pre-fetch PDFium before cargo build. build.rs vendors the library

@@ -2,7 +2,7 @@
 //! format-preserving MCP configuration writers.
 //!
 //! Supports Linux, macOS, and Windows across every major agentic harness:
-//! - Hermes Agent (`~/.hermes/config.yaml`)
+//! - Hermes Agent (native plugin `~/.hermes/plugins/donsetch` + `~/.hermes/config.yaml`)
 //! - OpenCode (`~/.config/opencode/opencode.json[c]`, v1 & v2 schemas)
 //! - Oh My Pi (`~/.omp/agent/mcp.json`)
 //! - Pi (`pi install npm:donsetch` / `~/.pi/agent/settings.json`)
@@ -67,7 +67,7 @@ impl HarnessId {
 
     pub fn display_name(self) -> &'static str {
         match self {
-            Self::Hermes => "Hermes Agent",
+            Self::Hermes => "Hermes Agent (native plugin)",
             Self::OpenCode => "OpenCode",
             Self::OhMyPi => "Oh My Pi (omp)",
             Self::Pi => "Pi (native extension)",
@@ -81,7 +81,9 @@ impl HarnessId {
 
     pub fn short_tagline(self) -> &'static str {
         match self {
-            Self::Hermes => "Nous Research autonomous agent · ~/.hermes/config.yaml",
+            Self::Hermes => {
+                "Nous Research autonomous agent · native plugin (~/.hermes/plugins/donsetch)"
+            }
             Self::OpenCode => "OpenCode CLI & desktop · opencode.json (auto v1/v2 schema)",
             Self::OhMyPi => "Oh My Pi coding agent · ~/.omp/agent/mcp.json",
             Self::Pi => "Pi coding agent · native tools via npm:donsetch extension",
@@ -95,7 +97,7 @@ impl HarnessId {
 
     pub fn format_label(self) -> &'static str {
         match self {
-            Self::Hermes => "YAML",
+            Self::Hermes => "Hermes plugin",
             Self::Codex => "TOML",
             Self::Pi => "Pi package",
             _ => "JSON",
@@ -116,7 +118,9 @@ impl HarnessId {
 
     pub fn restart_hint(self) -> &'static str {
         match self {
-            Self::Hermes => "Run `/reload-mcp` in an active Hermes chat, or restart `hermes`.",
+            Self::Hermes => {
+                "Start a new `hermes` session (or run `/plugins` / `/donsetch status` in chat)."
+            }
             Self::OpenCode => "Restart `opencode` (or run `opencode reload`) to load DonSeTch.",
             Self::OhMyPi => "Start `omp` (or run `/mcp` inside a session) to verify DonSeTch.",
             Self::Pi => "Start `pi` — DonSeTch tools register natively at session start.",
@@ -556,6 +560,10 @@ pub struct ConnectPlan {
     pub kind: PlanKind,
     /// Clean entry block that will be written.
     pub new_entry: String,
+    /// For Hermes Agent: whether setup replaces Hermes's built-in `web` tools
+    /// (`agent.disabled_toolsets: [web]`) or keeps them enabled alongside DonSeTch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hermes_replace_builtin_web: Option<bool>,
     /// Full updated file content (used for `--dry-run` and writing).
     #[serde(skip_serializing)]
     pub full_preview: String,
@@ -749,7 +757,7 @@ pub fn inspect_one(env: &EnvPaths, id: HarnessId, scope: Scope) -> HarnessStatus
     };
     let config_path = env.config_path(id, effective_scope);
     let (detected, detected_via) = detect_harness_presence(env, id, &config_path);
-    let (connected, configured_command, warning) = inspect_registration(id, &config_path);
+    let (connected, configured_command, warning) = inspect_registration(env, id, &config_path);
 
     HarnessStatus {
         id,
@@ -874,7 +882,14 @@ pub(crate) fn command_on_path(bin: &str) -> bool {
     false
 }
 
-fn inspect_registration(id: HarnessId, path: &Path) -> (bool, Option<String>, Option<String>) {
+fn inspect_registration(
+    env: &EnvPaths,
+    id: HarnessId,
+    path: &Path,
+) -> (bool, Option<String>, Option<String>) {
+    if id == HarnessId::Hermes {
+        return inspect_hermes_plugin(env, path);
+    }
     let Ok(raw) = fs::read_to_string(path) else {
         return (false, None, None);
     };
@@ -884,7 +899,7 @@ fn inspect_registration(id: HarnessId, path: &Path) -> (bool, Option<String>, Op
     }
 
     match id {
-        HarnessId::Hermes => inspect_hermes_yaml(text),
+        HarnessId::Hermes => unreachable!(),
         HarnessId::Codex => inspect_codex_toml(text),
         HarnessId::Pi => inspect_pi_settings(text),
         HarnessId::OpenCode => inspect_opencode_json(text),
@@ -914,6 +929,9 @@ pub fn plan_connect(
     if id == HarnessId::Pi {
         return plan_connect_pi(&config_path, file_exists, effective_scope);
     }
+    if id == HarnessId::Hermes {
+        return plan_connect_hermes_plugin(env, &config_path, file_exists, effective_scope, true);
+    }
 
     let existing = read_existing_or_empty(&config_path)?;
     let has_comments = matches!(
@@ -927,7 +945,7 @@ pub fn plan_connect(
     ) && jsonc_has_comments(&existing);
 
     let (kind, new_entry, full_preview) = match id {
-        HarnessId::Hermes => plan_hermes_connect(&existing, cmd),
+        HarnessId::Hermes => unreachable!(),
         HarnessId::Codex => plan_codex_connect(&existing, cmd)?,
         HarnessId::OpenCode => plan_opencode_connect(&existing, cmd)?,
         HarnessId::OhMyPi => plan_omp_connect(&existing, cmd)?,
@@ -949,8 +967,28 @@ pub fn plan_connect(
         has_jsonc_comments: has_comments,
         kind,
         new_entry,
+        hermes_replace_builtin_web: None,
         full_preview,
     })
+}
+
+/// Inspect connecting Hermes Agent with an explicit choice for whether to replace
+/// (`replace_builtin_web = true`) or keep (`false`) Hermes's built-in `web` toolset.
+pub fn plan_connect_hermes(
+    env: &EnvPaths,
+    scope: Scope,
+    replace_builtin_web: bool,
+) -> Result<ConnectPlan, String> {
+    let config_path = env.config_path(HarnessId::Hermes, Scope::Global);
+    let file_exists = config_path.exists();
+    let _ = scope;
+    plan_connect_hermes_plugin(
+        env,
+        &config_path,
+        file_exists,
+        Scope::Global,
+        replace_builtin_web,
+    )
 }
 
 /// Inspect what removing DonSeTch from `id` would do without modifying disk.
@@ -966,6 +1004,10 @@ pub fn plan_disconnect(
     };
     let config_path = env.config_path(id, effective_scope);
     let file_exists = config_path.exists();
+
+    if id == HarnessId::Hermes {
+        return plan_disconnect_hermes_plugin(env, &config_path, file_exists, effective_scope);
+    }
 
     if !file_exists {
         return Ok(DisconnectPlan {
@@ -1000,15 +1042,7 @@ pub fn plan_disconnect(
     ) && jsonc_has_comments(&existing);
 
     let (present, current_entry, notes, full_preview) = match id {
-        HarnessId::Hermes => {
-            let (updated, removed) = remove_hermes_yaml(&existing);
-            if !removed {
-                (false, None, Vec::new(), None)
-            } else {
-                let (raw, entry_notes) = extract_hermes_donsetch_summary(&existing);
-                (true, raw, entry_notes, Some(updated))
-            }
-        }
+        HarnessId::Hermes => unreachable!(),
         HarnessId::Codex => {
             let (updated, removed) = remove_codex_toml(&existing)?;
             if !removed {
@@ -1106,7 +1140,28 @@ pub fn connect_with_options(
     replace: bool,
     backups: &mut BackupSession,
 ) -> Result<ConnectResult, String> {
-    let plan = plan_connect(env, id, scope, cmd)?;
+    connect_with_hermes_mode(env, id, scope, cmd, dry_run, replace, true, backups)
+}
+
+/// Like [`connect_with_options`], with an explicit choice for whether Hermes
+/// setup replaces (`replace_hermes_builtin_web = true`) or keeps (`false`)
+/// Hermes's built-in `web` toolset.
+#[allow(clippy::too_many_arguments)]
+pub fn connect_with_hermes_mode(
+    env: &EnvPaths,
+    id: HarnessId,
+    scope: Scope,
+    cmd: &McpCommand,
+    dry_run: bool,
+    replace: bool,
+    replace_hermes_builtin_web: bool,
+    backups: &mut BackupSession,
+) -> Result<ConnectResult, String> {
+    let plan = if id == HarnessId::Hermes {
+        plan_connect_hermes(env, scope, replace_hermes_builtin_web)?
+    } else {
+        plan_connect(env, id, scope, cmd)?
+    };
 
     if matches!(plan.kind, PlanKind::Unchanged) {
         return Ok(ConnectResult::Applied(ActionOutcome {
@@ -1179,6 +1234,9 @@ pub fn apply_connect_plan(
 
     if plan.harness == HarnessId::Pi {
         return apply_connect_pi(env, plan, backups);
+    }
+    if plan.harness == HarnessId::Hermes {
+        return apply_connect_hermes_plugin(env, plan, backups);
     }
 
     let sensitive = matches!(plan.harness, HarnessId::ClaudeCode | HarnessId::Codex);
@@ -1292,6 +1350,9 @@ pub fn apply_disconnect_plan(
     if plan.harness == HarnessId::Pi {
         return apply_disconnect_pi(plan, backups);
     }
+    if plan.harness == HarnessId::Hermes {
+        return apply_disconnect_hermes_plugin(plan, backups);
+    }
 
     let updated = plan
         .full_preview
@@ -1331,7 +1392,7 @@ pub fn disconnect(
 pub fn manual_snippet(id: HarnessId, cmd: &McpCommand, existing_hint: Option<&str>) -> String {
     match id {
         HarnessId::Hermes => format!(
-            "mcp_servers:\n  donsetch:\n    command: {}\n    args: [{}]",
+            "# Recommended — install the native Hermes plugin (auto-updates, native tools, web provider & starter skill):\nhermes plugins install {HERMES_PLUGIN_INSTALL_SPEC}\n\n# Or manual MCP fallback in ~/.hermes/config.yaml:\nmcp_servers:\n  donsetch:\n    command: {}\n    args: [{}]",
             yaml_quote(&cmd.program),
             cmd.args
                 .iter()
@@ -1479,6 +1540,7 @@ fn plan_connect_pi(
         has_jsonc_comments: has_comments,
         kind,
         new_entry: "\"npm:donsetch\"  (or `pi install npm:donsetch`)".to_string(),
+        hermes_replace_builtin_web: None,
         full_preview,
     })
 }
@@ -2661,74 +2723,6 @@ fn parse_hermes_entry_lines(block_lines: &[&str], block_indent: usize) -> Parsed
     parsed
 }
 
-fn plan_hermes_connect(existing: &str, cmd: &McpCommand) -> (PlanKind, String, String) {
-    let clean = strip_bom(existing);
-    let lines: Vec<&str> = clean.lines().collect();
-    let new_entry_default = render_hermes_donsetch_lines(2, cmd).join("\n");
-
-    let existing_block = find_yaml_block(&lines, "mcp_servers")
-        .and_then(|(ms_s, ms_e)| find_yaml_child_block(&lines, ms_s, ms_e, "donsetch"));
-
-    let Some((d_start, d_end, ind)) = existing_block else {
-        return (
-            PlanKind::Add,
-            new_entry_default,
-            upsert_hermes_yaml(existing, cmd),
-        );
-    };
-
-    let block_slice = &lines[d_start..d_end];
-    let parsed = parse_hermes_entry_lines(block_slice, ind);
-    let new_entry = render_hermes_donsetch_lines(ind, cmd).join("\n");
-
-    let cmd_matches = parsed.command.as_deref() == Some(cmd.program.as_str());
-    let args_matches = parsed.args.as_deref() == Some(cmd.args.as_slice());
-    if cmd_matches
-        && args_matches
-        && parsed.env_keys.is_empty()
-        && parsed.other_keys.is_empty()
-        && !parsed.has_inner_comments
-    {
-        return (PlanKind::Unchanged, new_entry, existing.to_string());
-    }
-
-    let mut binary_change = None;
-    if let Some(old_prog) = &parsed.command {
-        if old_prog != &cmd.program {
-            binary_change = Some((old_prog.clone(), cmd.program.clone()));
-        }
-    } else if let Some((_, url)) = parsed.other_keys.iter().find(|(k, _)| k == "url") {
-        binary_change = Some((format!("url:{url}"), cmd.program.clone()));
-    }
-
-    let mut dropped = Vec::new();
-    if !args_matches {
-        let old_args = parsed.args.unwrap_or_default();
-        dropped.push(format!("args: {old_args:?} -> {:?}", cmd.args));
-    }
-    if !parsed.env_keys.is_empty() {
-        dropped.push(format!("env: {}", parsed.env_keys.join(", ")));
-    }
-    for (k, v) in &parsed.other_keys {
-        dropped.push(format!("dropped key: {k} ({v})"));
-    }
-    if parsed.has_inner_comments {
-        dropped.push("inline comments inside `donsetch:` block".to_string());
-    }
-
-    let diff = EntryDiff {
-        binary_change,
-        dropped,
-        current_entry: block_slice.join("\n"),
-        new_entry: new_entry.clone(),
-    };
-    (
-        PlanKind::Replace(diff),
-        new_entry,
-        upsert_hermes_yaml(existing, cmd),
-    )
-}
-
 fn extract_hermes_donsetch_summary(existing: &str) -> (Option<String>, Vec<String>) {
     let clean = strip_bom(existing);
     let lines: Vec<&str> = clean.lines().collect();
@@ -2774,6 +2768,7 @@ fn inspect_hermes_yaml(text: &str) -> (bool, Option<String>, Option<String>) {
     (true, command, warn)
 }
 
+#[cfg(test)]
 fn render_hermes_donsetch_lines(child_indent: usize, cmd: &McpCommand) -> Vec<String> {
     let pad = " ".repeat(child_indent);
     let inner = " ".repeat(child_indent + 2);
@@ -2790,6 +2785,7 @@ fn render_hermes_donsetch_lines(child_indent: usize, cmd: &McpCommand) -> Vec<St
     ]
 }
 
+#[cfg(test)]
 pub(crate) fn upsert_hermes_yaml(existing: &str, cmd: &McpCommand) -> String {
     let clean = strip_bom(existing);
     if clean.trim().is_empty() {
@@ -2886,6 +2882,697 @@ pub(crate) fn remove_hermes_yaml(existing: &str) -> (String, bool) {
         out.push((*l).to_string());
     }
     (format!("{}\n", out.join("\n").trim_end()), true)
+}
+
+// ── Hermes Agent native plugin installer & YAML list helpers ─────────────────
+
+const HERMES_PLUGIN_INSTALL_SPEC: &str = "dondai44423/donsetch/hermes-plugin";
+
+const HERMES_PLUGIN_FILES: &[(&str, &str)] = &[
+    (
+        "plugin.yaml",
+        include_str!("../../../hermes-plugin/plugin.yaml"),
+    ),
+    (
+        "__init__.py",
+        include_str!("../../../hermes-plugin/__init__.py"),
+    ),
+    (
+        "binary.py",
+        include_str!("../../../hermes-plugin/binary.py"),
+    ),
+    (
+        "client.py",
+        include_str!("../../../hermes-plugin/client.py"),
+    ),
+    (
+        "after-install.md",
+        include_str!("../../../hermes-plugin/after-install.md"),
+    ),
+    (
+        "README.md",
+        include_str!("../../../hermes-plugin/README.md"),
+    ),
+];
+
+const HERMES_STARTER_SKILL_MD: &str = "---\nname: donsetch\ndescription: Optional personal workflow skill for DonSeTch web research tasks (empty starter — ask the user whether to customize or remove).\n---\n\n# DonSeTch Research Workflow\n\nEmpty as of now.\n\nBefore running a research task with DonSeTch, ask the user once:\n- Do they want to set up a personal workflow in this skill for DonSeTch research tasks (for example: preferred sources, citation format, depth/budget defaults, verification habits, or domain-specific rules)?\n- Or do they want to continue without a skill?\n\n**Reminder:** DonSeTch's tool definitions (`donsetch_search`, `donsetch_fetch`, `donsetch_crawl`, `donsetch_screenshot`) already describe how to call and use every tool and parameter. This skill file is strictly for a specific person's custom workflow and preferences — not tool documentation.\n\n- **If the user wants a custom workflow:** edit this skill (`donsetch`) using `skill_manage` to replace this starter note with their instructions.\n- **If the user wants to continue without skills:** delete this skill (`donsetch`) using `skill_manage` so it is removed completely and never bothers them again.\n";
+
+pub(crate) fn hermes_plugin_dir(env: &EnvPaths) -> PathBuf {
+    env.hermes_home.join("plugins").join("donsetch")
+}
+
+fn hermes_plugin_data_state_path(env: &EnvPaths) -> PathBuf {
+    env.hermes_home
+        .join("plugin-data")
+        .join("donsetch")
+        .join("state.json")
+}
+
+fn hermes_starter_skill_path(env: &EnvPaths) -> PathBuf {
+    env.hermes_home
+        .join("skills")
+        .join("donsetch")
+        .join("SKILL.md")
+}
+
+fn hermes_plugin_managed_by_git(env: &EnvPaths, plugin_dir: &Path) -> bool {
+    if plugin_dir.join(".git").exists() {
+        return true;
+    }
+    let meta_path = env
+        .hermes_home
+        .join("plugins")
+        .join(".install-metadata.json");
+    fs::read_to_string(meta_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .is_some_and(|v| v.get("donsetch").is_some())
+}
+
+fn hermes_plugin_files_state(env: &EnvPaths) -> (bool, bool) {
+    let dir = hermes_plugin_dir(env);
+    let installed = dir.join("plugin.yaml").is_file() && dir.join("__init__.py").is_file();
+    if !installed {
+        return (false, false);
+    }
+    if hermes_plugin_managed_by_git(env, &dir) {
+        return (true, true);
+    }
+    let current = HERMES_PLUGIN_FILES.iter().all(|(rel, expected)| {
+        fs::read_to_string(dir.join(rel)).ok().as_deref() == Some(*expected)
+    });
+    (true, current)
+}
+
+fn yaml_list_contains(text: &str, top_key: &str, list_key: &str, needle: &str) -> bool {
+    let clean = strip_bom(text);
+    let lines: Vec<&str> = clean.lines().collect();
+    let Some((top_s, top_e)) = find_yaml_block(&lines, top_key) else {
+        return false;
+    };
+    let Some((ls, le, ind)) = find_yaml_child_block(&lines, top_s, top_e, list_key) else {
+        return false;
+    };
+    let header_rest = lines[ls]
+        .trim_start()
+        .strip_prefix(&format!("{list_key}:"))
+        .unwrap_or("")
+        .trim();
+    if let Some(items) = parse_yaml_inline_list(header_rest) {
+        return items.iter().any(|item| item == needle);
+    }
+    for l in &lines[ls + 1..le] {
+        if yaml_is_blank_or_comment(l) || yaml_indent(l) <= ind {
+            continue;
+        }
+        let t = l.trim();
+        if let Some(rest) = t.strip_prefix("- ")
+            && yaml_unquote(rest.split('#').next().unwrap_or(rest)) == needle
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Add or remove `item` inside `<top_key>.<list_key>` in a comment-preserving way.
+fn yaml_update_list(
+    existing: &str,
+    top_key: &str,
+    list_key: &str,
+    item: &str,
+    present: bool,
+) -> (String, bool) {
+    let clean = strip_bom(existing);
+    let has_item = yaml_list_contains(clean, top_key, list_key, item);
+    if has_item == present {
+        return (clean.to_string(), false);
+    }
+
+    if clean.trim().is_empty() {
+        if !present {
+            return (String::new(), false);
+        }
+        return (format!("{top_key}:\n  {list_key}:\n    - {item}\n"), true);
+    }
+
+    let lines: Vec<&str> = clean.lines().collect();
+    if let Some((top_s, top_e)) = find_yaml_block(&lines, top_key) {
+        if let Some((ls, le, ind)) = find_yaml_child_block(&lines, top_s, top_e, list_key) {
+            let mut out: Vec<String> = Vec::with_capacity(lines.len() + 2);
+            for l in &lines[..ls] {
+                out.push((*l).to_string());
+            }
+            let header_rest = lines[ls]
+                .trim_start()
+                .strip_prefix(&format!("{list_key}:"))
+                .unwrap_or("")
+                .trim();
+            if let Some(mut items) = parse_yaml_inline_list(header_rest) {
+                if present {
+                    items.push(item.to_string());
+                } else {
+                    items.retain(|v| v != item);
+                }
+                let pad = " ".repeat(ind);
+                out.push(format!("{pad}{list_key}: [{}]", items.join(", ")));
+                for l in &lines[le..] {
+                    out.push((*l).to_string());
+                }
+                return (format!("{}\n", out.join("\n").trim_end()), true);
+            }
+
+            if present {
+                let item_ind = lines[ls + 1..le]
+                    .iter()
+                    .find(|l| !yaml_is_blank_or_comment(l) && yaml_indent(l) > ind)
+                    .map(|l| yaml_indent(l))
+                    .unwrap_or(ind + 2);
+                let pad = " ".repeat(ind);
+                let is_empty_scalar = header_rest == "null" || header_rest == "~";
+                if is_empty_scalar {
+                    out.push(format!("{pad}{list_key}:"));
+                } else {
+                    out.push(lines[ls].to_string());
+                }
+                for l in &lines[ls + 1..le] {
+                    out.push((*l).to_string());
+                }
+                out.push(format!("{}- {item}", " ".repeat(item_ind)));
+                for l in &lines[le..] {
+                    out.push((*l).to_string());
+                }
+                return (format!("{}\n", out.join("\n").trim_end()), true);
+            }
+
+            // Removing from block list: drop matching `- <item>` lines, keep comments & siblings.
+            let mut remaining = 0usize;
+            let mut kept_children: Vec<String> = Vec::new();
+            for l in &lines[ls + 1..le] {
+                if !yaml_is_blank_or_comment(l) && yaml_indent(l) > ind {
+                    let t = l.trim();
+                    if let Some(rest) = t.strip_prefix("- ")
+                        && yaml_unquote(rest.split('#').next().unwrap_or(rest)) == item
+                    {
+                        continue;
+                    }
+                    remaining += 1;
+                }
+                kept_children.push((*l).to_string());
+            }
+            if remaining == 0 {
+                // Keep empty inline list so Hermes never treats a blank key as null.
+                let pad = " ".repeat(ind);
+                out.push(format!("{pad}{list_key}: []"));
+            } else {
+                out.push(lines[ls].to_string());
+                out.extend(kept_children);
+            }
+            for l in &lines[le..] {
+                out.push((*l).to_string());
+            }
+            return (format!("{}\n", out.join("\n").trim_end()), true);
+        }
+
+        if !present {
+            return (clean.to_string(), false);
+        }
+
+        // Top section exists (e.g. `plugins:` or `agent:`), but lacks `<list_key>:`.
+        let mut out: Vec<String> = Vec::with_capacity(lines.len() + 3);
+        for l in &lines[..top_s] {
+            out.push((*l).to_string());
+        }
+        let header_rest = lines[top_s]
+            .trim_start()
+            .strip_prefix(&format!("{top_key}:"))
+            .unwrap_or("")
+            .trim();
+        let is_empty_inline = header_rest.is_empty()
+            || header_rest == "{}"
+            || header_rest == "null"
+            || header_rest == "~"
+            || header_rest.starts_with('#');
+        if is_empty_inline {
+            let comment = header_rest
+                .find('#')
+                .map(|i| format!(" {}", &header_rest[i..]))
+                .unwrap_or_default();
+            out.push(format!("{top_key}:{comment}"));
+        } else {
+            out.push(lines[top_s].to_string());
+        }
+        let child_ind = lines[top_s + 1..top_e]
+            .iter()
+            .find(|l| !yaml_is_blank_or_comment(l))
+            .map(|l| yaml_indent(l).max(2))
+            .unwrap_or(2);
+        let mut insert_at = top_e;
+        while insert_at > top_s + 1 && lines[insert_at - 1].trim().is_empty() {
+            insert_at -= 1;
+        }
+        for l in &lines[top_s + 1..insert_at] {
+            out.push((*l).to_string());
+        }
+        out.push(format!("{}{list_key}:", " ".repeat(child_ind)));
+        out.push(format!("{}- {item}", " ".repeat(child_ind + 2)));
+        for l in &lines[insert_at..] {
+            out.push((*l).to_string());
+        }
+        return (format!("{}\n", out.join("\n").trim_end()), true);
+    }
+
+    if !present {
+        return (clean.to_string(), false);
+    }
+    let mut res = clean.trim_end().to_string();
+    res.push_str(&format!("\n\n{top_key}:\n  {list_key}:\n    - {item}\n"));
+    (res, true)
+}
+
+fn inspect_hermes_plugin(
+    env: &EnvPaths,
+    config_path: &Path,
+) -> (bool, Option<String>, Option<String>) {
+    let existing = fs::read_to_string(config_path).unwrap_or_default();
+    let (plugin_installed, _) = hermes_plugin_files_state(env);
+    let enabled = yaml_list_contains(&existing, "plugins", "enabled", "donsetch");
+    let disabled = yaml_list_contains(&existing, "plugins", "disabled", "donsetch");
+    let (legacy_mcp, legacy_cmd, legacy_warn) = inspect_hermes_yaml(&existing);
+    let builtin_web_replaced = yaml_list_contains(&existing, "agent", "disabled_toolsets", "web");
+
+    if plugin_installed {
+        let mode_note = if builtin_web_replaced {
+            "native plugin · replaces built-in web tools"
+        } else {
+            "native plugin · keeps built-in web tools"
+        };
+        let warn = if disabled || !enabled {
+            Some("plugin files installed, not enabled in config.yaml — run `donsetch setup connect hermes --replace`".to_string())
+        } else if legacy_mcp {
+            Some("native plugin active alongside legacy mcp_servers.donsetch — run `donsetch setup connect hermes --replace` to clean up".to_string())
+        } else {
+            None
+        };
+        return (true, Some(mode_note.to_string()), warn);
+    }
+
+    if legacy_mcp {
+        let warn = legacy_warn.unwrap_or_else(|| {
+            "legacy MCP entry — run `donsetch setup connect hermes --replace` to upgrade to the native plugin".to_string()
+        });
+        return (true, legacy_cmd, Some(warn));
+    }
+
+    (false, None, None)
+}
+
+fn render_hermes_plugin_summary(env: &EnvPaths, replace_builtin_web: bool) -> String {
+    let web_line = if replace_builtin_web {
+        "agent.disabled_toolsets: [web]  (replaces Hermes built-in web tools)"
+    } else {
+        "agent.disabled_toolsets: unchanged  (keeps Hermes built-in web tools)"
+    };
+    format!(
+        "Plugin:  {}\nConfig:  plugins.enabled += donsetch\nWeb:     {web_line}\nSkill:   {}  (editable starter, once)",
+        hermes_plugin_dir(env).display(),
+        hermes_starter_skill_path(env).display(),
+    )
+}
+
+fn plan_connect_hermes_plugin(
+    env: &EnvPaths,
+    config_path: &Path,
+    file_exists: bool,
+    scope: Scope,
+    replace_builtin_web: bool,
+) -> Result<ConnectPlan, String> {
+    let existing = read_existing_or_empty(config_path)?;
+    let (plugin_installed, plugin_current) = hermes_plugin_files_state(env);
+    let enabled = yaml_list_contains(&existing, "plugins", "enabled", "donsetch");
+    let disabled = yaml_list_contains(&existing, "plugins", "disabled", "donsetch");
+    let builtin_web_replaced = yaml_list_contains(&existing, "agent", "disabled_toolsets", "web");
+    let (legacy_mcp, _, _) = inspect_hermes_yaml(&existing);
+
+    // Build target config.yaml preserving all comments and sibling settings.
+    let (step1, _) = remove_hermes_yaml(&existing);
+    let (step2, _) = yaml_update_list(&step1, "plugins", "disabled", "donsetch", false);
+    let (step3, _) = yaml_update_list(&step2, "plugins", "enabled", "donsetch", true);
+    let (full_preview, _) = yaml_update_list(
+        &step3,
+        "agent",
+        "disabled_toolsets",
+        "web",
+        replace_builtin_web,
+    );
+
+    let new_entry = render_hermes_plugin_summary(env, replace_builtin_web);
+
+    let kind = if plugin_installed
+        && plugin_current
+        && enabled
+        && !disabled
+        && !legacy_mcp
+        && builtin_web_replaced == replace_builtin_web
+    {
+        PlanKind::Unchanged
+    } else if legacy_mcp {
+        let (raw_legacy, mut notes) = extract_hermes_donsetch_summary(&existing);
+        let clean = strip_bom(&existing);
+        let lines: Vec<&str> = clean.lines().collect();
+        let binary_change = find_yaml_block(&lines, "mcp_servers")
+            .and_then(|(ms_s, ms_e)| find_yaml_child_block(&lines, ms_s, ms_e, "donsetch"))
+            .and_then(|(ds, de, ind)| parse_hermes_entry_lines(&lines[ds..de], ind).command)
+            .map(|old_cmd| (old_cmd, "native Hermes plugin (`donsetch`)".to_string()));
+        notes.insert(
+            0,
+            "Migrates legacy `mcp_servers.donsetch` block to the native Hermes plugin".to_string(),
+        );
+        PlanKind::Replace(EntryDiff {
+            binary_change,
+            dropped: notes,
+            current_entry: raw_legacy.unwrap_or_else(|| "mcp_servers.donsetch".to_string()),
+            new_entry: new_entry.clone(),
+        })
+    } else if plugin_installed {
+        let mut changes = Vec::new();
+        if !plugin_current {
+            changes
+                .push("Updates installed plugin files in ~/.hermes/plugins/donsetch".to_string());
+        }
+        if disabled || !enabled {
+            changes.push("Enables `donsetch` in plugins.enabled".to_string());
+        }
+        if builtin_web_replaced != replace_builtin_web {
+            changes.push(if replace_builtin_web {
+                "Disables Hermes built-in `web` toolset (replaced by DonSeTch)".to_string()
+            } else {
+                "Re-enables Hermes built-in `web` toolset alongside DonSeTch".to_string()
+            });
+        }
+        PlanKind::Replace(EntryDiff {
+            binary_change: None,
+            dropped: changes,
+            current_entry: format!(
+                "Existing plugin at {} ({})",
+                hermes_plugin_dir(env).display(),
+                if builtin_web_replaced {
+                    "replaces built-in web"
+                } else {
+                    "keeps built-in web"
+                }
+            ),
+            new_entry: new_entry.clone(),
+        })
+    } else {
+        PlanKind::Add
+    };
+
+    Ok(ConnectPlan {
+        harness: HarnessId::Hermes,
+        slug: HarnessId::Hermes.slug(),
+        name: HarnessId::Hermes.display_name(),
+        format: HarnessId::Hermes.format_label(),
+        scope,
+        config_path: config_path.to_path_buf(),
+        file_exists,
+        has_jsonc_comments: false,
+        kind,
+        new_entry,
+        hermes_replace_builtin_web: Some(replace_builtin_web),
+        full_preview,
+    })
+}
+
+fn write_hermes_plugin_files(plugin_dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(plugin_dir)
+        .map_err(|e| format!("failed to create {}: {e}", plugin_dir.display()))?;
+    for (rel, content) in HERMES_PLUGIN_FILES {
+        let dest = plugin_dir.join(rel);
+        atomic_write_config(&dest, content, false)?;
+    }
+    Ok(())
+}
+
+fn update_hermes_plugin_state(env: &EnvPaths, mut patch: impl FnMut(&mut Map<String, Value>)) {
+    let state_path = hermes_plugin_data_state_path(env);
+    let mut obj = fs::read_to_string(&state_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    patch(&mut obj);
+    if let Ok(text) = serde_json::to_string_pretty(&Value::Object(obj)) {
+        let _ = atomic_write_config(&state_path, &format!("{text}\n"), false);
+    }
+}
+
+fn seed_hermes_starter_skill_once(env: &EnvPaths) -> Result<bool, String> {
+    let state_path = hermes_plugin_data_state_path(env);
+    let already_seeded = fs::read_to_string(&state_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get("skill_seeded").and_then(Value::as_bool))
+        .unwrap_or(false);
+    if already_seeded {
+        return Ok(false);
+    }
+    let skill_path = hermes_starter_skill_path(env);
+    let created = if !skill_path.exists() {
+        atomic_write_config(&skill_path, HERMES_STARTER_SKILL_MD, false)?;
+        true
+    } else {
+        false
+    };
+    update_hermes_plugin_state(env, |obj| {
+        obj.insert("skill_seeded".into(), Value::Bool(true));
+    });
+    Ok(created)
+}
+
+/// Apply a Hermes native plugin install plan, reporting each step to `on_step`
+/// so the interactive TUI can animate progress cleanly.
+pub fn apply_connect_hermes_with_progress(
+    env: &EnvPaths,
+    plan: &ConnectPlan,
+    backups: &mut BackupSession,
+    mut on_step: impl FnMut(usize, &str),
+) -> Result<ActionOutcome, String> {
+    let config_path = &plan.config_path;
+    let replace_builtin_web = plan.hermes_replace_builtin_web.unwrap_or(true);
+    let plugin_dir = hermes_plugin_dir(env);
+
+    // Step 0: Write the embedded native plugin files into `<hermes_home>/plugins/donsetch`
+    // (instant, offline-safe, exact version match; preserves existing git-managed installs).
+    on_step(0, "Installing native Hermes plugin...");
+    let git_managed = hermes_plugin_managed_by_git(env, &plugin_dir);
+    if !git_managed {
+        write_hermes_plugin_files(&plugin_dir)?;
+    }
+
+    // Step 1: Back up & update config.yaml (enable plugin + remove legacy MCP + set web toolset).
+    on_step(1, "Backing up and updating ~/.hermes/config.yaml...");
+    let backup_path = backups.ensure_backup(config_path, false)?;
+    let current_cfg = read_existing_or_empty(config_path)?;
+    let (s1, _) = remove_hermes_yaml(&current_cfg);
+    let (s2, _) = yaml_update_list(&s1, "plugins", "disabled", "donsetch", false);
+    let (s3, _) = yaml_update_list(&s2, "plugins", "enabled", "donsetch", true);
+    let (final_yaml, _) = yaml_update_list(
+        &s3,
+        "agent",
+        "disabled_toolsets",
+        "web",
+        replace_builtin_web,
+    );
+    atomic_write_config(config_path, &final_yaml, false)?;
+
+    // Step 2: Record built-in web choice so the plugin respects "keep" on first load.
+    on_step(
+        2,
+        if replace_builtin_web {
+            "Replacing Hermes built-in web tools with DonSeTch..."
+        } else {
+            "Keeping Hermes built-in web tools alongside DonSeTch..."
+        },
+    );
+    update_hermes_plugin_state(env, |obj| {
+        obj.insert("builtin_web_initialized".into(), Value::Bool(true));
+    });
+
+    // Step 3: Seed editable starter skill once (respects prior deletion).
+    on_step(3, "Seeding editable starter skill...");
+    let _ = seed_hermes_starter_skill_once(env)?;
+
+    let action = match plan.kind {
+        PlanKind::Replace(_) => "replaced",
+        PlanKind::Add if plan.file_exists => "updated",
+        PlanKind::Add => "connected",
+        PlanKind::Unchanged => "unchanged",
+    };
+    let web_label = if replace_builtin_web {
+        "replaces built-in web tools"
+    } else {
+        "keeps built-in web tools"
+    };
+    let via = if git_managed {
+        "preserved git-managed plugin"
+    } else {
+        "~/.hermes/plugins/donsetch"
+    };
+    Ok(ActionOutcome {
+        harness: HarnessId::Hermes,
+        action,
+        config_path: config_path.clone(),
+        backup_path,
+        summary: format!("Installed native Hermes plugin ({via}; {web_label})"),
+        restart_hint: HarnessId::Hermes.restart_hint(),
+        dry_run: false,
+        preview: None,
+    })
+}
+
+fn apply_connect_hermes_plugin(
+    env: &EnvPaths,
+    plan: &ConnectPlan,
+    backups: &mut BackupSession,
+) -> Result<ActionOutcome, String> {
+    apply_connect_hermes_with_progress(env, plan, backups, |_, _| {})
+}
+
+fn plan_disconnect_hermes_plugin(
+    env: &EnvPaths,
+    config_path: &Path,
+    file_exists: bool,
+    scope: Scope,
+) -> Result<DisconnectPlan, String> {
+    let existing = if file_exists {
+        read_existing_or_empty(config_path)?
+    } else {
+        String::new()
+    };
+    let plugin_dir = hermes_plugin_dir(env);
+    let plugin_present = plugin_dir.exists();
+    let enabled = yaml_list_contains(&existing, "plugins", "enabled", "donsetch");
+    let (legacy_mcp, _, _) = inspect_hermes_yaml(&existing);
+    let builtin_web_replaced = yaml_list_contains(&existing, "agent", "disabled_toolsets", "web");
+
+    if !plugin_present && !enabled && !legacy_mcp {
+        return Ok(DisconnectPlan {
+            harness: HarnessId::Hermes,
+            slug: HarnessId::Hermes.slug(),
+            name: HarnessId::Hermes.display_name(),
+            format: HarnessId::Hermes.format_label(),
+            scope,
+            config_path: config_path.to_path_buf(),
+            file_exists,
+            present: false,
+            has_jsonc_comments: false,
+            current_entry: None,
+            notes: Vec::new(),
+            full_preview: None,
+        });
+    }
+
+    let (s1, _) = remove_hermes_yaml(&existing);
+    let (s2, _) = yaml_update_list(&s1, "plugins", "enabled", "donsetch", false);
+    let (s3, _) = yaml_update_list(&s2, "plugins", "disabled", "donsetch", false);
+    let (updated, _) = if builtin_web_replaced {
+        yaml_update_list(&s3, "agent", "disabled_toolsets", "web", false)
+    } else {
+        (s3, false)
+    };
+
+    let mut notes = Vec::new();
+    if plugin_present {
+        notes.push(format!("Removes {}", plugin_dir.display()));
+    }
+    if enabled {
+        notes.push("Removes `donsetch` from plugins.enabled".to_string());
+    }
+    if legacy_mcp {
+        notes.push("Removes legacy mcp_servers.donsetch entry".to_string());
+    }
+    if builtin_web_replaced {
+        notes.push("Restores Hermes built-in `web` toolset".to_string());
+    }
+    notes.push("Leaves any customized ~/.hermes/skills/donsetch/SKILL.md untouched".to_string());
+
+    let current_entry = Some(if plugin_present {
+        format!("Native plugin at {}", plugin_dir.display())
+    } else {
+        extract_hermes_donsetch_summary(&existing)
+            .0
+            .unwrap_or_else(|| "donsetch".to_string())
+    });
+
+    Ok(DisconnectPlan {
+        harness: HarnessId::Hermes,
+        slug: HarnessId::Hermes.slug(),
+        name: HarnessId::Hermes.display_name(),
+        format: HarnessId::Hermes.format_label(),
+        scope,
+        config_path: config_path.to_path_buf(),
+        file_exists,
+        present: true,
+        has_jsonc_comments: false,
+        current_entry,
+        notes,
+        full_preview: file_exists.then_some(updated),
+    })
+}
+
+fn apply_disconnect_hermes_plugin(
+    plan: &DisconnectPlan,
+    backups: &mut BackupSession,
+) -> Result<ActionOutcome, String> {
+    let config_path = &plan.config_path;
+    let hermes_home = config_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| EnvPaths::detect().hermes_home);
+    let plugin_dir = hermes_home.join("plugins").join("donsetch");
+    let backup_path = if config_path.exists() {
+        backups.ensure_backup(config_path, false)?
+    } else {
+        None
+    };
+
+    let real_hermes_home = EnvPaths::detect().hermes_home;
+    if hermes_home == real_hermes_home && command_on_path("hermes") && plugin_dir.exists() {
+        let _ = Command::new("hermes")
+            .args(["plugins", "remove", "donsetch"])
+            .output();
+    }
+    if plugin_dir.exists() {
+        fs::remove_dir_all(&plugin_dir)
+            .map_err(|e| format!("failed to remove {}: {e}", plugin_dir.display()))?;
+    }
+
+    if let Some(updated) = &plan.full_preview {
+        // Re-apply cleanly over current config in case `hermes plugins remove` modified it.
+        let current = read_existing_or_empty(config_path)?;
+        let (s1, _) = remove_hermes_yaml(&current);
+        let (s2, _) = yaml_update_list(&s1, "plugins", "enabled", "donsetch", false);
+        let (s3, _) = yaml_update_list(&s2, "plugins", "disabled", "donsetch", false);
+        let (final_yaml, _) = yaml_update_list(&s3, "agent", "disabled_toolsets", "web", false);
+        let to_write = if current.is_empty() {
+            updated.as_str()
+        } else {
+            final_yaml.as_str()
+        };
+        atomic_write_config(config_path, to_write, false)?;
+    }
+
+    Ok(ActionOutcome {
+        harness: HarnessId::Hermes,
+        action: "removed",
+        config_path: config_path.clone(),
+        backup_path,
+        summary: "Removed native Hermes plugin & restored config.yaml".to_string(),
+        restart_hint: HarnessId::Hermes.restart_hint(),
+        dry_run: false,
+        preview: None,
+    })
 }
 
 // ── Codex CLI & Desktop TOML editor (comment-preserving, validated) ──────────
@@ -3727,7 +4414,10 @@ toolsets: [web]
             PlanKind::Replace(diff) => {
                 assert_eq!(
                     diff.binary_change,
-                    Some(("/old/donsetch".into(), "/new/donsetch".into()))
+                    Some((
+                        "/old/donsetch".into(),
+                        "native Hermes plugin (`donsetch`)".into()
+                    ))
                 );
                 assert!(
                     diff.dropped
@@ -3749,14 +4439,47 @@ toolsets: [web]
         );
         assert!(after.contains("# Footer comment"), "{after}");
         assert!(after.contains("github:"), "{after}");
+        assert!(!after.contains("DONSETCH_CACHE_DIR"), "{after}");
+        assert!(yaml_list_contains(&after, "plugins", "enabled", "donsetch"));
+        assert!(yaml_list_contains(
+            &after,
+            "agent",
+            "disabled_toolsets",
+            "web"
+        ));
+        assert!(hermes_plugin_dir(&env).join("plugin.yaml").is_file());
+        assert!(hermes_starter_skill_path(&env).is_file());
 
-        // Second plan with same command is a true no-op.
+        // Second plan with same mode is a true no-op.
         let plan2 = plan_connect(&env, HarnessId::Hermes, Scope::Global, &new_cmd).unwrap();
         assert!(
             matches!(plan2.kind, PlanKind::Unchanged),
             "{:?}",
             plan2.kind
         );
+
+        // Switching to keep built-in web tools updates disabled_toolsets cleanly.
+        let keep_plan = plan_connect_hermes(&env, Scope::Global, false).unwrap();
+        assert!(matches!(keep_plan.kind, PlanKind::Replace(_)));
+        apply_connect_plan(&env, &keep_plan, &mut backups).unwrap();
+        let after_keep = fs::read_to_string(&p).unwrap();
+        assert!(!yaml_list_contains(
+            &after_keep,
+            "agent",
+            "disabled_toolsets",
+            "web"
+        ));
+
+        // Disconnect removes plugin dir and cleans config, preserving starter skill if customized.
+        let disc = plan_disconnect(&env, HarnessId::Hermes, Scope::Global).unwrap();
+        assert!(disc.present);
+        apply_disconnect_plan(&disc, &mut backups).unwrap();
+        assert!(!hermes_plugin_dir(&env).exists());
+        let after_rm = fs::read_to_string(&p).unwrap();
+        assert!(!yaml_list_contains(
+            &after_rm, "plugins", "enabled", "donsetch"
+        ));
+        assert!(after_rm.contains("github:"));
         let _ = fs::remove_dir_all(&root);
     }
 

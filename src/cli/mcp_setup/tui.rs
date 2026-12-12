@@ -29,6 +29,12 @@ enum Modal {
         plan: Box<ConnectPlan>,
         scroll: usize,
     },
+    HermesInstallAnim {
+        replace_builtin_web: bool,
+        summary: String,
+        backup_note: String,
+        started_at: Instant,
+    },
     ConfirmConnectAll {
         plans: Vec<ConnectPlan>,
         unchanged: Vec<String>,
@@ -156,6 +162,13 @@ impl SetupApp {
     }
 
     fn apply_confirmed_connect(&mut self, plan: &ConnectPlan) {
+        if matches!(plan.kind, PlanKind::Unchanged) {
+            self.set_toast(
+                format!("✓ {} is already up to date — no changes needed", plan.name),
+                false,
+            );
+            return;
+        }
         match harnesses::apply_connect_plan(&self.env, plan, &mut self.backups) {
             Ok(outcome) => {
                 self.flash_row = Some((self.selected, Instant::now() + Duration::from_millis(450)));
@@ -165,9 +178,18 @@ impl SetupApp {
                     .and_then(|p| p.file_name())
                     .map(|n| format!(" (backup: {})", n.to_string_lossy()))
                     .unwrap_or_default();
-                self.set_toast(format!("✓ {}{backup_note}", outcome.summary), false);
+                let summary = outcome.summary.clone();
+                self.set_toast(format!("✓ {summary}{backup_note}"), false);
                 self.record_change(outcome);
                 self.refresh();
+                if plan.harness == HarnessId::Hermes {
+                    self.modal = Some(Modal::HermesInstallAnim {
+                        replace_builtin_web: plan.hermes_replace_builtin_web.unwrap_or(true),
+                        summary,
+                        backup_note,
+                        started_at: Instant::now(),
+                    });
+                }
             }
             Err(e) => {
                 self.set_toast(format!("✗ {e}"), true);
@@ -367,9 +389,27 @@ impl SetupApp {
     fn handle_key(&mut self, key: KeyEvent) -> bool {
         if let Some(modal) = self.modal.take() {
             match modal {
-                Modal::ConfirmConnect { plan, mut scroll } => match key {
+                Modal::ConfirmConnect {
+                    mut plan,
+                    mut scroll,
+                } => match key {
                     KeyEvent::Char('y') | KeyEvent::Char('Y') => {
                         self.apply_confirmed_connect(&plan);
+                    }
+                    KeyEvent::Tab
+                    | KeyEvent::Char('w')
+                    | KeyEvent::Char('W')
+                    | KeyEvent::Left
+                    | KeyEvent::Right
+                        if plan.harness == HarnessId::Hermes =>
+                    {
+                        let next_replace = !plan.hermes_replace_builtin_web.unwrap_or(true);
+                        if let Ok(updated) =
+                            harnesses::plan_connect_hermes(&self.env, self.scope, next_replace)
+                        {
+                            *plan = updated;
+                        }
+                        self.modal = Some(Modal::ConfirmConnect { plan, scroll });
                     }
                     KeyEvent::Esc
                     | KeyEvent::Char('n')
@@ -398,6 +438,11 @@ impl SetupApp {
                     _ => {
                         self.modal = Some(Modal::ConfirmConnect { plan, scroll });
                     }
+                },
+                Modal::HermesInstallAnim { .. } => match key {
+                    KeyEvent::Ctrl('c') => return true,
+                    // Any key dismisses the completion animation cleanly.
+                    _ => {}
                 },
                 Modal::ConfirmConnectAll {
                     plans,
@@ -879,10 +924,13 @@ impl SetupApp {
                 ));
             } else {
                 let action_msg = match item.id {
+                    HarnessId::Hermes => {
+                        "Press [Enter] to install the native Hermes plugin (choose replace/keep built-in web tools)."
+                    }
                     HarnessId::Pi => {
                         "Press [Enter] to review and install the native Pi extension (`pi install npm:donsetch`)."
                     }
-                    HarnessId::Hermes | HarnessId::Codex => {
+                    HarnessId::Codex => {
                         "Press [Enter] to review changes and register DonSeTch (preserves comments; backs up existing file)."
                     }
                     _ => {
@@ -911,6 +959,81 @@ impl SetupApp {
                 out.push(format!("  {title}"));
                 out.push(format!("  {}", term::fg_muted(&"\u{2500}".repeat(inner))));
                 render_scrollable_lines(&styled_lines, *scroll, budget.saturating_sub(3), out);
+            }
+            Modal::HermesInstallAnim {
+                replace_builtin_web,
+                summary,
+                backup_note,
+                started_at,
+            } => {
+                let elapsed_ms = started_at.elapsed().as_millis() as usize;
+                let step_done = (elapsed_ms / 180).min(4);
+                let spinner_frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+                let spin = spinner_frames[self.tick % spinner_frames.len()];
+                let bar_w = inner.min(44);
+                let filled = ((elapsed_ms.min(720) * bar_w) / 720).min(bar_w);
+                let bar = format!(
+                    "{}{}",
+                    term::fg_crimson(&"━".repeat(filled)),
+                    term::fg_muted(&"─".repeat(bar_w.saturating_sub(filled)))
+                );
+                let title = if step_done >= 4 {
+                    term::fg_emerald("✓ Hermes Agent Native Plugin Installed")
+                } else {
+                    term::fg_crimson(&format!("{spin} Installing DonSeTch for Hermes Agent..."))
+                };
+                out.push(format!("  {title}"));
+                out.push(format!("  {}", term::fg_muted(&"\u{2500}".repeat(inner))));
+                out.push(String::new());
+                out.push(format!(
+                    "  {bar}  {}%",
+                    ((elapsed_ms.min(720) * 100) / 720).min(100)
+                ));
+                out.push(String::new());
+
+                let steps = [
+                    "Install native plugin into ~/.hermes/plugins/donsetch",
+                    "Back up & enable `donsetch` in ~/.hermes/config.yaml",
+                    if *replace_builtin_web {
+                        "Replace Hermes built-in `web` tools (agent.disabled_toolsets: [web])"
+                    } else {
+                        "Keep Hermes built-in `web` tools alongside DonSeTch"
+                    },
+                    "Seed one-time editable starter skill (~/.hermes/skills/donsetch/SKILL.md)",
+                ];
+                for (i, label) in steps.iter().enumerate() {
+                    let line = if i < step_done {
+                        format!(
+                            "  {}  {}",
+                            term::fg_emerald("✓"),
+                            term::fg_white_bold(label)
+                        )
+                    } else if i == step_done {
+                        format!("  {}  {}", term::fg_gold(spin), term::fg_cyan(label))
+                    } else {
+                        format!("  {}  {}", term::fg_dim("○"), term::fg_dim(label))
+                    };
+                    out.push(line);
+                }
+                if step_done >= 4 {
+                    out.push(String::new());
+                    out.push(format!(
+                        "  {}",
+                        term::fg_emerald(&term::truncate_plain(
+                            &format!("{summary}{backup_note}"),
+                            inner
+                        ))
+                    ));
+                    out.push(format!(
+                        "  {}",
+                        term::fg_dim("Next: start a new `hermes` session (or run `/donsetch status` in chat).")
+                    ));
+                    out.push(String::new());
+                    out.push(format!(
+                        "  {} Continue",
+                        term::pill_badge_crimson(" Any key ")
+                    ));
+                }
             }
             Modal::ConfirmConnectAll {
                 plans,
@@ -1098,6 +1221,43 @@ fn build_confirm_connect_lines(plan: &ConnectPlan, inner: usize) -> (String, Vec
         }
     }
 
+    if plan.harness == HarnessId::Hermes {
+        let replace_web = plan.hermes_replace_builtin_web.unwrap_or(true);
+        lines.push(String::new());
+        lines.push(format!(
+            "{}  {}",
+            term::fg_white_bold("Hermes Built-in Web Tools"),
+            term::fg_dim("[Tab / W to toggle]")
+        ));
+        if replace_web {
+            lines.push(format!(
+                "  {} {}",
+                term::fg_emerald("●"),
+                term::fg_white_bold(
+                    "Replace Hermes built-in web tools with DonSeTch  (recommended · zero overlap)"
+                )
+            ));
+            lines.push(format!(
+                "  {} {}",
+                term::fg_dim("○"),
+                term::fg_dim("Keep Hermes built-in web tools enabled alongside DonSeTch")
+            ));
+        } else {
+            lines.push(format!(
+                "  {} {}",
+                term::fg_dim("○"),
+                term::fg_dim(
+                    "Replace Hermes built-in web tools with DonSeTch  (recommended · zero overlap)"
+                )
+            ));
+            lines.push(format!(
+                "  {} {}",
+                term::fg_cyan("●"),
+                term::fg_white_bold("Keep Hermes built-in web tools enabled alongside DonSeTch")
+            ));
+        }
+    }
+
     if let PlanKind::Replace(diff) = &plan.kind {
         lines.push(String::new());
         if let Some((old_bin, new_bin)) = &diff.binary_change {
@@ -1143,11 +1303,20 @@ fn build_confirm_connect_lines(plan: &ConnectPlan, inner: usize) -> (String, Vec
     }
 
     lines.push(String::new());
-    lines.push(format!(
-        "{} Confirm & write    {} Cancel",
-        term::pill_badge_crimson(" Y "),
-        term::pill_inactive_tab(" N / Esc ")
-    ));
+    if plan.harness == HarnessId::Hermes {
+        lines.push(format!(
+            "{} Confirm & install    {} Toggle built-in web    {} Cancel",
+            term::pill_badge_crimson(" Y "),
+            term::pill_inactive_tab(" Tab / W "),
+            term::pill_inactive_tab(" N / Esc ")
+        ));
+    } else {
+        lines.push(format!(
+            "{} Confirm & write    {} Cancel",
+            term::pill_badge_crimson(" Y "),
+            term::pill_inactive_tab(" N / Esc ")
+        ));
+    }
     (title, lines)
 }
 
@@ -1200,6 +1369,45 @@ fn build_confirm_all_lines(
                 term::fg_gold("Note: JSONC comments will be reformatted (saved in backup)")
             ));
         }
+        if plan.harness == HarnessId::Hermes {
+            let replace_web = plan.hermes_replace_builtin_web.unwrap_or(true);
+            lines.push(String::new());
+            lines.push(format!(
+                "{}  {}",
+                term::fg_white_bold("Hermes Built-in Web Tools"),
+                term::fg_dim("[Tab / W to toggle]")
+            ));
+            if replace_web {
+                lines.push(format!(
+                "  {} {}",
+                term::fg_emerald("●"),
+                term::fg_white_bold(
+                    "Replace Hermes built-in web tools with DonSeTch  (recommended · zero overlap)"
+                )
+            ));
+                lines.push(format!(
+                    "  {} {}",
+                    term::fg_dim("○"),
+                    term::fg_dim("Keep Hermes built-in web tools enabled alongside DonSeTch")
+                ));
+            } else {
+                lines.push(format!(
+                "  {} {}",
+                term::fg_dim("○"),
+                term::fg_dim(
+                    "Replace Hermes built-in web tools with DonSeTch  (recommended · zero overlap)"
+                )
+            ));
+                lines.push(format!(
+                    "  {} {}",
+                    term::fg_cyan("●"),
+                    term::fg_white_bold(
+                        "Keep Hermes built-in web tools enabled alongside DonSeTch"
+                    )
+                ));
+            }
+        }
+
         if let PlanKind::Replace(diff) = &plan.kind {
             if let Some((old_bin, new_bin)) = &diff.binary_change {
                 for wrapped in term::wrap_plain(
@@ -1354,6 +1562,12 @@ pub fn run_embedded(scope: Scope, style: CommandStyle) -> io::Result<Vec<ActionO
         app.tick = app.tick.wrapping_add(1);
         if app.boot_sweep < 200 {
             app.boot_sweep += 4;
+        }
+        // Auto-close Hermes install animation cleanly after completion pause (~1.6 s).
+        if let Some(Modal::HermesInstallAnim { started_at, .. }) = &app.modal
+            && started_at.elapsed() >= Duration::from_millis(1600)
+        {
+            app.modal = None;
         }
     }
 
@@ -1542,6 +1756,57 @@ mod tests {
         // Cancel leaves Claude Code untouched.
         app.handle_key(KeyEvent::Esc);
         assert_eq!(fs::read_to_string(&claude_path).unwrap(), "{}\n");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hermes_tui_defaults_to_replace_builtin_web_and_toggles_cleanly() {
+        let (root, env) = temp_env();
+        let cfg_path = env.config_path(HarnessId::Hermes, Scope::Global);
+        fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+        fs::write(&cfg_path, "model: claude-sonnet\n").unwrap();
+
+        let style = CommandStyle::Custom("/opt/donsetch".into());
+        let mut app = SetupApp::new(env.clone(), Scope::Global, style);
+        select_harness(&mut app, HarnessId::Hermes);
+
+        // Enter opens ConfirmConnect defaulting to replacing Hermes built-in web tools.
+        app.handle_key(KeyEvent::Enter);
+        match &app.modal {
+            Some(Modal::ConfirmConnect { plan, .. }) => {
+                assert_eq!(plan.hermes_replace_builtin_web, Some(true));
+            }
+            other => panic!("expected ConfirmConnect, got {other:?}"),
+        }
+
+        // Pressing Tab toggles to keeping built-in web tools.
+        app.handle_key(KeyEvent::Tab);
+        match &app.modal {
+            Some(Modal::ConfirmConnect { plan, .. }) => {
+                assert_eq!(plan.hermes_replace_builtin_web, Some(false));
+            }
+            other => panic!("expected ConfirmConnect, got {other:?}"),
+        }
+
+        // Pressing `y` installs the native plugin, respects "keep" choice, and shows animation modal.
+        app.handle_key(KeyEvent::Char('y'));
+        assert!(matches!(
+            app.modal,
+            Some(Modal::HermesInstallAnim {
+                replace_builtin_web: false,
+                ..
+            })
+        ));
+        let cfg = fs::read_to_string(&cfg_path).unwrap();
+        assert!(cfg.contains("donsetch"), "{cfg}");
+        assert!(!cfg.contains("disabled_toolsets"), "{cfg}");
+        assert!(
+            env.hermes_home
+                .join("plugins/donsetch/plugin.yaml")
+                .is_file()
+        );
+        assert!(env.hermes_home.join("skills/donsetch/SKILL.md").is_file());
 
         let _ = fs::remove_dir_all(&root);
     }

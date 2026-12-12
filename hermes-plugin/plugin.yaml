@@ -1,0 +1,50 @@
+manifest_version: 2
+name: donsetch
+label: "DonSeTch"
+version: "5.7.12"
+description: "Keyless local web search, browserless + Tier-2 fetch, site-model crawl, PDF extraction, and screenshots powered by DonSeTch."
+author: "DonSeTch Contributors"
+license: "AGPL-3.0-only"
+homepage: "https://github.com/dondai44423/donsetch"
+requires_hermes: ">=0.19"
+kind: standalone
+tags:
+  - web
+  - search
+  - fetch
+  - crawl
+  - screenshot
+  - pdf
+  - keyless
+provides_tools:
+  - donsetch_search
+  - donsetch_fetch
+  - donsetch_crawl
+  - donsetch_screenshot
+provides_web_providers:
+  - donsetch
+config_schema:
+  binary_path:
+    type: str
+    default: ""
+    description: "Optional explicit path to the donsetch executable (auto-detected when empty)."
+  auto_install:
+    type: bool
+    default: true
+    description: "Automatically download the SHA-256 verified official donsetch binary on first use if missing."
+  auto_update:
+    type: bool
+    default: true
+    description: "Automatically update the managed donsetch binary during Hermes idle maintenance."
+  replace_builtin_web:
+    type: bool
+    default: true
+    description: "Disable Hermes built-in web tools (agent.disabled_toolsets: [web]) once on first load so DonSeTch replaces them cleanly."
+  seed_starter_skill:
+    type: bool
+    default: true
+    description: "Seed an editable starter skill (~/.hermes/skills/donsetch/SKILL.md) once on first load; stays removed if deleted."
+  request_timeout_s:
+    type: int
+    default: 120
+    description: "Default timeout in seconds for tool calls (automatically extended for longer crawl/fetch deadlines)."

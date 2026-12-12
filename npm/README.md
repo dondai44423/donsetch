@@ -24,7 +24,7 @@ The first `donsetch` command downloads a SHA256-verified release binary (includi
 | Platform / Agent | Install or connect |
 |---|---|
 | **Interactive Agent Setup** *(all supported agents)* | `donsetch setup` |
-| **Hermes Agent** *(`~/.hermes/config.yaml`)* | `donsetch setup connect hermes` |
+| **Hermes Agent** *(native plugin)* | `hermes plugins install dondai44423/donsetch/hermes-plugin` *(or `donsetch setup connect hermes`)* |
 | **OpenCode** *(`~/.config/opencode/opencode.json`)* | `donsetch setup connect opencode` |
 | **Oh My Pi (`omp`)** *(`~/.omp/agent/mcp.json`)* | `donsetch setup connect omp` |
 | **Pi** *(native extension)* | `pi install npm:donsetch` *(or `donsetch setup connect pi`)* |
@@ -53,7 +53,7 @@ For manual setup in any MCP client, run `donsetch setup snippet [agent]` or add 
 }
 ```
 
-For **Hermes** (`~/.hermes/config.yaml`), **OpenCode** (`opencode.json`), **Codex** (`~/.codex/config.toml`), or **HTTP transport** (`donsetch mcp --http --port 8765`), run `donsetch setup snippet` or see the [setup guide](https://github.com/dondai44423/donsetch/blob/master/docs/setup.md#connect-your-agent-mcp-over-stdio).
+For **Hermes Agent** (native plugin via `hermes plugins install dondai44423/donsetch/hermes-plugin` or `donsetch setup connect hermes`), **OpenCode** (`opencode.json`), **Codex** (`~/.codex/config.toml`), or **HTTP transport** (`donsetch mcp --http --port 8765`), run `donsetch setup snippet` or see the [setup guide](https://github.com/dondai44423/donsetch/blob/master/docs/setup.md#connect-your-agent-mcp-over-stdio).
 
 ## Four tools
 

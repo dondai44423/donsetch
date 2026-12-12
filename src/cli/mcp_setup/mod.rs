@@ -159,12 +159,13 @@ pub async fn run_cli(args: &[String]) {
 fn connect_spec() -> cli::args::Spec<'static> {
     cli::args::Spec::new(
         "setup connect",
-        "donsetch setup connect <agent|all> [--project] [--use-path] [--npx] [--command PATH] [--replace | --force] [--dry-run] [--json]",
+        "donsetch setup connect <agent|all> [--project] [--use-path] [--npx] [--command PATH] [--keep-builtin-web] [--replace | --force] [--dry-run] [--json]",
         &[
             "--project",
             "--global",
             "--use-path",
             "--npx",
+            "--keep-builtin-web",
             "--replace",
             "--force",
             "--dry-run",
@@ -328,6 +329,7 @@ fn cmd_connect(args: &[String]) {
     let json_mode = args.iter().any(|a| a == "--json");
     let dry_run = args.iter().any(|a| a == "--dry-run");
     let replace = args.iter().any(|a| a == "--replace" || a == "--force");
+    let replace_hermes_builtin_web = !args.iter().any(|a| a == "--keep-builtin-web");
     let scope = parse_scope(args);
     let style = parse_style(args);
     let env = EnvPaths::detect();
@@ -403,14 +405,26 @@ fn cmd_connect(args: &[String]) {
     let mut dry_run_plans: Vec<ConnectPlan> = Vec::new();
 
     for id in targets {
-        if dry_run
-            && !json_mode
-            && let Ok(plan) = harnesses::plan_connect(&env, id, scope, &cmd)
-        {
-            dry_run_plans.push(plan);
+        if dry_run && !json_mode {
+            let plan_res = if id == HarnessId::Hermes {
+                harnesses::plan_connect_hermes(&env, scope, replace_hermes_builtin_web)
+            } else {
+                harnesses::plan_connect(&env, id, scope, &cmd)
+            };
+            if let Ok(plan) = plan_res {
+                dry_run_plans.push(plan);
+            }
         }
-        match harnesses::connect_with_options(&env, id, scope, &cmd, dry_run, replace, &mut backups)
-        {
+        match harnesses::connect_with_hermes_mode(
+            &env,
+            id,
+            scope,
+            &cmd,
+            dry_run,
+            replace,
+            replace_hermes_builtin_web,
+            &mut backups,
+        ) {
             Ok(ConnectResult::Applied(outcome)) => outcomes.push(outcome),
             Ok(ConnectResult::Conflict(plan)) => conflicts.push(plan),
             Err(e) => errors.push((id, e)),
@@ -973,6 +987,10 @@ pub fn setup_help() {
     );
     println!();
     println!("  Options");
+    cli::print_opt(
+        "--keep-builtin-web",
+        "Hermes Agent only: keep Hermes's built-in web tools enabled alongside DonSeTch (default replaces them)",
+    );
     cli::print_opt(
         "--replace, --force",
         "Overwrite an existing `donsetch` entry that differs (without this, differing entries are left untouched with a diff)",

@@ -72,7 +72,7 @@ The first `donsetch` command downloads a SHA256-verified release binary (includi
 | Platform / Agent | Install or connect |
 |---|---|
 | **Interactive Agent Setup** *(all supported agents)* | `donsetch setup` *(or `donsetch settings server`)* |
-| **Hermes Agent** *(`~/.hermes/config.yaml`)* | `donsetch setup connect hermes` |
+| **Hermes Agent** *(native plugin)* | `hermes plugins install dondai44423/donsetch/hermes-plugin` *(or `donsetch setup connect hermes`)* |
 | **OpenCode** *(`~/.config/opencode/opencode.json`)* | `donsetch setup connect opencode` |
 | **Oh My Pi (`omp`)** *(`~/.omp/agent/mcp.json`)* | `donsetch setup connect omp` |
 | **Pi** *(native extension)* | `pi install npm:donsetch` *(or `donsetch setup connect pi`)* |
@@ -83,7 +83,7 @@ The first `donsetch` command downloads a SHA256-verified release binary (includi
 | **Homebrew** *(macOS / Linux)* | `brew tap dondai44423/donsetch && brew install donsetch` |
 | **Docker** *(GHCR, amd64/arm64)* | `docker run -i --rm --init ghcr.io/dondai44423/donsetch:latest` |
 
-Pi and DeepSeek Harness register native tools directly. For source builds, platform matrix, Docker HTTP mode, or installer troubleshooting, see the [setup guide](docs/setup.md).
+Hermes Agent, Pi, and DeepSeek Harness register native tools directly. For source builds, platform matrix, Docker HTTP mode, or installer troubleshooting, see the [setup guide](docs/setup.md).
 
 ### 2. Connect your agent
 
@@ -94,7 +94,7 @@ Run **`donsetch setup`** in your terminal to open the interactive setup UI: pick
 Or connect in a single non-interactive command (works on Linux, macOS, and Windows):
 
 ```bash
-donsetch setup connect hermes          # Hermes Agent (~/.hermes/config.yaml)
+donsetch setup connect hermes          # Hermes Agent (native plugin; add --keep-builtin-web to keep built-in web tools)
 donsetch setup connect opencode        # OpenCode (auto-detects v1 / v2 opencode.json)
 donsetch setup connect omp             # Oh My Pi (~/.omp/agent/mcp.json)
 donsetch setup connect pi              # Pi (native extension)
@@ -105,7 +105,7 @@ donsetch setup connect cursor          # Cursor (~/.cursor/mcp.json)
 donsetch setup connect all             # Auto-connect every detected agent on this machine
 ```
 
-Useful flags: `--replace` / `--force` (overwrite a customized existing `donsetch` entry — without this, differing entries are left untouched with a full old/new diff and non-zero exit), `--project` (write workspace-local config instead of global), `--npx` (use `npx -y donsetch` with no global install), `--dry-run` (preview before writing), `donsetch setup remove <agent>` (clean uninstall with backup), `donsetch setup status` (see what is detected and connected), and `donsetch setup test` (verify live JSON-RPC handshake and all 4 tools). Restart your agent after connecting.
+Useful flags: `--keep-builtin-web` (Hermes Agent only — keep Hermes's built-in `web` tools alongside DonSeTch instead of replacing them; toggleable interactively in `donsetch setup` with `Tab` / `W`), `--replace` / `--force` (overwrite a customized existing `donsetch` entry — without this, differing entries are left untouched with a full old/new diff and non-zero exit), `--project` (write workspace-local config instead of global), `--npx` (use `npx -y donsetch` with no global install), `--dry-run` (preview before writing), `donsetch setup remove <agent>` (clean uninstall with backup), `donsetch setup status` (see what is detected and connected), and `donsetch setup test` (verify live JSON-RPC handshake and all 4 tools). Restart your agent after connecting.
 
 *(`donsetch mcp` always starts the MCP server daemon — never the config editor. When started directly in a terminal, it prints a one-line hint pointing to `donsetch setup` on stderr and keeps serving on stdio.)*
 
@@ -126,14 +126,13 @@ Prefer to edit your config by hand or using another MCP host? Run **`donsetch se
 }
 ```
 
-**Hermes Agent** (`~/.hermes/config.yaml`):
+**Hermes Agent** *(native plugin — recommended)*:
 
-```yaml
-mcp_servers:
-  donsetch:
-    command: "donsetch"
-    args: ["mcp", "--supervised"]
+```bash
+hermes plugins install dondai44423/donsetch/hermes-plugin
 ```
+
+Zero Python dependencies and zero API keys: registers `donsetch_search`, `donsetch_fetch`, `donsetch_crawl`, and `donsetch_screenshot` natively (auto-discovering schemas from your `donsetch` binary and auto-downloading a SHA-256 verified binary if missing), replaces Hermes's built-in `web` tools cleanly by default (toggle anytime via `/donsetch builtin-web on` or `Tab`/`W` in `donsetch setup`), seeds an optional editable starter skill at `~/.hermes/skills/donsetch/SKILL.md` once (stays gone permanently if deleted), and supports `hermes plugins auto-update on` + daily binary updates. Manage in chat with `/donsetch [status|test|update|builtin-web|browser|skill]`. *(Manual MCP YAML fallback in `~/.hermes/config.yaml` is also printed by `donsetch setup snippet hermes`.)*
 
 **OpenCode** (`~/.config/opencode/opencode.json`):
 
