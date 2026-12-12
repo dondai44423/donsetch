@@ -439,11 +439,12 @@ impl SetupApp {
                         self.modal = Some(Modal::ConfirmConnect { plan, scroll });
                     }
                 },
-                Modal::HermesInstallAnim { .. } => match key {
-                    KeyEvent::Ctrl('c') => return true,
+                Modal::HermesInstallAnim { .. } => {
                     // Any key dismisses the completion animation cleanly.
-                    _ => {}
-                },
+                    if let KeyEvent::Ctrl('c') = key {
+                        return true;
+                    }
+                }
                 Modal::ConfirmConnectAll {
                     plans,
                     unchanged,
