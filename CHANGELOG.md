@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- **Windows: `donsetch update` failed with "rename old: Access is denied" while an MCP server from before the previous update was still running (`src/cli/update.rs`).** That server runs from `donsetch.exe.bak`, which Windows refuses to delete or replace. The updater now renames the old backup to `donsetch.exe.old-<pid>-<number>` instead, does the same for the sibling DLLs, and deletes these files in a later update or rollback, once nothing runs from them. A failed swap now also puts the previous backup back, and update and rollback errors name the files involved.
+- **Windows: `donsetch rollback` no longer loses the roll-forward copy while a server runs from the backup (`src/cli/rollback.rs`).**
+
 ## [5.7.13] - 2026-12-12
 
 ### Fixed

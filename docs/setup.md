@@ -294,5 +294,6 @@ For development, use the [contributor build ladder](../CONTRIBUTING.md#developme
 | Screenshot cannot launch | Run `doctor`, install Chromium/Chrome/Edge, or set `browser.chromium_path`. |
 | Search or egress is degraded | Run `doctor --deep`; inspect source status and [proxy checks](proxies.md#troubleshooting). |
 | A client still runs the old binary | Restart its MCP process after updating. |
+| `*.old-<pid>-<number>` files beside `donsetch.exe` (Windows) | Older versions that running MCP servers were started from. The next update or rollback after those servers exit deletes them. |
 
 `donsetch doctor --fix` repairs mechanical problems it can identify. `--json` adds machine-readable checks. `donsetch update` (`--check`, `--force`) installs or refreshes a release; `donsetch rollback` (`--check`) restores the previous binary. A major-version update asks for explicit confirmation; `--yes` is the unattended opt-in.
