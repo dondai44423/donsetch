@@ -5,6 +5,12 @@ use crate::{Class, Once, Request, Session};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// The identity an unseen origin is asked with first on this platform:
+/// `chrome-local` on Linux, `chrome-win` on Windows.
+fn home() -> &'static str {
+    crate::identity::first_contact()[0]
+}
+
 fn page(title: &str) -> String {
     format!(
         "<html><head><title>{title}</title></head><body><main>{}</main></body></html>",
@@ -562,7 +568,7 @@ fn a_named_vendor_sends_the_next_attempt_to_what_passed_it() {
     );
     let outcome = Session::new(false).fetch(&cold(server.url("/")));
     assert_eq!(outcome.class, Class::Content, "{:?}", outcome.attempts);
-    assert_eq!(tried(&outcome), ["chrome-local", "okhttp"]);
+    assert_eq!(tried(&outcome), [home(), "okhttp"]);
 }
 
 #[test]
@@ -582,7 +588,7 @@ fn a_human_check_costs_one_identity_beyond_the_class_that_saw_it() {
     );
     let outcome = Session::new(false).fetch(&cold(server.url("/")));
     assert_eq!(outcome.class, Class::WallInteraction);
-    assert_eq!(tried(&outcome), ["chrome-local", "plain"]);
+    assert_eq!(tried(&outcome), [home(), "plain"]);
     assert_eq!(
         server.hit_count(),
         2,
@@ -603,10 +609,14 @@ fn a_wall_that_outlasts_every_attempt_is_still_named_with_its_body() {
     );
     let outcome = Session::new(false).fetch(&cold(server.url("/")));
     assert_eq!(outcome.class, Class::WallInteraction);
-    assert_eq!(
-        tried(&outcome),
-        ["chrome-local", "plain", "chrome-android", "chrome-win"]
+    // The two that pass it follow, unless the first contact already was one.
+    let mut expected = vec![home(), "plain"];
+    expected.extend(
+        ["chrome-android", "chrome-win"]
+            .into_iter()
+            .filter(|name| *name != home()),
     );
+    assert_eq!(tried(&outcome), expected);
     assert_eq!(
         outcome.wall.as_ref().map(|wall| wall.vendor.as_str()),
         Some("datadome")
@@ -811,7 +821,7 @@ fn a_stored_winner_that_starts_failing_is_replaced_inside_one_encounter() {
     };
     assert_eq!(
         tried(&learn()),
-        ["chrome-local"],
+        [home()],
         "the browser class is the first contact and the stored winner"
     );
     refuse_plain.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -824,7 +834,7 @@ fn a_stored_winner_that_starts_failing_is_replaced_inside_one_encounter() {
         tried(&replaced)
     );
     let winner = replaced.identity.clone().expect("an identity");
-    assert_ne!(winner, "chrome-local");
+    assert_ne!(winner, home());
     assert_eq!(
         tried(&learn()),
         [winner.as_str()],
@@ -856,8 +866,10 @@ fn a_refused_connection_is_asked_once() {
     let outcome = Session::new(false).fetch(&chosen(format!("http://127.0.0.1:{port}/")));
     assert_eq!(outcome.class, Class::Network);
     assert_eq!(outcome.attempts.len(), 1, "{:?}", outcome.attempts);
+    // Windows retries a connect to a closed port for about 2 s before it
+    // reports the refusal; a second attempt would add another 2 s.
     assert!(
-        started.elapsed() < Duration::from_secs(2),
+        started.elapsed() < Duration::from_secs(3),
         "{:?}",
         started.elapsed()
     );

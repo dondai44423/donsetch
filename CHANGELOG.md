@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- **The fetch crate's test suite passes on Windows:** Windows gives a socket accepted from a non-blocking listener the listener's non-blocking mode, so the test server (`crates/fetch/src/testkit.rs`) read before the request arrived, got `WouldBlock`, and dropped the connection unanswered, failing 20–30 tests at random per run; the accepted socket is now made blocking on Windows. Four identity-order tests in `crates/fetch/src/session_tests.rs` expected `chrome-local` as the first contact, which is `chrome-win` on Windows, and now ask `identity::first_contact()` instead; the refused-connection test allows 3 s instead of 2 s, since Windows takes about 2 s to report a refused connection. Linux is unchanged.
+
 ## [5.7.11] - 2026-12-11
 
 ### Security
