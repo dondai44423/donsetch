@@ -519,3 +519,108 @@ fn native_es_modules_dynamic_import_meta_resolve_and_streaming_suspense_hydrate(
     assert!(content.document.contains("Streamed Heading"));
     assert!(content.text_chars >= 200);
 }
+
+/// DOMPurify's own `lookupGetter`, as 3.x ships it: the getter (or method) for
+/// `prop` found on `object` or up its prototype chain, else a function that
+/// returns null. Shared by the two tests below.
+const LOOKUP_GETTER: &str = r#"
+function lookupGetter(object, prop) {
+  while (object !== null) {
+    var desc = Object.getOwnPropertyDescriptor(object, prop);
+    if (desc) {
+      if (desc.get) return function (node) { return desc.get.call(node); };
+      if (typeof desc.value === "function") return function (node) { return desc.value.call(node); };
+    }
+    object = Object.getPrototypeOf(object);
+  }
+  return function () { return null; };
+}
+"#;
+
+#[test]
+fn node_identity_and_tree_links_are_prototype_getters() {
+    let script = format!(
+        r#"{LOOKUP_GETTER}
+(function () {{
+  var out = [];
+  ["nodeType", "nodeName", "ownerDocument", "parentNode", "childNodes"].forEach(function (prop) {{
+    var desc = Object.getOwnPropertyDescriptor(Node.prototype, prop);
+    out.push(prop + "=" + (desc && typeof desc.get === "function" ? "getter" : "missing"));
+  }});
+  var div = document.createElement("div");
+  var text = document.createTextNode("x");
+  div.appendChild(text);
+  out.push(lookupGetter(Node.prototype, "nodeName")(div) + "/" + lookupGetter(Node.prototype, "nodeType")(div));
+  out.push(lookupGetter(Node.prototype, "nodeName")(text) + "/" + lookupGetter(Node.prototype, "nodeType")(text));
+  out.push("parent=" + (lookupGetter(Element.prototype, "parentNode")(text) === div));
+  out.push("children=" + lookupGetter(Element.prototype, "childNodes")(div).length);
+  out.push("owner=" + (lookupGetter(Node.prototype, "ownerDocument")(div) === document));
+  // As in Chrome: no own copies on the instance, and no setter for the identity.
+  out.push("own=" + ["nodeType", "nodeName", "parentNode", "childNodes"].filter(function (p) {{
+    return Object.prototype.hasOwnProperty.call(div, p);
+  }}).join(","));
+  out.push("setter=" + ["nodeType", "nodeName"].filter(function (p) {{
+    return Object.getOwnPropertyDescriptor(Node.prototype, p).set !== undefined;
+  }}).join(","));
+  document.getElementById("root").textContent = out.join(" ");
+}})();"#
+    );
+    let server = Server::start(move |request| match request.path.as_str() {
+        "/repro.js" => Reply::ok(script.clone()),
+        _ => Reply::ok("ok"),
+    });
+    let html = r#"<html><head></head><body><div id="root"></div><script src="/repro.js"></script></body></html>"#;
+    let content = render(&server, html, 20).expect("content run");
+    assert!(
+        content.document.contains(
+            "nodeType=getter nodeName=getter ownerDocument=getter parentNode=getter childNodes=getter \
+             DIV/1 #text/3 parent=true children=1 owner=true own= setter="
+        ),
+        "Node.prototype must carry the accessors a library looks up: {} logs: {:?}",
+        content.document,
+        content.logs
+    );
+}
+
+#[test]
+fn a_dompurify_style_sanitize_walk_keeps_the_content() {
+    // The walk DOMPurify 3 runs over untrusted HTML, cut to what touched the
+    // host: names via the `Node.prototype` getter (`.toLowerCase()` threw when it
+    // was missing, which an app's error boundary turned into a "404" page), and
+    // a node whose `parentNode` getter reads null dropped as detached.
+    let script = format!(
+        r#"{LOOKUP_GETTER}
+(function () {{
+  var getNodeName = lookupGetter(Node.prototype, "nodeName");
+  var getNodeType = lookupGetter(Node.prototype, "nodeType");
+  var getParentNode = lookupGetter(Element.prototype, "parentNode");
+  var holder = document.createElement("div");
+  holder.innerHTML = '<p>First <b>bold</b> line</p><script>bad()</' + 'script><p>Second line</p>';
+  var walker = document.createNodeIterator(holder, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, null);
+  var drop = [], node;
+  while ((node = walker.nextNode())) {{
+    var name = getNodeName(node).toLowerCase();
+    if (node !== holder && getParentNode(node) === null) drop.push(node);
+    else if (getNodeType(node) === 1 && name === "script") drop.push(node);
+  }}
+  drop.forEach(function (n) {{ n.remove(); }});
+  document.getElementById("root").innerHTML = holder.innerHTML;
+}})();"#
+    );
+    let server = Server::start(move |request| match request.path.as_str() {
+        "/repro.js" => Reply::ok(script.clone()),
+        _ => Reply::ok("ok"),
+    });
+    let html = r#"<html><head></head><body><div id="root"></div><script src="/repro.js"></script></body></html>"#;
+    let content = render(&server, html, 20).expect("content run");
+    assert!(
+        content
+            .document
+            .contains("<p>First <b>bold</b> line</p><p>Second line</p>"),
+        "the sanitized markup must keep every allowed node: {} logs: {:?}",
+        content.document,
+        content.logs
+    );
+    // Negative: the walk still removes what it is meant to.
+    assert!(!content.document.contains("bad()"), "{}", content.document);
+}
