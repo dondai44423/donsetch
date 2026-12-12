@@ -211,6 +211,8 @@ struct Doc<'a> {
     /// with one.
     body: usize,
     headings: Vec<Heading>,
+    /// Where a word that is not in `text` is reported missing.
+    place: &'static str,
 }
 
 fn fence_open(line: &str) -> Option<(u8, usize)> {
@@ -563,6 +565,7 @@ impl<'a> Doc<'a> {
             text,
             body,
             headings,
+            place: "on the page",
         }
     }
 
@@ -1221,7 +1224,7 @@ fn render_focus(
     let absent_note = if absent.is_empty() {
         String::new()
     } else {
-        format!("; not on the page: {}", quoted_list(&absent))
+        format!("; not {}: {}", doc.place, quoted_list(&absent))
     };
     if best <= 0.0 {
         return Focused {
@@ -1583,7 +1586,7 @@ fn near_miss(doc: &Doc, lo: usize, hi: usize, term: &Term) -> String {
     if missing.is_empty() || missing.len() == term.words.len() {
         String::new()
     } else {
-        format!("; not on the page: {}", quoted_list(&missing))
+        format!("; not {}: {}", doc.place, quoted_list(&missing))
     }
 }
 
@@ -1609,19 +1612,25 @@ pub struct Rendered {
 /// of the document was not read (a partial listing, a size cap), which
 /// turns a probe's missing term into `unverified` rather than absent.
 pub fn render(markdown: &str, view: &View, incomplete: Option<&str>) -> Rendered {
-    render_with_lang(markdown, view, incomplete, None)
+    render_with_lang(markdown, view, incomplete, None, false)
 }
 
 /// Like [`render`], supplying the extracted document's language code so
 /// `focus` mode runs language-aware stemming and stopword filtering instead
-/// of falling back to `"unknown"`.
+/// of falling back to `"unknown"`. With `replayed`, `markdown` is the data of a
+/// replayed API request: a term missing from it is `unverified`, and missing
+/// words are reported as not in that data instead of not on the page.
 pub fn render_with_lang(
     markdown: &str,
     view: &View,
     incomplete: Option<&str>,
     doc_lang: Option<&str>,
+    replayed: bool,
 ) -> Rendered {
-    let doc = Doc::parse(markdown);
+    let mut doc = Doc::parse(markdown);
+    if replayed {
+        doc.place = "in the replayed data";
+    }
     let page = |text: &str, status: &'static str, state: Value| {
         let (slice, next, past_end) = window(text, view);
         Rendered {
@@ -1667,7 +1676,10 @@ pub fn render_with_lang(
     };
 
     if !view.must_contain.is_empty() {
-        let probed = render_probe(&doc, lo, hi, &view.must_contain, scope, incomplete);
+        let unread = replayed
+            .then_some("the page was not loaded, a saved API request was replayed instead")
+            .or(incomplete);
+        let probed = render_probe(&doc, lo, hi, &view.must_contain, scope, unread);
         return Rendered {
             text: probed.text,
             next_offset: None,

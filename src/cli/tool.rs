@@ -128,6 +128,7 @@ pub async fn run(cmd: &str, args: &[String]) -> u8 {
             // resolved by the next process. Emit reusable URLs instead (#374).
             d.search_handles = false;
             d.background_harvest = false;
+            d.cli = true;
             Arc::new(d)
         }
         Err(e) => {
@@ -548,6 +549,13 @@ fn stats_line(cmd: &str, result: &Value, content_len: usize) -> String {
                 && off > 0
             {
                 parts.push(format!("next_offset {off}"));
+            }
+            // The outcome for the saved contract after `--replay-contract off`.
+            // "used" marks a replay, for which the line has `fetch: replay`.
+            if let Some(fate) = sc.get("replay_contract").and_then(Value::as_str)
+                && fate != "used"
+            {
+                parts.push(format!("replay contract: {fate}"));
             }
             // A page the fetch read but found (almost) nothing on is not "ok":
             // the headline says what the meta says (`content_ok: false`).

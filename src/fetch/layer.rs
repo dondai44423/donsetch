@@ -36,6 +36,13 @@ tokio::task_local! {
     /// Optional explicit BCP-47 locale override for the current fetch call
     /// (from `web_fetch(..., lang=...)`), superseding `[persona] locale`.
     pub static CALLER_LANG: Option<String>;
+    /// Set while a `web_fetch(..., replay_contract="off")` call runs: its
+    /// document reads replay no saved contract.
+    pub(crate) static REPLAY_OFF: ();
+}
+
+pub(crate) fn replay_off() -> bool {
+    REPLAY_OFF.try_with(|_| ()).is_ok()
 }
 
 /// Format a BCP-47 language/locale tag (e.g. `en-US`, `de-DE`, `fr`) into a
@@ -273,6 +280,7 @@ impl LayerFetcher {
             request.pace = pace;
         }
         request.deadline = document_budget();
+        request.replay_off = replay_off();
         let cancel = donsetch_fetch::Cancel::new();
         request.policy = donsetch_fetch::Policy {
             hop: Some(hop_guard(Arc::clone(&refusal), document.gate, direct)),
@@ -412,10 +420,26 @@ impl LayerFetcher {
         self.session.learn_contract(contract);
     }
 
+    /// See [`donsetch_fetch::Session::settle_replay_off`].
+    pub(crate) fn settle_replay_off(
+        &self,
+        before: &donsetch_fetch::state::State,
+        url: &str,
+        final_url: &str,
+        loaded: bool,
+    ) -> &'static str {
+        self.session
+            .settle_replay_off(before, url, final_url, loaded)
+    }
+
     /// True when the session holds a mined request contract matching `(host, url)`.
     /// Also checks apex/www sibling host so contracts mined after an apex->www
-    /// redirect are still found before `tier2_first` fires the browser.
+    /// redirect are still found before `tier2_first` fires the browser. False in a
+    /// `replay_contract="off"` call, whose reads cannot use one.
     pub fn has_contract_for(&self, host: &str, url: &str) -> bool {
+        if replay_off() {
+            return false;
+        }
         if self.session.has_contract_for(host, url) {
             return true;
         }

@@ -232,7 +232,7 @@ When the local engine honestly cannot read a page — a challenge it cannot mint
 
 **The client stays consistent.** TLS, HTTP/2, headers, hints, and cookies belong to one identity. A clearance is spent by the identity that earned it. Successful identities and routes are learned per site.
 
-**JavaScript runs when it has a job.** A challenge can mint clearance in V8. An application shell can run its own program against a data-only DOM. Nothing is laid out or painted. When a successful content run reveals a reusable data request, the fetcher stores that request and replays it over HTTP on later encounters. A broken replay is discarded and re-learned.
+**JavaScript runs when it has a job.** A challenge can mint clearance in V8. An application shell can run its own program against a data-only DOM. Nothing is laid out or painted. When a successful content run reveals a reusable data request, the fetcher stores that request and replays it over HTTP on later encounters. A broken replay is discarded and re-learned. A reply built from a replay is marked `fetch: replay` (`transport: "replay"` over MCP) and starts with a note that the page was not loaded. With `--replay-contract off` (`replay_contract: "off"` over MCP), the page is loaded, and the saved request is removed once the page was read.
 
 **Search ranks evidence.** Sources are selected by query type, merged by measured index independence, and ranked with BM25+, RM3, and a compiled linear model for the query types where it won validation. No LLM, embeddings, or model download.
 

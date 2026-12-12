@@ -49,6 +49,9 @@ pub struct Daemon {
     /// rendered page returns immediately (0 ms harvest delay); one-shot CLI
     /// commands run bounded proofs inline before exiting.
     pub(crate) background_harvest: bool,
+    /// Set for a CLI call: hints in replies name the CLI flag instead of the tool
+    /// parameter.
+    pub(crate) cli: bool,
     history: Arc<std::sync::Mutex<crate::pages::history::PageHistory>>,
     /// Background route-memory prober handle;
     /// aborted on shutdown.
@@ -89,6 +92,7 @@ impl Daemon {
             handles: Arc::new(Mutex::new(crate::handles::HandleTable::load())),
             search_handles: true,
             background_harvest: true,
+            cli: false,
             history: Arc::new(std::sync::Mutex::new(
                 crate::pages::history::PageHistory::load(),
             )),

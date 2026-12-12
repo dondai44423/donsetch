@@ -669,3 +669,208 @@ fn working_content_beside_a_menu_is_mined_and_replayed() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// An app page whose menu is built from plain `div`s and comes from its own
+/// request, while the text of the page is in its script. Neither the page's
+/// markup nor the menu's response marks it as a menu.
+const DIV_MENU_SCRIPT: &str = r#"
+function add(parent, tag, text) {
+  var element = document.createElement(tag);
+  element.textContent = text;
+  parent.appendChild(element);
+  return element;
+}
+var app = document.getElementById('app');
+var menu = add(app, 'div', '');
+var content = add(app, 'div', '');
+for (var i = 1; i <= 12; i++) {
+  add(content, 'p', 'Paragraph ' + i + ' tells how the old workshop was moved across the river one winter, ' +
+    'with every bench, vise and drawer carried over the ice on two sledges by the members themselves.');
+}
+fetch('/api/menu.json').then(function (response) { return response.json(); }).then(function (data) {
+  data.items.forEach(function (item) { add(menu, 'div', item.title); });
+});
+"#;
+
+const MENU_WITHOUT_THE_PAGE: &str = r#"{"items":[
+  {"title":"Project history","slug":"/history"},
+  {"title":"User manual","slug":"/manual"},
+  {"title":"Parts list","slug":"/parts"},
+  {"title":"Workshop rules","slug":"/rules"}
+]}"#;
+
+/// The app of `DIV_MENU_SCRIPT` at `/`, `/old`, which redirects to it, and
+/// `/down`, which fails. The URL names the host `localhost`.
+fn div_menu_site() -> (Server, String) {
+    let full = |status: u16, kind: &str, body: &str| Reply::Full {
+        status,
+        headers: vec![("Content-Type".into(), kind.into())],
+        body: body.as_bytes().to_vec(),
+    };
+    let server = Server::start(move |request| match request.path.as_str() {
+        "/" => Reply::ok(SHELL),
+        "/old" => Reply::Redirect("/".into()),
+        "/app.js" => full(200, "text/javascript", DIV_MENU_SCRIPT),
+        "/api/menu.json" => full(200, "application/json", MENU_WITHOUT_THE_PAGE),
+        _ => full(503, "text/html", "<html><body>unavailable</body></html>"),
+    });
+    let url = server.url("/").replace("127.0.0.1", "localhost");
+    (server, url)
+}
+
+/// A contract for the menu's request, saved for the page at `shape`.
+fn saved_menu(base: &str, shape: &str) -> crate::MinedContract {
+    crate::MinedContract {
+        host: "localhost".into(),
+        identity: "chrome-local".into(),
+        shape: shape.into(),
+        method: "GET".into(),
+        url: format!("{base}api/menu.json"),
+        array_path: vec!["items".into()],
+        item_keys: vec!["title".into()],
+        title_field: vec!["title".into()],
+        min_items: 3,
+        // In the same second as the read that follows it.
+        mined_unix: crate::state::now_unix(),
+        ..Default::default()
+    }
+}
+
+/// One read, and with `off` what became of the saved contracts: the page counts
+/// as loaded when the engine classified it as content.
+fn read(session: &crate::Session, url: &str, off: bool) -> (crate::Outcome, &'static str) {
+    let before = session.state();
+    let outcome = session.fetch(&crate::Request {
+        pace: Duration::ZERO,
+        cache: false,
+        allow_private: true,
+        deadline: Duration::from_secs(8),
+        replay_off: off,
+        // The identity of `saved_menu`, on every platform.
+        identity: Some("chrome-local".into()),
+        ..crate::Request::new(url)
+    });
+    let settled = if off {
+        let loaded = outcome.class == Class::Content;
+        session.settle_replay_off(&before, url, &outcome.final_url, loaded)
+    } else {
+        ""
+    };
+    (outcome, settled)
+}
+
+fn route(session: &crate::Session) -> Option<String> {
+    session.state().origins["localhost"].route.clone()
+}
+
+#[test]
+fn off_drops_a_saved_menu_that_auto_keeps_replaying() {
+    let (server, url) = div_menu_site();
+    let dir = own_state("off-drops");
+    let file = dir.join("state.json");
+    crate::Session::at(&file).learn_contract(saved_menu(&url, "/"));
+    crate::Session::at(&file).learn_contract(saved_menu(&url, "/other"));
+    // A contract without a title is written as every earlier version wrote it.
+    let raw = std::fs::read_to_string(&file).unwrap();
+    assert!(!raw.contains("page_title"), "{raw}");
+
+    let session = crate::Session::at(&file);
+    for _ in 0..2 {
+        let (replayed, _) = read(&session, &url, false);
+        assert_eq!(replayed.transport, "replay", "{:?}", replayed.attempts);
+        assert!(page(&replayed).contains("User manual"));
+        assert!(page(&replayed).contains(">localhost</h1>"));
+    }
+    assert_eq!(
+        server.hit_count(),
+        2,
+        "one request each: {:?}",
+        server.hits()
+    );
+
+    let (outcome, settled) = read(&session, &url, true);
+    assert_eq!(outcome.transport, "program", "{:?}", outcome.attempts);
+    assert!(page(&outcome).contains("Paragraph 12"));
+    assert_eq!(settled, "dropped");
+    assert_eq!(route(&session), None);
+    let left = &crate::Session::at(&file).state().origins["localhost"].contracts;
+    let left: Vec<&str> = left.iter().map(|held| held.shape.as_str()).collect();
+    assert_eq!(left, ["/other"], "the contract of another URL stays");
+
+    let (next, _) = read(&session, &url, false);
+    assert_eq!(next.transport, "program", "{:?}", next.attempts);
+    assert!(page(&next).contains("Paragraph 12"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn off_drops_the_contracts_of_both_addresses_of_a_redirect() {
+    let (_server, url) = div_menu_site();
+    let session = crate::Session::new(false);
+    session.learn_contract(saved_menu(&url, "/"));
+    session.learn_contract(saved_menu(&url, "/old"));
+    let (outcome, settled) = read(&session, &format!("{url}old"), true);
+    assert_eq!(outcome.final_url, url);
+    assert_eq!(settled, "dropped");
+    assert_eq!(session.contract_count_for_host("localhost"), 0);
+}
+
+#[test]
+fn off_leaves_contract_and_route_alone_when_the_page_is_not_read() {
+    let (_server, url) = div_menu_site();
+    let down = format!("{url}down");
+    let session = crate::Session::new(false);
+    session.learn_contract(saved_menu(&url, "/down"));
+    let (outcome, settled) = read(&session, &down, true);
+    assert_ne!(outcome.class, Class::Content);
+    assert_eq!(settled, "kept");
+    assert_eq!(route(&session).as_deref(), Some("replay"));
+    assert_eq!(read(&session, &down, false).0.transport, "replay");
+
+    // The engine's verdict is not the last one: a page that it passed can still
+    // be refused by the caller, so the read alone does not clear the route.
+    session.learn_contract(saved_menu(&url, "/"));
+    let before = session.state();
+    assert_eq!(
+        session
+            .fetch(&crate::Request {
+                pace: Duration::ZERO,
+                allow_private: true,
+                replay_off: true,
+                ..crate::Request::new(&url)
+            })
+            .class,
+        Class::Content
+    );
+    assert_eq!(
+        session.settle_replay_off(&before, &url, &url, false),
+        "kept"
+    );
+    assert_eq!(route(&session).as_deref(), Some("replay"));
+}
+
+#[test]
+fn off_keeps_the_contract_that_the_read_saved_and_its_replay_has_the_page_title() {
+    let (_server, url) = menu_site(SHORT_MENU, true);
+    let session = crate::Session::new(false);
+    // The new contract takes the place of the first; the second was saved by
+    // another client and is removed.
+    for identity in ["chrome-local", "firefox"] {
+        session.learn_contract(crate::MinedContract {
+            identity: identity.into(),
+            mined_unix: 1,
+            ..saved_menu(&url, "/")
+        });
+    }
+    let (outcome, settled) = read(&session, &url, true);
+    assert!(mined(&outcome), "{:?}", outcome.evidence);
+    assert_eq!(settled, "saved");
+    let held = session.state().origins["localhost"].contracts.clone();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].identity, "chrome-local", "the identity that mines");
+
+    let (next, _) = read(&session, &url, false);
+    assert_eq!(next.transport, "replay", "{:?}", next.attempts);
+    assert!(page(&next).contains("Drying boards in the loft"));
+    assert!(page(&next).contains(">Fixture</h1>"), "{}", page(&next));
+}

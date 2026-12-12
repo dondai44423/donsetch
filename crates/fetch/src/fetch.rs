@@ -264,6 +264,8 @@ pub struct Worker {
     pending: Option<Pending>,
     /// The document a fetch ended on, for the cache.
     captured: Option<Captured>,
+    /// [`crate::Request::replay_off`] of the running fetch.
+    pub(crate) replay_off: bool,
 }
 
 struct Pending {
@@ -338,6 +340,7 @@ impl Worker {
             cache,
             pending: None,
             captured: None,
+            replay_off: false,
         }
     }
 
@@ -633,6 +636,9 @@ impl Worker {
         attempts: &mut Vec<Attempt>,
         spent_state: bool,
     ) -> Option<Outcome> {
+        if self.replay_off {
+            return None;
+        }
         let doc_host = url::Url::parse(doc_url)
             .ok()
             .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
@@ -1481,8 +1487,11 @@ impl Worker {
             revalidated: None,
         });
         if self.persist {
-            if let Some(origin) = self.state.origins.get_mut(host).map(Arc::make_mut) {
-                origin.route = mined_ok.then(|| "replay".to_string());
+            // With replays off, `Session::settle_replay_off` decides about the route.
+            if mined_ok || !self.replay_off {
+                if let Some(origin) = self.state.origins.get_mut(host).map(Arc::make_mut) {
+                    origin.route = mined_ok.then(|| "replay".to_string());
+                }
             }
             if let Some(mh) = mined_host.as_deref().filter(|mh| *mh != host) {
                 self.state.origin_mut(mh).route = Some("replay".to_string());
@@ -2557,6 +2566,7 @@ impl Worker {
             || contract.selectors.is_some()
             || contract.allowed_origins.is_some();
         if !has_custom_predicates
+            && !self.replay_off
             && routed.as_deref() == Some("replay")
             && self.state.contract_any(&host, url).is_some()
         {
