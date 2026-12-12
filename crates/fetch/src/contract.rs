@@ -172,6 +172,7 @@ const GATE_TEXT: &[&str] = &[
     "you need to enable javascript",
     "trouble accessing",
     "enablejs",
+    "click the button below to continue shopping",
 ];
 
 /// The site's own outage apology, standing where the document should be. A page

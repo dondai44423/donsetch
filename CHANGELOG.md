@@ -1,5 +1,12 @@
 # Changelog
 
+## [5.7.13] - 2026-12-12
+
+### Fixed
+
+- **Amazon HTTP 200 shopping-gate interstitial (`crates/fetch/src/contract.rs`, `crates/fetch/src/classify.rs`):** added `"click the button below to continue shopping"` to `GATE_TEXT` (bounded to `<= HUMAN_ASK_TEXT_MAX` chars so long articles are unaffected) and classified matching failed-contract responses as `Class::WallIdentity` (`vendor: "amazon"`), preventing `Class::Content` from silencing `detect::walls` and allowing Tier 2 to automatically clear the gate and harvest cookies.
+- **DataDome / WAF HTTP 401 misclassification (`src/detect/walls.rs`):** `detect_with_headers` now checks `classify_wall` on `HTTP 401` before falling back to `Verdict::AuthWall`, and `browser_recovery` no longer unconditionally blocks `401`, so DataDome `401` challenges (such as `reuters.com`) report `DataDome` instead of `"authentication required"` and remain eligible for Tier-2 recovery.
+
 ## [5.7.12] - 2026-12-12
 
 ### Added

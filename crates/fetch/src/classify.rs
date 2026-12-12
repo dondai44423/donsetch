@@ -589,6 +589,24 @@ pub fn classify(evidence: Evidence<'_>) -> Verdict {
         };
     }
 
+    // Amazon's HTTP 200 shopping-gate interstitial ("Click the button below to
+    // continue shopping"): Tier 1 is refused as an identity gate, while a real
+    // browser lane clears it on navigation and harvests the session cookies.
+    if text_chars(&lower) <= crate::contract::HUMAN_ASK_TEXT_MAX
+        && folded.contains("click the button below to continue shopping")
+    {
+        found.push("amazon:shopping-gate".into());
+        return Verdict {
+            class: Class::WallIdentity,
+            wall: Some(Wall {
+                vendor: "amazon".into(),
+                marker: "click the button below to continue shopping".into(),
+                asks: "shopping gate interstitial",
+            }),
+            evidence: found,
+        };
+    }
+
     // 2xx, no wall signature, contract failed: decide between a client-rendered
     // shell and an honest incomplete document. A shell is a document that ships
     // programs and little else.
@@ -962,5 +980,50 @@ async function submitSolve(nonce) { await fetch("/_pow/solve", {method: "POST"})
             headers: &[("x-amzn-waf-action".into(), "challenge".into())],
         });
         assert_eq!(aws_202.class, Class::WallProgram);
+    }
+
+    #[test]
+    fn amazon_200_shopping_gate_is_identity_wall_and_long_article_is_content() {
+        let gate = "<html><head><title>Amazon.com</title></head><body>\
+            <h4>Click the button below to continue shopping</h4>\
+            <button>Continue shopping</button>\
+            <p>Conditions of Use Privacy Policy © 1996-2025, Amazon.com, Inc.</p>\
+            </body></html>";
+        let checked = crate::contract::verify(
+            gate,
+            "https://www.amazon.com/dp/B09G9FPHY6",
+            &crate::contract::Contract::generic(),
+        );
+        assert!(
+            !checked.passed,
+            "generic contract must reject Amazon's 200 shopping gate"
+        );
+        let verdict = classify(Evidence {
+            status: 200,
+            body: gate,
+            content_ok: checked.passed,
+            headers: &[],
+        });
+        assert_eq!(verdict.class, Class::WallIdentity);
+        assert_eq!(verdict.wall.map(|w| w.vendor), Some("amazon".to_string()));
+
+        // Negative: a long article quoting the phrase must stay Content.
+        let article = format!(
+            "<html><head><title>Bot gates explained</title></head><body><article>\
+            <h1>How e-commerce bot gates work</h1>\
+            <p>Some storefronts show a prompt saying click the button below to continue shopping.</p>\
+            <p>{}</p></article></body></html>",
+            "Detailed technical analysis of HTTP interstitials and TLS fingerprints. ".repeat(35)
+        );
+        let article_checked = crate::contract::verify(
+            &article,
+            "https://example.com/bot-gates",
+            &crate::contract::Contract::generic(),
+        );
+        assert!(article_checked.passed);
+        assert_eq!(
+            class_of(200, &article, article_checked.passed),
+            Class::Content
+        );
     }
 }

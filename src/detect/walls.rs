@@ -62,7 +62,7 @@ pub fn browser_recovery(
     body: &[u8],
     verdict: Verdict,
 ) -> bool {
-    if matches!(status, 204 | 205 | 401 | 402 | 404 | 410)
+    if matches!(status, 204 | 205 | 402 | 404 | 410)
         || matches!(
             verdict,
             Verdict::AuthWall
@@ -162,6 +162,20 @@ mod stealth_v3_tests {
             b"Too many requests",
             Verdict::Blocked
         ));
+    }
+
+    #[test]
+    fn stealth_401_datadome_is_challenge_and_recoverable_but_plain_401_is_auth_wall() {
+        let dd_headers = vec![("x-datadome".into(), "protected".into())];
+        let dd_body = b"<html><script src='https://geo.captcha-delivery.com/c.js'></script></html>";
+        let dd_verdict = detect(401, &dd_headers, dd_body);
+        assert_eq!(dd_verdict, Verdict::Challenge(Vendor::DataDome));
+        assert!(browser_recovery(401, &dd_headers, dd_body, dd_verdict));
+
+        // Negative: a plain 401 without WAF markers remains AuthWall.
+        let plain = detect(401, &[], b"Unauthorized: please sign in");
+        assert_eq!(plain, Verdict::AuthWall);
+        assert!(!browser_recovery(401, &[], b"Unauthorized", plain));
     }
 
     #[test]
@@ -325,13 +339,21 @@ pub fn detect(status: u16, headers: &[(String, String)], body: &[u8]) -> Verdict
     // (glassdoor's 403: nearest marker at byte 126k). Content
     // pages keep the narrow window. `true` for error statuses
     // below mirrors the call sites in this fn.
-    let wide = matches!(status, 403 | 429 | 503);
+    let wide = matches!(status, 401 | 403 | 429 | 503);
     let scan = &body[..body.len().min(if wide { 256 * 1024 } else { 64 * 1024 })];
     let text = String::from_utf8_lossy(scan).to_lowercase();
 
     match status {
         204 | 205 => return Verdict::Empty,
-        401 | 402 => return Verdict::AuthWall,
+        401 => {
+            // DataDome/Cloudflare/WAF frequently answer 401 with challenge headers
+            // or body markers (e.g. Reuters); only plain 401s are login walls.
+            if let Verdict::Challenge(v) = classify_wall(&text, headers, is_cf, status, true) {
+                return Verdict::Challenge(v);
+            }
+            return Verdict::AuthWall;
+        }
+        402 => return Verdict::AuthWall,
         404 | 410 => return Verdict::SoftNotFound,
         403 | 429 => {
             return classify_wall(&text, headers, is_cf, status, true);
