@@ -99,6 +99,14 @@
             ],
             "description": "Browser render: auto (wall/shell), force, or off (local only)."
           },
+          "replay_contract": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "off"
+            ],
+            "description": "Saved API request: auto (may replay), or off (load the page when transport=replay looks wrong)."
+          },
           "lang": {
             "type": "string",
             "description": "Explicit BCP-47 locale (e.g. \"en-US\", \"de-DE\")."

@@ -88,6 +88,11 @@ pub struct MinedContract {
     pub uses: u32,
     pub last_ok_unix: i64,
     pub failures: u32,
+    /// The title of the page this was mined from, the heading of a replayed list.
+    /// `None` on a contract for several pages (a `*` in `shape`), on one saved
+    /// before this field existed, and when the page had no title.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_title: Option<String>,
 }
 
 /// Why a replay is refused when its answer cannot be read as what was mined:
@@ -319,7 +324,7 @@ impl MinedContract {
                     .filter_map(|item| item.url.clone())
                     .take(5)
                     .collect();
-                let html = render_html(host, &items);
+                let html = render_html(self.page_title.as_deref().unwrap_or(host), &items);
                 Ok(ReplayPayload {
                     html,
                     title,
@@ -367,7 +372,7 @@ impl MinedContract {
                     .and_then(|sel| parsed.select(sel).next())
                     .map(|el| crate::contract::normalize(&el.text().collect::<Vec<_>>().join(" ")))
                     .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| format!("replay {host}"));
+                    .unwrap_or_else(|| host.to_string());
                 let html = format!(
                     "<!DOCTYPE html><html><head><title>{}</title></head><body><main>{}</main></body></html>",
                     escape_html_text(&title),
@@ -1191,7 +1196,7 @@ pub fn mine(
             }
         }
     }
-    match (best, best_singular) {
+    let mut mined = match (best, best_singular) {
         (Some((matched, _, collection)), Some((singular_score, singular))) => {
             let singular_param = singular.shape.contains('*');
             let collection_param = collection.shape.contains('*');
@@ -1234,7 +1239,17 @@ pub fn mine(
         (Some((_, _, collection)), None) => Some(collection),
         (None, Some((_, singular))) => Some(singular),
         (None, None) => None,
+    }?;
+    // With a `*` the contract is also used for pages that have other titles.
+    if !mined.shape.contains('*') {
+        mined.page_title = parsed
+            .select(&Selector::parse("head > title").expect("static selector"))
+            .next()
+            .map(|title| crate::contract::normalize(&title.text().collect::<String>()))
+            .filter(|title| !title.is_empty())
+            .map(|title| title.chars().take(300).collect());
     }
+    Some(mined)
 }
 
 fn mine_entity_or_fragment(
@@ -1553,7 +1568,7 @@ fn contract_from(
 
     // Refuse linkless, detail-free photo-gallery / sponsored image-strip arrays
     // (such as Getty/iStock creative strips or campground media galleries):
-    // replaying bare captions as `# replay <host>` destroys the real page.
+    // replaying bare captions destroys the real page.
     if is_media_gallery_shape(
         array_path,
         &item_keys_vec,
@@ -1671,6 +1686,7 @@ fn contract_from(
         uses: 0,
         last_ok_unix: 0,
         failures: 0,
+        page_title: None,
     })
 }
 
@@ -1813,15 +1829,13 @@ pub fn render(host: &str, items: &[Item]) -> String {
 /// the site, so a judge of the document's content must not count it.
 pub const SYNTHETIC_HEADING_ATTR: &str = "data-donsetch-synthetic-heading";
 
-/// Render replayed items as semantic HTML with `<a href="...">` links so
-/// downstream readability and crawl link discovery work seamlessly. The heading
-/// carries [`SYNTHETIC_HEADING_ATTR`].
-pub fn render_html(host: &str, items: &[Item]) -> String {
-    let heading = format!("replay {host}");
+/// Render replayed items under `heading` as semantic HTML with `<a href="...">`
+/// links so downstream readability and crawl link discovery work seamlessly. The
+/// heading carries [`SYNTHETIC_HEADING_ATTR`].
+pub fn render_html(heading: &str, items: &[Item]) -> String {
+    let heading = escape_html_text(heading);
     let mut out = format!(
-        "<!DOCTYPE html><html><head><title>{}</title></head><body><main><h1 {SYNTHETIC_HEADING_ATTR}>{}</h1><ul>",
-        escape_html_text(&heading),
-        escape_html_text(&heading)
+        "<!DOCTYPE html><html><head><title>{heading}</title></head><body><main><h1 {SYNTHETIC_HEADING_ATTR}>{heading}</h1><ul>"
     );
     for item in items {
         out.push_str("<li><article><h2>");

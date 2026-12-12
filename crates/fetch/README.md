@@ -64,6 +64,7 @@ Eight measured client profiles carry matching TLS (JA4/peetprint), HTTP/2 frames
 - **Persistence:** `<cache>/donsetch/v5/state.json` (max 4,096 origins LRU), merged under a lock file via temp-file + rename, skipping disk reload when `(len, mtime, inode)` matches our last write.
 - **Minted credentials:** renew proactively at `0.9 × learned TTL` (`accepted_age` / `refused_age`), re-mint at most once per encounter on `202`/`401`/`403`, cap at 3 mints per 600 s per host, and back off 600 s → 6 h on failed mints.
 - **State harvested elsewhere:** `Session::learn_cookies` / `learn_contract` store a jar or a `MinedContract` that came from outside this crate's own wire (the product's browser tier), with the same `(host, identity)` binding and the same persistence as a learning fetch; `forget_cookies` drops a jar whose proof failed. Nothing is trusted on provenance alone — a contract is re-checked structurally on every replay and dropped on a break.
+- **Reading without replays:** a `Request` with `replay_off` set replays no saved contract. If the page was read as content, `Session::settle_replay_off` then removes the contracts that fit the requested or the final URL, except those that are not in the given state from before the read, and clears the host's `replay` route if it removed one and none was saved. It does not check whether a contract was good.
 
 ### 3 · Strict page cache (`cache.rs`)
 

@@ -94,6 +94,10 @@ pub struct Request {
     /// The explicit private-egress opt-out for the engine's network guard.
     /// Production passes `false`; a deliberate private read passes `true`.
     pub allow_private: bool,
+    /// Replay no saved contract: the page itself is loaded. Saved contracts stay
+    /// ([`Session::settle_replay_off`] removes them); a newly mined one is saved
+    /// as usual.
+    pub replay_off: bool,
 }
 
 impl Request {
@@ -112,6 +116,7 @@ impl Request {
             revalidate: false,
             policy: Policy::default(),
             allow_private: false,
+            replay_off: false,
         }
     }
 }
@@ -331,6 +336,7 @@ impl Session {
             state::State::default()
         };
         worker.swap_state(before.clone());
+        worker.replay_off = request.replay_off;
         let outcome = worker.fetch(&request.url, &options);
         let after = worker.swap_state(state::State::default());
         if request.learn {
@@ -456,6 +462,68 @@ impl Session {
     pub fn has_contract_for(&self, host: &str, url: &str) -> bool {
         let host = host.to_ascii_lowercase();
         lock(&self.state).contract_any(&host, url).is_some()
+    }
+
+    /// Finish a read of `url` made with [`Request::replay_off`] that ended on
+    /// `final_url`; `before` is [`Session::state`] from before it. With `loaded`
+    /// (the page was read as content), remove the contracts a later read of these
+    /// URLs could replay, except those saved since `before`. Returns what became of
+    /// them: `saved`, `dropped`, `kept` or `none`.
+    pub fn settle_replay_off(
+        &self,
+        before: &state::State,
+        url: &str,
+        final_url: &str,
+        loaded: bool,
+    ) -> &'static str {
+        let host = |raw: &str| {
+            url::Url::parse(raw)
+                .ok()
+                .and_then(|parsed| parsed.host_str().map(str::to_ascii_lowercase))
+                .unwrap_or_default()
+        };
+        // The same pairs of host and page in which a replay looks for a contract.
+        let pages = [
+            (host(url), url),
+            (host(final_url), final_url),
+            (host(url), final_url),
+        ];
+        let (mut saved, mut older) = (false, false);
+        self.mutate(|state| {
+            for (host, page) in &pages {
+                let Some(origin) = state.origin_get_mut(host) else {
+                    continue;
+                };
+                let known = before.origins.get(host).map(|origin| &origin.contracts);
+                origin.contracts.retain(|contract| {
+                    if contract.fill(page).is_none() {
+                        return true;
+                    }
+                    // A replay in another call changes only the counters.
+                    let new = !known.into_iter().flatten().any(|known| {
+                        known.identity == contract.identity
+                            && known.shape == contract.shape
+                            && known.mined_unix == contract.mined_unix
+                    });
+                    saved |= new;
+                    older |= !new;
+                    new || !loaded
+                });
+            }
+            if loaded && older && !saved {
+                for (host, _) in &pages {
+                    if let Some(origin) = state.origin_get_mut(host) {
+                        origin.route.take_if(|route| route == "replay");
+                    }
+                }
+            }
+        });
+        match (saved, older) {
+            (true, _) => "saved",
+            (_, true) if loaded => "dropped",
+            (_, true) => "kept",
+            _ => "none",
+        }
     }
 
     /// Clear all cookies and replay contracts stored for `host` (used by

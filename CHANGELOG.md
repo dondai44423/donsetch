@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- **`web_fetch` parameter `replay_contract` (`--replay-contract`):** with `auto` (default), an API request saved for the URL (a replay contract) is replayed instead of loading the page, as before; with `off`, the page is loaded, and if it was read as content, the requests saved for the URL are removed. Good requests are removed too, including one shared by several URLs (`/tool/*`); later reads load those pages until a read saves the request again. The reply carries the outcome in `replay_contract`: `saved` (this read saved a request for the URL), `dropped` (the saved request was removed), `kept` (the page was not read, so the saved request stays) or `none`.
+
+### Changed
+
+- **Replies built from a replayed request are marked:** they carry `transport: "replay"` and `replay_contract: "used"`, omit `content_complete`, and start with a note that the page was not loaded and that `replay_contract="off"` loads it; the CLI status line contains `fetch: replay`. A `must_contain` term that is not in the replayed data gives the verdict `unverified` instead of `no_match`, and a failure caused by the replayed data carries the same two fields and names `replay_contract="off"` in `next_action`. For a list, the heading is the page's title instead of `replay <host>`, or the host name if the request was saved by an earlier version or is shared by several URLs. The "differs vs donsetch read" line of `web_fetch` compares a replay only with earlier replays, and a loaded page only with earlier loads of that page; a page recorded by `web_crawl` counts as loaded even if the crawl replayed a saved request. `web_crawl` does not mark replayed pages, but their heading changes in the same way.
+
 ### Fixed
 
 - **The fetch crate's test suite passes on Windows:** Windows gives a socket accepted from a non-blocking listener the listener's non-blocking mode, so the test server (`crates/fetch/src/testkit.rs`) read before the request arrived, got `WouldBlock`, and dropped the connection unanswered, failing 20–30 tests at random per run; the accepted socket is now made blocking on Windows. Four identity-order tests in `crates/fetch/src/session_tests.rs` expected `chrome-local` as the first contact, which is `chrome-win` on Windows, and now ask `identity::first_contact()` instead; the refused-connection test allows 3 s instead of 2 s, since Windows takes about 2 s to report a refused connection. Linux is unchanged.

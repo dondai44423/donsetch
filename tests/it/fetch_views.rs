@@ -72,7 +72,7 @@ fn site() -> (String, Arc<AtomicUsize>) {
     (format!("http://{addr}"), hits)
 }
 
-fn hermetic(cmd: &mut Command, dir: &std::path::Path) {
+pub(crate) fn hermetic(cmd: &mut Command, dir: &std::path::Path) {
     for (k, _) in std::env::vars_os() {
         if k.to_string_lossy().starts_with("DONSETCH_") {
             cmd.env_remove(&k);
@@ -85,7 +85,7 @@ fn hermetic(cmd: &mut Command, dir: &std::path::Path) {
 }
 
 /// One MCP session over stdio.
-struct Session {
+pub(crate) struct Session {
     child: Child,
     stdin: ChildStdin,
     lines: mpsc::Receiver<String>,
@@ -93,7 +93,7 @@ struct Session {
 }
 
 impl Session {
-    fn open(dir: &std::path::Path) -> Session {
+    pub(crate) fn open(dir: &std::path::Path) -> Session {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_donsetch"));
         cmd.arg("mcp")
             .stdin(Stdio::piped())
@@ -140,7 +140,7 @@ impl Session {
     }
 
     /// Call web_fetch: the [meta] state and the evidence text.
-    fn fetch(&mut self, arguments: Value) -> (Value, String) {
+    pub(crate) fn fetch(&mut self, arguments: Value) -> (Value, String) {
         let id = self.next_id;
         self.next_id += 1;
         self.send(&json!({"jsonrpc":"2.0","id":id,"method":"tools/call",

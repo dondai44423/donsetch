@@ -499,7 +499,7 @@ pub(super) fn render_fetch_batch(
                 if state.get("content_ok").and_then(Value::as_bool) == Some(false) {
                     o["content_ok"] = json!(false);
                 }
-                for field in ["next_offset", "read_status", "content_complete", "partial", "partial_reason", "items_found", "items_total", "must_contain", "focus", "section", "next_page", "next_page_kind", "lang", "rendered", "transport", "transcript", "transcript_available"] {
+                for field in ["next_offset", "read_status", "content_complete", "partial", "partial_reason", "items_found", "items_total", "must_contain", "focus", "section", "next_page", "next_page_kind", "lang", "rendered", "transport", "replay_contract", "transcript", "transcript_available"] {
                     if let Some(value) = state.get(field)
                         && !value.is_null()
                     {
@@ -536,7 +536,7 @@ pub(super) fn render_fetch_batch(
             if is_err(r) {
                 o["content_ok"] = json!(false);
                 o["content_complete"] = json!(false);
-                for field in ["read_status", "next_action"] {
+                for field in ["read_status", "next_action", "transport", "replay_contract"] {
                     if let Some(value) = r["structuredContent"].get(field) {
                         o[field] = value.clone();
                     }
@@ -970,12 +970,24 @@ pub(super) async fn fetch_single(daemon: &Arc<Daemon>, args: &Value, url: &str) 
         .and_then(Value::as_str)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    crate::fetch::layer::CALLER_LANG
-        .scope(
-            explicit_lang,
-            Box::pin(fetch_single_inner(daemon, args, url, &call)),
-        )
-        .await
+    let read = crate::fetch::layer::CALLER_LANG.scope(
+        explicit_lang,
+        Box::pin(fetch_single_inner(daemon, args, url, &call)),
+    );
+    if args.get("replay_contract").and_then(Value::as_str) != Some("off") {
+        return read.await;
+    }
+    let layer = daemon.fetcher.layer();
+    let before = layer.state_snapshot();
+    let mut res = crate::fetch::layer::REPLAY_OFF.scope((), read).await;
+    let state = &mut res["structuredContent"];
+    state["replay_contract"] = json!(layer.settle_replay_off(
+        &before,
+        url,
+        state["url"].as_str().unwrap_or(url),
+        state["content_ok"] == true,
+    ));
+    res
 }
 
 /// Classified `rel="next"` link: distinguishes multi-page article pagination
@@ -1406,6 +1418,8 @@ async fn fetch_single_inner(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take(&orig_url)
             .filter(|entry| entry.outcome.route == call.route)
+            // The copy stored by the search can itself be a replay.
+            .filter(|entry| !crate::fetch::layer::replay_off() || !is_replay(&entry.outcome))
     } else {
         None
     };
@@ -1848,15 +1862,21 @@ async fn fetch_single_inner(
                         verdict_error(v, o.status, &o.url)
                     },
                     kind,
-                    Some(json!({
-                        "url": o.url,
-                        "status": o.status,
-                        "verdict": format!("{:?}", v),
-                        "next_action": if human_wall {
-                            "complete this verification in an interactive browser session; no automated solver can pass it".to_string()
-                        } else { after_tier2(next_action_for(Some(v), o.status, kind), &trace) },
-                        "escalation": trace.value(),
-                    })),
+                    Some(mark_failed_replay(
+                        json!({
+                            "url": o.url,
+                            "status": o.status,
+                            "verdict": format!("{:?}", v),
+                            "next_action": if human_wall {
+                                "complete this verification in an interactive browser session; no automated solver can pass it".to_string()
+                            } else { after_tier2(next_action_for(Some(v), o.status, kind), &trace) },
+                            "escalation": trace.value(),
+                        }),
+                        Some(o),
+                        &url,
+                        &trace,
+                        daemon.cli,
+                    )),
                 );
             }
         }
@@ -1900,11 +1920,12 @@ async fn fetch_single_inner(
     // What answered: the local engine, or a browser that rendered the page.
     // It travels with the result so a rendered read is never mistaken for a
     // plain HTTP one.
-    let mut final_fetch: String = out
-        .as_ref()
-        .filter(|o| o.alpn.starts_with("browser:"))
-        .map(|o| o.alpn.clone())
-        .unwrap_or_else(|| "local".to_string());
+    // A replayed API request is named too: the page was not loaded for it.
+    let mut final_fetch: String = match &out {
+        Some(o) if o.alpn.starts_with("browser:") => o.alpn.clone(),
+        Some(o) if is_replay(o) => REPLAY.to_string(),
+        _ => "local".to_string(),
+    };
     let mut final_status: u16 = if final_ex.is_some() {
         200
     } else {
@@ -2411,32 +2432,33 @@ async fn fetch_single_inner(
         // A thin shell whose visible content is sign-in prompts, or a read
         // redirected to a sign-in endpoint, is an authentication gate, not a
         // hydration failure: the honest answer a browser would give.
+        let failed = |state| mark_failed_replay(state, out.as_ref(), &url, &trace, daemon.cli);
         if login_redirected || auth_gate {
             return tool_error_structured(
                 format!(
                     "login required at {url} : the page is an authentication gate and served no public content"
                 ),
                 "permanent",
-                Some(json!({
+                Some(failed(json!({
                     "url": url,
                     "status": final_status,
                     "verdict": "AuthWall",
                     "next_action": "the page needs a signed-in session, which fetch does not carry; choose a public source for this content",
                     "escalation": trace.value(),
-                })),
+                }))),
             );
         }
         let (msg, kind, action) = shell_failure(&url, page_verdict, out.as_ref());
         return tool_error_structured(
             msg,
             kind,
-            Some(json!({
+            Some(failed(json!({
                 "url": url,
                 "status": final_status,
                 "verdict": "Incomplete",
                 "next_action": after_tier2(action, &trace),
                 "escalation": trace.value(),
-            })),
+            }))),
         );
     }
 
@@ -2552,8 +2574,14 @@ async fn fetch_single_inner(
                 format!("the document is longer than the {DOCUMENT_MAX_CHARS}-char read limit")
             })
         });
-    let rendered =
-        extract::view::render_with_lang(&ex.markdown, &view, incomplete.as_deref(), Some(&ex.lang));
+    let replayed = final_fetch == REPLAY;
+    let rendered = extract::view::render_with_lang(
+        &ex.markdown,
+        &view,
+        incomplete.as_deref(),
+        Some(&ex.lang),
+        replayed,
+    );
     ex.markdown = rendered.text;
     ex.next_offset = rendered.next_offset;
     ex.tokens_est = ex.markdown.len() / 4;
@@ -2604,6 +2632,9 @@ async fn fetch_single_inner(
             if let Some(age) = rendered_age {
                 sc["rendered_age_ms"] = json!(age.saturating_mul(1000));
             }
+        }
+        if replayed {
+            mark_replay(sc);
         }
         if let Some(tmeta) = yt_transcript_meta {
             sc["transcript"] = tmeta;
@@ -2665,7 +2696,68 @@ async fn fetch_single_inner(
         },
         since_last,
     );
+    if replayed {
+        if let Some(state) = res["structuredContent"].as_object_mut() {
+            state.remove("content_complete");
+        }
+        // A resumed read continues text the caller holds, note included.
+        if view.offset == 0
+            && let Some(cell) = res.pointer_mut("/content/0/text")
+        {
+            *cell = json!(format!(
+                "*[rebuilt from a saved API request; the page itself was not loaded. If this looks wrong or incomplete, read again with {} to load the page]*\n\n{}",
+                replay_off_option(daemon.cli),
+                cell.as_str().unwrap_or_default()
+            ));
+        }
+    }
     res
+}
+
+/// The `transport` and `fetch` value of a reply built from a replayed API
+/// request.
+const REPLAY: &str = "replay";
+
+fn is_replay(out: &crate::fetch::client::FetchOutcome) -> bool {
+    out.alpn.starts_with("v5:replay:")
+}
+
+/// Mark the state of a reply whose content came from a replay.
+fn mark_replay(state: &mut Value) {
+    state["transport"] = json!(REPLAY);
+    state["replay_contract"] = json!("used");
+}
+
+/// The `state` of a failed read of `url` that ended on `out`. If `out` is a
+/// replay, mark it and make loading the page the next action. The given action
+/// stays after a browser render or a redirect to a sign-in address.
+fn mark_failed_replay(
+    mut state: Value,
+    out: Option<&crate::fetch::client::FetchOutcome>,
+    url: &str,
+    trace: &Trace,
+    cli: bool,
+) -> Value {
+    if let Some(out) = out.filter(|out| is_replay(out)) {
+        mark_replay(&mut state);
+        if !trace.ran("tier2", "render") && !crate::detect::substance::login_redirect(url, &out.url)
+        {
+            state["next_action"] = json!(format!(
+                "a saved API request was replayed and the page itself was not loaded: read again with {} to load the page",
+                replay_off_option(cli)
+            ));
+        }
+    }
+    state
+}
+
+/// How the caller writes `replay_contract="off"`.
+fn replay_off_option(cli: bool) -> &'static str {
+    if cli {
+        "--replay-contract off"
+    } else {
+        "replay_contract=\"off\""
+    }
 }
 
 /// The same-host page an HTML document names as its next one
@@ -3861,13 +3953,14 @@ pub(super) async fn image_ocr(
 }
 
 /// How this read was obtained, in the words written into the change notice:
-/// a fresh browser render, a cached browser render, or a local read with no
-/// browser.
+/// a fresh browser render, a cached browser render, a replayed API request, or a
+/// local read with no browser.
 fn read_route(res: &Value) -> &'static str {
     match res
         .pointer("/structuredContent/transport")
         .and_then(Value::as_str)
     {
+        Some(REPLAY) => REPLAY,
         Some("browser:cache") => "browser cache",
         Some(t) if t.starts_with("browser:") => "browser",
         _ => "no browser",
@@ -3920,12 +4013,19 @@ pub(super) fn apply_page_history(
         }
         return;
     };
+    // The text of a replay has another layout than that of the loaded page, so the
+    // two would always differ: replays are recorded under a key of their own.
+    let (record, earlier) = if read_route(res) == REPLAY {
+        (format!("{REPLAY} {url}"), REPLAY)
+    } else {
+        (url.to_string(), "read")
+    };
     let mut hist = daemon
         .history
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let prev = hist.record(
-        url,
+        &record,
         fp,
         ex_markdown.len(),
         ex_title,
@@ -4014,7 +4114,7 @@ pub(super) fn apply_page_history(
                 Some(body) => *cell = json!(body),
                 None => {
                     let note = if changed == "new" {
-                        "no earlier read of this URL to compare with".to_string()
+                        format!("no earlier {earlier} of this URL to compare with")
                     } else {
                         format!(
                             "changed since last fetch ({changed}, {ago}s ago), and no stored copy to compare with"

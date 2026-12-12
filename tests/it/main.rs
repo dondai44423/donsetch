@@ -75,6 +75,7 @@ mod focus_regressions;
 #[cfg(all(unix, feature = "http"))]
 mod mcp_http_stop;
 mod mcp_tool_call_does_not_abort;
+mod replay_contract;
 mod request_class;
 mod revalidate_redirect;
 mod rules_off_switch;

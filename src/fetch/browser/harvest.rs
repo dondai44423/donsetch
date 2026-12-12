@@ -297,7 +297,7 @@ pub async fn run(
     // Only mine a replay contract when plain HTTP with the harvested cookies
     // did NOT already unlock the real HTML document (#498): when cookies alone
     // pass `Class::Content` + `ContentOk`, keeping the full HTML read avoids
-    // replacing real pages with a `# replay <host>` subset and saves a proof hop.
+    // replacing real pages with a replayed subset and saves a proof hop.
     if !report.cookies_kept
         && let Some(contract) = mine(rendered, identity)
     {

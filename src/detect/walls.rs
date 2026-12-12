@@ -512,6 +512,13 @@ pub fn content_gate(body: &[u8]) -> Option<Verdict> {
         .unwrap_or_default()
         .to_lowercase();
     let first_h1 = doc.select(&SEL_H1).next();
+    // Over a replayed list, replay wrote both the title and this heading.
+    if first_h1.is_some_and(|h1| {
+        h1.attr(donsetch_fetch::mine::SYNTHETIC_HEADING_ATTR)
+            .is_some()
+    }) {
+        return None;
+    }
     let h1 = first_h1
         .map(crate::extract::inline::visible_text)
         .unwrap_or_default()
