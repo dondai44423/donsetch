@@ -754,7 +754,7 @@ impl Worker {
             Ok(response) if (200..300).contains(&response.status) => {
                 let body_text = &response.body;
                 match contract.extract_payload(body_text, &request_url, doc_url, &contract_host) {
-                    Some(payload) => {
+                    Ok(payload) => {
                         attempts.push(Attempt {
                             identity: identity.name.to_string(),
                             transport: "replay".to_string(),
@@ -829,12 +829,8 @@ impl Worker {
                             bytes: None,
                         });
                     }
-                    None => {
-                        fail(
-                            attempts,
-                            response.status,
-                            break_note("the answer no longer has the mined shape".into()),
-                        );
+                    Err(reason) => {
+                        fail(attempts, response.status, break_note(reason));
                         self.state
                             .drop_contract(&contract_host, identity.name, &contract.shape);
                     }
@@ -1020,7 +1016,7 @@ impl Worker {
         }
         let ok = contract
             .extract_payload(&response.body, &request_url, doc_url, &contract_host)
-            .is_some();
+            .is_ok();
         ContractProof { ok, sent_cookie }
     }
 

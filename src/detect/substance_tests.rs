@@ -643,3 +643,32 @@ fn a_korean_business_footer_alone_is_not_content() {
     );
     assert_eq!(verdict(&page), Verdict::Content);
 }
+
+// A replayed answer is rendered under a heading the fetcher writes itself.
+// The host name in it is not an entry of the list, nor a figure.
+#[test]
+fn the_heading_over_a_replayed_answer_is_not_content() {
+    // The markup of `donsetch_fetch::mine::render_html`.
+    let replay = |host: &str, titles: &[&str]| {
+        let mark = donsetch_fetch::mine::SYNTHETIC_HEADING_ATTR;
+        let items: String = titles
+            .iter()
+            .map(|title| format!("<li><article><h2>{title}</h2></article></li>"))
+            .collect();
+        verdict(&format!(
+            "<body><main><h1 {mark}>replay {host}</h1><ul>{items}</ul></main></body>"
+        ))
+    };
+    for host in ["localhost", "127.0.0.1"] {
+        let menu = [
+            "Home",
+            "Documentation",
+            "Contact",
+            "Project history",
+            "User manual",
+        ];
+        assert!(!replay(host, &menu).is_content(), "{host}");
+        let list = ["Project history", "User manual", "Parts list"];
+        assert!(replay(host, &list).is_content(), "{host}");
+    }
+}

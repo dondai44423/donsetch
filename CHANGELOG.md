@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- **A navigation menu is no longer saved and replayed as the page:** when the request for a page's menu succeeded but the page's content was not rendered (its request failed or its script threw), the menu request could be saved as the page's replay contract. Later reads then returned the menu as the page, or failed with `content.incomplete`, even after the content request succeeded again.
+  - A list is now refused on replay when the page being read is one of its entries: the same field links to that page in at least one item and in no more than half of them. A field that links to the page in more than half of the items (their section or publisher) does not count, and a contract with a `{{n}}` placeholder filled from the page's URL is not checked. The contract is dropped and the same call loads the page, so a menu contract saved by an earlier version is dropped on its next replay if the menu links to that page (`crates/fetch/src/mine.rs`, `crates/fetch/src/fetch.rs`).
+  - The same check runs before a contract is saved. The rule that a saved list must make up at least a quarter of the page's text now applies to pages of every size, not only those of 400 characters or more, and measures only text outside `nav`, `header`, `footer`, `aside`, `dialog` and the matching ARIA roles.
+  - The `replay <host>` heading that donsetch adds above replayed items no longer counts as page content when the reply is classified (`src/detect/substance.rs`).
+
 ## [5.7.11] - 2026-12-11
 
 ### Security
