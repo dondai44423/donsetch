@@ -13,14 +13,17 @@
 //! its items carry the same field paths, and at least `min_items` of them have
 //! a title. It is never a text diff against the mined values, because content
 //! changes; it is a promise that the same request still returns the same shape
-//! of answer. On a break (an error status, a missing array, too few items) the
+//! of answer. The right shape is not yet the right data, so a list must also not
+//! be the site's navigation, told by the page being read standing among its
+//! entries (`MinedContract::accepted_items`, also asked before a save). On
+//! a break (an error status, a missing array, too few items, a refused list) the
 //! contract is dropped and the lane runs again, which mines a fresh one.
 
 use crate::datapath::Item;
 use crate::engine::TranscriptEntry;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -86,6 +89,12 @@ pub struct MinedContract {
     pub last_ok_unix: i64,
     pub failures: u32,
 }
+
+/// Why a replay is refused when its answer cannot be read as what was mined:
+/// invalid JSON, a missing array, keys or item count, an entity without its
+/// fields, a fragment that is too short or not HTML. Also the reason given for
+/// a media gallery contract, which is never replayed.
+const SHAPE_BREAK: &str = "the answer no longer has the mined shape";
 
 /// A request ready to leave the wire: URL, headers and body.
 type RequestParts = (String, Vec<(String, String)>, Option<Vec<u8>>);
@@ -161,7 +170,63 @@ impl MinedContract {
     /// has the mined shape. The values are new; the structure is the contract.
     pub fn extract(&self, body: &str, request_url: &str) -> Option<Vec<Item>> {
         let value: Value = serde_json::from_str(body).ok()?;
-        let array = self.find_array(&value)?;
+        self.items_from(self.find_array(&value)?, request_url)
+    }
+
+    /// The items of a `Collection` answer that may stand for the page, or why
+    /// they may not: the mined shape is gone, or the list is the site's
+    /// navigation. How little text the items have is no reason: one short post
+    /// can be the whole page.
+    fn accepted_items(
+        &self,
+        value: &Value,
+        request_url: &str,
+        document_url: &str,
+    ) -> Result<Vec<Item>, String> {
+        let shape = || SHAPE_BREAK.to_string();
+        let array = self.find_array(value).ok_or_else(shape)?;
+        let items = self.items_from(array, request_url).ok_or_else(shape)?;
+        // In a menu one entry is the page being read. A back-reference (the
+        // section or publisher of each entry) repeats in most or all items, so
+        // it is told apart by how many items link to the page in one field.
+        // False positive: a feed where up to half of the items link back loses
+        // its contract, so the page is read in full.
+        // False negatives, replayed as content: a menu without the current page
+        // or with bare slugs, one whose links are all `#...`, one with a single
+        // entry, a page URL with a query the menu doesn't have, and any
+        // contract with a placeholder (never checked). Nothing else on replay
+        // catches them, since the page is not loaded.
+        if !self.depends_on_page() {
+            if let Ok(page) = url::Url::parse(document_url) {
+                if lists_page_as_entry(array, &page) {
+                    return Err("the list links to the page itself, so it is navigation".into());
+                }
+            }
+        }
+        Ok(items)
+    }
+
+    /// True when the request carries a placeholder for the page it was made for,
+    /// so that another page gets another answer. A leading `{{doc}}` in the URL
+    /// does not count: it stands for any request below the page's own address.
+    /// Neither does the referer, which every request from the page carries.
+    /// False does not mean the answer is the same on every page: a request that
+    /// names the page through a literal component (`?section=news` for `/news`)
+    /// has no placeholder.
+    fn depends_on_page(&self) -> bool {
+        let url = self.url.strip_prefix("{{doc}}").unwrap_or(&self.url);
+        self.shape.contains('*')
+            || url.contains("{{doc}}")
+            || self
+                .body
+                .as_ref()
+                .is_some_and(|body| body.contains("{{doc}}"))
+            || self.headers.iter().any(|(name, value)| {
+                !name.eq_ignore_ascii_case("referer") && value.contains("{{doc}}")
+            })
+    }
+
+    fn items_from(&self, array: &[Value], request_url: &str) -> Option<Vec<Item>> {
         let mut items: Vec<Item> = Vec::new();
         for element in array {
             let Some(object) = element.as_object() else {
@@ -219,20 +284,23 @@ impl MinedContract {
     }
 
     /// Extract a full replay payload (`Collection`, `EntityJson`, or `HtmlFragment`)
-    /// from a replayed HTTP response body. Returns `None` on any structural break.
+    /// from a replayed HTTP response body. The error says why the answer may not
+    /// stand for the page: a structural break, or a list that is navigation.
     pub fn extract_payload(
         &self,
         body: &str,
         request_url: &str,
         document_url: &str,
         host: &str,
-    ) -> Option<ReplayPayload> {
+    ) -> Result<ReplayPayload, String> {
+        let shape = || SHAPE_BREAK.to_string();
         if self.is_media_gallery_contract() {
-            return None;
+            return Err(shape());
         }
         match self.kind {
             BlueprintKind::Collection => {
-                let items = self.extract(body, request_url)?;
+                let value: Value = serde_json::from_str(body).map_err(|_| shape())?;
+                let items = self.accepted_items(&value, request_url, document_url)?;
                 let text_chars: usize = items
                     .iter()
                     .map(|item| item.title.chars().count() + item.detail.chars().count())
@@ -252,7 +320,7 @@ impl MinedContract {
                     .take(5)
                     .collect();
                 let html = render_html(host, &items);
-                Some(ReplayPayload {
+                Ok(ReplayPayload {
                     html,
                     title,
                     text_chars: text_chars.max(1),
@@ -262,14 +330,15 @@ impl MinedContract {
                 })
             }
             BlueprintKind::EntityJson => {
-                let value: Value = serde_json::from_str(body).ok()?;
-                let obj = crate::synthesize::unwrap_entity_object(&value)?;
+                let value: Value = serde_json::from_str(body).map_err(|_| shape())?;
+                let obj = crate::synthesize::unwrap_entity_object(&value).ok_or_else(shape)?;
                 if !shares_shape(obj, &self.item_keys) {
-                    return None;
+                    return Err(shape());
                 }
                 let (html, title, text_chars) =
-                    crate::synthesize::render_entity_replay_html(&value, document_url)?;
-                Some(ReplayPayload {
+                    crate::synthesize::render_entity_replay_html(&value, document_url)
+                        .ok_or_else(shape)?;
+                Ok(ReplayPayload {
                     html,
                     sample: vec![title.clone()],
                     sample_urls: Vec::new(),
@@ -281,7 +350,7 @@ impl MinedContract {
             BlueprintKind::HtmlFragment => {
                 let trimmed = body.trim();
                 if !trimmed.starts_with('<') {
-                    return None;
+                    return Err(shape());
                 }
                 let stripped = crate::contract::strip_noise(trimmed);
                 let parsed = scraper::Html::parse_fragment(&stripped);
@@ -290,7 +359,7 @@ impl MinedContract {
                 );
                 let text_chars = plain_text.chars().count();
                 if text_chars < 120 {
-                    return None;
+                    return Err(shape());
                 }
                 let heading_sel = scraper::Selector::parse("h1, h2, title").ok();
                 let title = heading_sel
@@ -304,7 +373,7 @@ impl MinedContract {
                     escape_html_text(&title),
                     trimmed
                 );
-                Some(ReplayPayload {
+                Ok(ReplayPayload {
                     html,
                     sample: vec![title.clone()],
                     sample_urls: Vec::new(),
@@ -879,6 +948,51 @@ fn shares_shape(object: &serde_json::Map<String, Value>, keys: &[String]) -> boo
     present * 2 >= keys.len()
 }
 
+/// True when `page` is one entry among others in `items`: some field links to
+/// it in at least one item and in no more than half of them.
+fn lists_page_as_entry(items: &[Value], page: &url::Url) -> bool {
+    let mut counts: BTreeMap<Vec<String>, usize> = BTreeMap::new();
+    for item in items {
+        for path in links_to(item, page) {
+            *counts.entry(path).or_default() += 1;
+        }
+    }
+    counts.values().any(|count| count * 2 <= items.len())
+}
+
+/// The fields of `item` that link to `page`: an absolute, `//host` or `/path`
+/// address with the same host, port, path and query. The scheme and a trailing
+/// slash don't matter; a link to a `#fragment` is to a part of the page, not to
+/// the page.
+fn links_to(item: &Value, page: &url::Url) -> BTreeSet<Vec<String>> {
+    let Some(here) = UrlParts::parse(page.as_str()) else {
+        return BTreeSet::new();
+    };
+    let is_page = |raw: &str| {
+        page.join(raw).is_ok_and(|target| {
+            target.host() == page.host()
+                && target.port() == page.port()
+                && target.fragment().unwrap_or_default().is_empty()
+                && UrlParts::parse(target.as_str())
+                    .is_some_and(|there| there.path == here.path && there.query == here.query)
+        })
+    };
+    let mut field_leaves = Vec::new();
+    leaves(item, &mut Vec::new(), &mut field_leaves);
+    field_leaves
+        .into_iter()
+        .filter(|(path, raw)| {
+            let raw = raw.trim();
+            // A bare word also resolves to a URL, and a title or a tag can spell
+            // the page's path. JSON-LD's `@id` names a thing, it does not link.
+            let link =
+                raw.starts_with('/') || raw.starts_with("http://") || raw.starts_with("https://");
+            link && path.last().is_none_or(|key| key != "@id") && is_page(raw)
+        })
+        .map(|(path, _)| path)
+        .collect()
+}
+
 /// Every string leaf in a JSON value, with the path that reaches it.
 fn leaves<'a>(value: &'a Value, path: &mut Vec<String>, out: &mut Vec<(Vec<String>, &'a str)>) {
     match value {
@@ -924,10 +1038,50 @@ fn arrays_of_objects<'a>(
     }
 }
 
+/// A document's visible text by region, normalized and lowercased.
+struct PageRegions {
+    content: String,
+    chrome: String,
+    synthesized: String,
+    /// The part of the content inside `<main>`, `<article>` or `role=main`.
+    main: String,
+}
+
+impl PageRegions {
+    fn read(document: &scraper::Html) -> Self {
+        use scraper::Selector;
+        let fold = |text: &str| crate::contract::normalize(text).to_lowercase();
+        let body = Selector::parse("body").expect("static selector");
+        let root = document
+            .select(&body)
+            .next()
+            .unwrap_or_else(|| document.root_element());
+        let regions = crate::hydrate::text_regions(*root);
+        Self {
+            content: fold(&regions.content),
+            chrome: fold(&regions.chrome),
+            synthesized: fold(&regions.synthesized),
+            main: fold(&regions.main),
+        }
+    }
+
+    /// True when the page shows this text as content. A synthesized section
+    /// repeats wire data, so it is no witness for text the page itself put in
+    /// its frame chrome.
+    fn shows(&self, text: &str) -> bool {
+        self.content.contains(text)
+            || (self.synthesized.contains(text) && !self.chrome.contains(text))
+    }
+}
+
 /// Mine a contract from a lane run's produced document and wire transcript.
 /// `None` when no JSON/HTML response can be tied to a substantive share of what
-/// the document shows: a background photo gallery, telemetry call, or sidebar
-/// widget must never replace the real page on replay.
+/// the document shows: a navigation menu, a background photo gallery, telemetry
+/// call, or sidebar widget must never replace the real page on replay. The share
+/// of a `Collection` is measured against the document's content outside declared
+/// frame chrome. That of an `EntityJson` or `HtmlFragment` is measured against
+/// all its text, and only on a document of 600 characters or more.
+/// A `Collection` the replay would refuse is not mined either.
 pub fn mine(
     document: &str,
     document_url: &str,
@@ -940,15 +1094,7 @@ pub fn mine(
     let text =
         crate::contract::normalize(&parsed.root_element().text().collect::<Vec<_>>().join(" "))
             .to_lowercase();
-    let main_sel = Selector::parse("main, article, [role=\"main\"]").expect("static selector");
-    let main_text = crate::contract::normalize(
-        &parsed
-            .select(&main_sel)
-            .map(|el| el.text().collect::<Vec<_>>().join(" "))
-            .collect::<Vec<_>>()
-            .join(" "),
-    )
-    .to_lowercase();
+    let regions = PageRegions::read(&parsed);
     // Only actual navigational hyperlinks (`<a href>`, `<area href>`), never
     // `<img src>` / `<script src>` / `<iframe src>`: embedded media assets are
     // not page links and must not qualify an unrendered photo gallery as content.
@@ -1014,11 +1160,19 @@ pub fn mine(
                 &array_path,
                 elements,
                 &text,
-                &main_text,
+                &regions,
                 &hrefs,
             ) else {
                 continue;
             };
+            // Judged here as its first replay will be: a contract that replay
+            // would drop must not be saved, or every read would mine it again.
+            if contract
+                .accepted_items(&value, &entry.url, document_url)
+                .is_err()
+            {
+                continue;
+            }
             let is_param = contract.shape.contains('*');
             let score = (usize::from(is_param), matched, elements.len());
             let better = best
@@ -1220,7 +1374,7 @@ fn contract_from(
     array_path: &[String],
     elements: &[Value],
     text: &str,
-    main_text: &str,
+    regions: &PageRegions,
     hrefs: &BTreeSet<String>,
 ) -> Option<MinedContract> {
     let templated = template(document_url, entry)?;
@@ -1410,10 +1564,16 @@ fn contract_from(
     }
 
     // Ground the chosen `title_field` + `detail_fields` in the document's visible
-    // text and require substantive coverage on real pages: a single matching leaf
-    // or a small gallery/sidebar widget must never hijack a full rendered page.
+    // text and require substantive coverage on a page of any size: a single
+    // matching leaf, a menu or a small gallery/sidebar widget must never hijack a
+    // full rendered page. Only text outside declared frame chrome counts, on
+    // both sides of the ratio.
+    // False positive: a real list that fills under a quarter of its page is not
+    // mined, so the page is read in full. False negative: a menu built without
+    // nav/header/footer/aside markup or roles counts as content, and is mined
+    // when it fills a quarter of the page and has no link to the page itself.
     let mut title_text_hits = 0usize;
-    let mut matched_doc_strings: BTreeSet<String> = BTreeSet::new();
+    let mut matched_content_strings: BTreeSet<String> = BTreeSet::new();
     let mut matched_main_strings: BTreeSet<String> = BTreeSet::new();
     for element in elements {
         let Some(object) = element.as_object() else {
@@ -1424,20 +1584,22 @@ fn contract_from(
             let norm = crate::contract::normalize(&plain(raw_title.trim())).to_lowercase();
             if norm.chars().count() >= 4 && text.contains(&norm) {
                 title_text_hits += 1;
-                if main_text.contains(&norm) {
-                    matched_main_strings.insert(norm.clone());
+                if regions.shows(&norm) {
+                    if regions.main.contains(&norm) {
+                        matched_main_strings.insert(norm.clone());
+                    }
+                    matched_content_strings.insert(norm);
                 }
-                matched_doc_strings.insert(norm);
             }
         }
         for df in &detail_fields {
             if let Some(raw_detail) = string_at(&value, df) {
                 let norm = crate::contract::normalize(&plain(raw_detail.trim())).to_lowercase();
-                if norm.chars().count() >= 6 && text.contains(&norm) {
-                    if main_text.contains(&norm) {
+                if norm.chars().count() >= 6 && regions.shows(&norm) {
+                    if regions.main.contains(&norm) {
                         matched_main_strings.insert(norm.clone());
                     }
-                    matched_doc_strings.insert(norm);
+                    matched_content_strings.insert(norm);
                 }
             }
         }
@@ -1445,21 +1607,24 @@ fn contract_from(
     if title_text_hits == 0 {
         return None;
     }
-    let doc_chars = text.chars().count();
-    let main_chars = main_text.chars().count();
-    let matched_doc_chars: usize = matched_doc_strings.iter().map(|s| s.chars().count()).sum();
+    let content_chars = regions.content.chars().count() + regions.synthesized.chars().count();
+    let main_chars = regions.main.chars().count();
+    let matched_content_chars: usize = matched_content_strings
+        .iter()
+        .map(|s| s.chars().count())
+        .sum();
     let matched_main_chars: usize = matched_main_strings.iter().map(|s| s.chars().count()).sum();
-    if doc_chars >= 400 {
-        if matched_doc_chars < 150 {
-            return None;
-        }
-        if main_chars >= 400 {
-            if matched_main_chars * 4 < main_chars {
-                return None;
-            }
-        } else if matched_doc_chars * 4 < doc_chars {
-            return None;
-        }
+    if content_chars >= 400 && matched_content_chars < 150 {
+        return None;
+    }
+    let (matched_chars, page_chars) = if main_chars >= 400 {
+        (matched_main_chars, main_chars)
+    } else {
+        (matched_content_chars, content_chars)
+    };
+    // With no text outside its chrome a page would pass the ratio as 0 of 0.
+    if matched_chars == 0 || matched_chars * 4 < page_chars {
+        return None;
     }
 
     let min_items = matched_objects.clamp(1, 3);
@@ -1644,12 +1809,17 @@ pub fn render(host: &str, items: &[Item]) -> String {
     crate::datapath::render_items(&format!("replay {host}"), items)
 }
 
+/// The attribute on a heading that replay wrote itself. It is in no answer of
+/// the site, so a judge of the document's content must not count it.
+pub const SYNTHETIC_HEADING_ATTR: &str = "data-donsetch-synthetic-heading";
+
 /// Render replayed items as semantic HTML with `<a href="...">` links so
-/// downstream readability and crawl link discovery work seamlessly.
+/// downstream readability and crawl link discovery work seamlessly. The heading
+/// carries [`SYNTHETIC_HEADING_ATTR`].
 pub fn render_html(host: &str, items: &[Item]) -> String {
     let heading = format!("replay {host}");
     let mut out = format!(
-        "<!DOCTYPE html><html><head><title>{}</title></head><body><main><h1>{}</h1><ul>",
+        "<!DOCTYPE html><html><head><title>{}</title></head><body><main><h1 {SYNTHETIC_HEADING_ATTR}>{}</h1><ul>",
         escape_html_text(&heading),
         escape_html_text(&heading)
     );
@@ -1920,6 +2090,207 @@ mod tests {
         )
         .expect("mined literal");
         assert_eq!(bsky_mined.shape, "/profile/bsky.app");
+    }
+
+    const PAGE: &str = "https://site.example/guides/";
+    const LIST_API: &str = "https://site.example/api/list.json";
+
+    /// Six entries; `last` is the link of the sixth.
+    fn list(last: &str) -> String {
+        let mut entries: Vec<String> = (1..=5)
+            .map(|n| {
+                format!(
+                    r#"{{"title":"Entry number {n} about keeping the old tools sharp","link":"/tools/{n}"}}"#
+                )
+            })
+            .collect();
+        entries.push(format!(
+            r#"{{"title":"The sixth entry about oiling wooden handles","link":"{last}"}}"#
+        ));
+        format!(r#"{{"items":[{}]}}"#, entries.join(","))
+    }
+
+    fn list_contract() -> MinedContract {
+        MinedContract {
+            shape: "/guides".into(),
+            url: "{{doc}}../api/list.json".into(),
+            array_path: vec!["items".into()],
+            item_keys: vec!["link".into(), "title".into()],
+            title_field: vec!["title".into()],
+            min_items: 3,
+            ..Default::default()
+        }
+    }
+
+    fn refusal(contract: &MinedContract, body: &str) -> Option<String> {
+        contract
+            .extract_payload(body, LIST_API, PAGE, "site.example")
+            .err()
+    }
+
+    #[test]
+    fn a_list_that_links_to_the_page_itself_is_refused() {
+        for link in [
+            "/guides",
+            "/guides/",
+            "//site.example/guides",
+            "http://site.example/guides/",
+            "https://site.example:443/guides",
+        ] {
+            let reason = refusal(&list_contract(), &list(link)).expect(link);
+            assert!(reason.contains("navigation"), "{link}: {reason}");
+        }
+        for other in [
+            "/",
+            "/guides/oil",
+            "/guides#top",
+            "/guides?page=2",
+            "https://other.example/guides",
+            "https://site.example:8443/guides",
+            "guides",
+            "",
+        ] {
+            assert_eq!(refusal(&list_contract(), &list(other)), None, "{other:?}");
+        }
+        let payload = list_contract()
+            .extract_payload(&list("/tools/6"), LIST_API, PAGE, "site.example")
+            .expect("content");
+        let heading = format!("<h1 {SYNTHETIC_HEADING_ATTR}>");
+        assert!(payload.html.contains(&heading), "{}", payload.html);
+    }
+
+    #[test]
+    fn only_a_page_listed_as_one_entry_among_others_is_navigation() {
+        let refused = |page: &str, items: &[&str]| {
+            let body = format!(r#"{{"items":[{}]}}"#, items.join(","));
+            let mut contract = list_contract();
+            contract.min_items = 1;
+            contract
+                .extract_payload(&body, LIST_API, page, "site.example")
+                .is_err()
+        };
+        let home = "https://site.example/";
+        // The section of every entry is the page.
+        let in_section = [
+            r#"{"title":"Oiling handles","link":"/guides/oil","section":{"url":"/guides"}}"#,
+            r#"{"title":"Sharpening irons","link":"/guides/iron","section":{"url":"/guides"}}"#,
+            r#"{"title":"Storing saws","link":"/guides/saws","section":{"url":"/guides"}}"#,
+        ];
+        assert!(!refused(PAGE, &in_section));
+        // The publisher of every entry is the site, and its home page is read.
+        let published = [
+            r#"{"title":"Oiling handles","link":"/guides/oil","publisher":{"url":"https://site.example"}}"#,
+            r#"{"title":"Sharpening irons","link":"/guides/iron","publisher":{"url":"https://site.example"}}"#,
+        ];
+        assert!(!refused(home, &published));
+        // The page's own record.
+        assert!(!refused(PAGE, &[r#"{"title":"Guides","link":"/guides"}"#]));
+        // Every entry is a part of the page.
+        let anchors = [
+            r#"{"title":"Version 1.2","link":"/changelog#v1-2"}"#,
+            r#"{"title":"Version 1.1","link":"/changelog#v1-1"}"#,
+        ];
+        assert!(!refused("https://site.example/changelog", &anchors));
+        // JSON-LD's `@id` names the entry, it does not link to it.
+        let named = [
+            r#"{"title":"Guides","link":"/tools/1","@id":"/guides"}"#,
+            r#"{"title":"Parts","link":"/tools/2","@id":"/parts"}"#,
+        ];
+        assert!(!refused(PAGE, &named));
+
+        let menu = [
+            r#"{"title":"Guides","link":"/guides"}"#,
+            r#"{"title":"Parts","link":"/parts"}"#,
+            r#"{"title":"Rules","link":"/rules"}"#,
+        ];
+        assert!(refused(PAGE, &menu), "one of several");
+        assert!(refused(PAGE, &menu[..2]), "exactly half");
+    }
+
+    #[test]
+    fn a_list_asked_for_by_page_may_link_to_the_page() {
+        let body = list("/guides");
+        let mut by_slot = list_contract();
+        by_slot.shape = "/*".into();
+        by_slot.url = "https://site.example/api/list.json?of={{0}}".into();
+        let mut by_address = list_contract();
+        by_address.url = "https://site.example/api/list.json?page={{doc}}".into();
+        for contract in [by_slot, by_address] {
+            assert_eq!(refusal(&contract, &body), None, "{}", contract.url);
+        }
+        // Every request from the page carries the page as its referer.
+        let mut referer = list_contract();
+        referer.headers = vec![("Referer".into(), "{{doc}}".into())];
+        assert!(refusal(&referer, &body).is_some());
+    }
+
+    #[test]
+    fn a_list_of_two_short_posts_is_accepted() {
+        let body = r#"{"items":[
+            {"title":"The kiln is free on Friday","link":"/posts/1"},
+            {"title":"New clay has arrived","link":"/posts/2"}
+        ]}"#;
+        let mut contract = list_contract();
+        contract.min_items = 2;
+        assert_eq!(refusal(&contract, body), None);
+    }
+
+    #[test]
+    fn article_cards_inside_main_count_once_against_the_page() {
+        let body = list("/tools/6");
+        let value: Value = serde_json::from_str(&body).unwrap();
+        let cards: String = value["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| format!("<article>{}</article>", item["title"].as_str().unwrap()))
+            .collect();
+        // The cards are 28% of the text of `<main>`, and 22% of it if their
+        // own text is counted twice.
+        let prose = "Every tool on this shelf can be lent out. ".repeat(17);
+        let document = format!("<html><body><main>{cards}<p>{prose}</p></main></body></html>");
+        let transcript = [entry("GET", LIST_API, &body, None)];
+        assert!(mine(&document, PAGE, "chrome", &transcript).is_some());
+    }
+
+    #[test]
+    fn only_a_list_the_page_shows_as_content_is_mined() {
+        let body = list("/tools/6");
+        let value: Value = serde_json::from_str(&body).unwrap();
+        let rows = |open: &str, close: &str| -> String {
+            value["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| format!("{open}{}{close}", item["title"].as_str().unwrap()))
+                .collect()
+        };
+        let links = rows("<a>", "</a>");
+        let note = format!(
+            "<p>{}</p>",
+            "The shelf could not be loaded just now. ".repeat(8)
+        );
+        let mines = |content: &str| {
+            let document = format!("<html><body>{content}</body></html>");
+            let transcript = [entry("GET", LIST_API, &body, None)];
+            mine(&document, PAGE, "chrome", &transcript).is_some()
+        };
+        assert!(mines(&format!("<div>{links}</div>{note}")));
+        assert!(!mines(&format!("<nav>{links}</nav>{note}")));
+        assert!(!mines(&format!("<nav>{links}</nav>")));
+        assert!(!mines(&format!("<div role=\"menu\">{links}</div>{note}")));
+        // A header inside an article is that article's, not the site's.
+        let articles = rows("<article><header>", "</header></article>");
+        assert!(mines(&format!("{articles}{note}")));
+        // A synthesized section repeats the wire: it vouches for data the page
+        // did not render, not for a menu the page did.
+        let fused = format!("<section data-synthesized=\"transcript\">{links}</section>");
+        assert!(mines(&format!("{note}{fused}")));
+        assert!(!mines(&format!("<nav>{links}</nav>{note}{fused}")));
+        // A menu without navigation markup is told by its link to the page.
+        let menu = [entry("GET", LIST_API, &list("/guides"), None)];
+        let document = format!("<html><body><div>{links}</div>{note}</body></html>");
+        assert!(mine(&document, PAGE, "chrome", &menu).is_none());
     }
 
     #[test]

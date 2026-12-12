@@ -408,12 +408,18 @@ fn is_unhydrated_next_data(raw: &str) -> bool {
     saw_null
 }
 
-fn is_chrome_element(el: &scraper::node::Element) -> bool {
-    let tag = el.name();
-    if matches!(tag, "main" | "article") || el.attr("role") == Some("main") {
+/// `<main>`, `<article>` or `role=main`: always content, wherever it stands.
+fn is_content_landmark(el: &scraper::node::Element) -> bool {
+    matches!(el.name(), "main" | "article") || el.attr("role") == Some("main")
+}
+
+/// Frame chrome by the page author's own declaration: the tag or the ARIA
+/// role, never an id or class name.
+fn is_declared_chrome(el: &scraper::node::Element) -> bool {
+    if is_content_landmark(el) {
         return false;
     }
-    if matches!(tag, "nav" | "footer" | "aside" | "dialog" | "header") {
+    if matches!(el.name(), "nav" | "footer" | "aside" | "dialog" | "header") {
         return true;
     }
     if let Some(role) = el.attr("role") {
@@ -432,6 +438,17 @@ fn is_chrome_element(el: &scraper::node::Element) -> bool {
         ) {
             return true;
         }
+    }
+    false
+}
+
+/// Frame chrome by declaration, or by a common id or class name.
+fn is_chrome_element(el: &scraper::node::Element) -> bool {
+    if is_content_landmark(el) {
+        return false;
+    }
+    if is_declared_chrome(el) {
+        return true;
     }
     let id = el.attr("id").unwrap_or_default().to_ascii_lowercase();
     let class = el.attr("class").unwrap_or_default().to_ascii_lowercase();
@@ -535,6 +552,84 @@ pub fn content_text_chars(doc: &Html) -> usize {
         None => walk_body(doc.tree.root(), false, &mut out),
     }
     out.main_text_chars
+}
+
+/// The visible text of a subtree, split by where the page's markup puts it.
+/// Text nodes are separated by a space and otherwise as they stand.
+#[derive(Default)]
+pub(crate) struct TextRegions {
+    /// Outside declared frame chrome.
+    pub content: String,
+    /// The part of `content` inside `<main>`, `<article>` or `role=main`, each
+    /// text once however these nest.
+    pub main: String,
+    /// Inside declared frame chrome (nav, header, footer, aside, dialog and
+    /// the matching ARIA roles). A header or footer inside `<main>` or
+    /// `<article>` belongs to that content and is not chrome.
+    pub chrome: String,
+    /// Written by this crate from the wire transcript
+    /// (`synthesize::fuse_dom_and_transcript`), not by the page.
+    pub synthesized: String,
+}
+
+pub(crate) fn text_regions(node: ego_tree::NodeRef<'_, Node>) -> TextRegions {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Region {
+        Content,
+        Landmark,
+        Chrome,
+        Synthesized,
+    }
+    fn walk(node: ego_tree::NodeRef<'_, Node>, region: Region, out: &mut TextRegions) {
+        for child in node.children() {
+            match child.value() {
+                Node::Text(text) => {
+                    if region == Region::Landmark {
+                        out.main.push_str(text);
+                        out.main.push(' ');
+                    }
+                    let into = match region {
+                        Region::Content | Region::Landmark => &mut out.content,
+                        Region::Chrome => &mut out.chrome,
+                        Region::Synthesized => &mut out.synthesized,
+                    };
+                    into.push_str(text);
+                    into.push(' ');
+                }
+                Node::Element(el) => {
+                    if matches!(
+                        el.name(),
+                        "script" | "style" | "noscript" | "template" | "svg"
+                    ) || el.attr("hidden").is_some()
+                        || el.attr("aria-hidden") == Some("true")
+                    {
+                        continue;
+                    }
+                    let own_banner =
+                        region == Region::Landmark && matches!(el.name(), "header" | "footer");
+                    let next =
+                        if region == Region::Synthesized || el.attr("data-synthesized").is_some() {
+                            Region::Synthesized
+                        } else if is_content_landmark(el) {
+                            Region::Landmark
+                        } else if is_declared_chrome(el) && !own_banner {
+                            Region::Chrome
+                        } else {
+                            region
+                        };
+                    walk(child, next, out);
+                }
+                _ => {}
+            }
+        }
+    }
+    let region = match node.value().as_element() {
+        Some(el) if is_content_landmark(el) => Region::Landmark,
+        _ => Region::Content,
+    };
+    let mut out = TextRegions::default();
+    walk(node, region, &mut out);
+    out
 }
 
 fn walk_body(node: ego_tree::NodeRef<'_, Node>, in_chrome: bool, out: &mut ShellAssessment) {

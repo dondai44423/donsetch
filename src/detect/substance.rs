@@ -709,6 +709,8 @@ struct Ctx {
     /// The heading element the text is in: the lines of one heading split
     /// by `<br>` share it.
     heading_id: usize,
+    /// In a heading the fetcher wrote over a replayed answer.
+    synthetic: bool,
     pre: bool,
     row: usize,
     /// A header or footer kept out of the frame for holding most of the
@@ -1062,6 +1064,9 @@ fn walk(doc: &Html) -> Walk {
                     {
                         ctx.heading = level;
                         ctx.heading_id = next_id;
+                        ctx.synthetic = el
+                            .attr(donsetch_fetch::mine::SYNTHETIC_HEADING_ATTR)
+                            .is_some();
                     }
                     if name == "pre" {
                         ctx.pre = true;
@@ -1361,6 +1366,11 @@ fn classify(u: &Unit, auth_section: bool, echoes: &HashSet<String>) -> Kind {
     let n_words = words(t).len();
     let nonspace = t.chars().filter(|c| !c.is_whitespace()).count().max(1);
     let link_share = u.link_chars as f32 / nonspace as f32;
+    // Not the site's words: it counts neither for the page nor against it. It
+    // is still the headline, so the first entry under it is not taken for one.
+    if u.ctx.synthetic {
+        return Kind::Neutral;
+    }
     if SCRIPTS_REQUIRED.is_match(t) {
         return Kind::ScriptsRequired;
     }

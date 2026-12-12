@@ -459,3 +459,213 @@ fetch('/ngetty/v3/search/images/creative?phrase=waterfall').then(function (r) { 
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// An app page with a menu and a content area, each filled from its own
+/// request. When the content request fails the page says so at some length:
+/// long enough to pass the content floor with nothing a reader came for.
+const MENU_SHELL: &str = r#"<!doctype html><html><head><title>Fixture</title></head>
+<body><div id="app"><nav id="menu"></nav><div id="content"></div></div><script src="/app.js"></script></body></html>"#;
+
+const MENU_SCRIPT: &str = r#"
+function add(parent, tag, text) {
+  var element = document.createElement(tag);
+  element.textContent = text;
+  parent.appendChild(element);
+  return element;
+}
+fetch('/api/menu.json').then(function (response) { return response.json(); }).then(function (data) {
+  var menu = document.getElementById('menu');
+  data.items.forEach(function (item) { add(menu, 'a', item.title).setAttribute('href', item.slug); });
+});
+fetch('/api/entries.json').then(function (response) {
+  if (!response.ok) { throw new Error('status ' + response.status); }
+  return response.json();
+}).then(function (data) {
+  var root = document.getElementById('content');
+  data.entries.forEach(function (entry) {
+    var section = add(root, 'section', '');
+    add(section, 'h2', entry.title);
+    add(section, 'p', entry.body);
+  });
+}).catch(function () {
+  add(document.getElementById('content'), 'p',
+    'The entries could not be shown because the service behind this page did not answer in time. ' +
+    'The people who look after it have been told about the problem. Reload the page in a few minutes, ' +
+    'and if the entries are still missing after that, write to the address printed on your card.');
+});
+"#;
+
+/// Four menu entries, the first of which is the page itself.
+const SHORT_MENU: &str = r#"{"items":[
+  {"title":"Project history","slug":"/"},
+  {"title":"User manual","slug":"/manual"},
+  {"title":"Parts list","slug":"/parts"},
+  {"title":"Workshop rules","slug":"/rules"}
+]}"#;
+
+/// Eight menu entries with no link to the page itself: only their place in the
+/// page's navigation tells them apart.
+const LONG_MENU: &str = r#"{"items":[
+  {"title":"History of the project and its founders","slug":"/history"},
+  {"title":"User manual for the current model","slug":"/manual"},
+  {"title":"Parts list with numbers and drawings","slug":"/parts"},
+  {"title":"Workshop rules for new participants","slug":"/rules"},
+  {"title":"Calendar of open evenings this season","slug":"/calendar"},
+  {"title":"Directions to the workshop building","slug":"/directions"},
+  {"title":"Questions that visitors often ask us","slug":"/questions"},
+  {"title":"Minutes of the yearly general meeting","slug":"/minutes"}
+]}"#;
+
+const ENTRIES: &str = r#"{"entries":[
+  {"title":"Sharpening the long plane","body":"Set the iron flat on the coarse stone and draw it back in slow, even strokes."},
+  {"title":"Drying boards in the loft","body":"Stack the boards with thin strips between them so that air reaches every face."},
+  {"title":"Mixing the winter glue","body":"Warm the pot in water, never over the flame, and stir until no grains remain."},
+  {"title":"Mending the cracked bench","body":"Cut a butterfly key from harder wood and let it in across the line of the crack."},
+  {"title":"Hanging the new door","body":"Plane the hinge side first, then offer the door up with two wedges under it."}
+]}"#;
+
+/// `MENU_SHELL` served with `menu`, and with its entries while `working`. The
+/// URL names the host `localhost`.
+fn menu_site(menu: &'static str, working: bool) -> (Server, String) {
+    let json = |status: u16, body: &str| Reply::Full {
+        status,
+        headers: vec![("Content-Type".into(), "application/json".into())],
+        body: body.as_bytes().to_vec(),
+    };
+    let server = Server::start(move |request| match request.path.as_str() {
+        "/" => Reply::ok(MENU_SHELL),
+        "/app.js" => Reply::Full {
+            status: 200,
+            headers: vec![("Content-Type".into(), "text/javascript".into())],
+            body: MENU_SCRIPT.as_bytes().to_vec(),
+        },
+        "/api/menu.json" => json(200, menu),
+        "/api/entries.json" if working => json(200, ENTRIES),
+        "/api/entries.json" => json(503, "{}"),
+        _ => Reply::Full {
+            status: 404,
+            headers: Vec::new(),
+            body: b"not found".to_vec(),
+        },
+    });
+    let url = server.url("/").replace("127.0.0.1", "localhost");
+    (server, url)
+}
+
+/// A state file of this test's own. The path is process-global; nextest runs
+/// each test in its own process, which these tests depend on.
+fn own_state(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("donsetch-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::env::set_var("V5_STATE", dir.join("state.json"));
+    dir
+}
+
+fn mined(outcome: &crate::fetch::Outcome) -> bool {
+    outcome
+        .evidence
+        .iter()
+        .any(|line| line.contains("mined replay contract"))
+}
+
+/// The document a caller reads; empty when there is none.
+fn page(outcome: &crate::fetch::Outcome) -> &str {
+    outcome.body.as_deref().unwrap_or_default()
+}
+
+#[test]
+fn a_menu_beside_failed_content_is_not_mined() {
+    let dir = own_state("menu-failed");
+    let (_server, url) = menu_site(SHORT_MENU, false);
+    let mut worker = Worker::new(true);
+    let first = worker.fetch(&url, &options());
+    assert_eq!(first.transport, "program", "{:?}", first.attempts);
+    assert!(
+        page(&first).contains("could not be shown"),
+        "{}",
+        page(&first)
+    );
+    assert!(!mined(&first), "{:?}", first.evidence);
+    let second = worker.fetch(&url, &options());
+    assert_ne!(second.transport, "replay", "{}", page(&second));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_saved_menu_contract_is_dropped_and_the_same_call_reads_the_page() {
+    let dir = own_state("menu-saved");
+    let (_server, url) = menu_site(SHORT_MENU, true);
+    // What an earlier version mined from this page while its content failed.
+    crate::Session::new(true).learn_contract(crate::mine::MinedContract {
+        host: "localhost".into(),
+        identity: "chrome-local".into(),
+        shape: "/".into(),
+        method: "GET".into(),
+        url: "{{doc}}api/menu.json".into(),
+        array_path: vec!["items".into()],
+        item_keys: vec!["slug".into(), "title".into()],
+        title_field: vec!["title".into()],
+        min_items: 3,
+        ..Default::default()
+    });
+    let mut worker = Worker::new(true);
+    let first = worker.fetch(&url, &options());
+    assert_eq!(first.transport, "program", "{}", page(&first));
+    assert!(
+        page(&first).contains("Drying boards in the loft"),
+        "{}",
+        page(&first)
+    );
+    // The replay was sent and answered, and refused for what it answered.
+    assert!(
+        first.attempts.iter().any(|attempt| {
+            attempt.transport == "replay"
+                && attempt.status == 200
+                && attempt
+                    .note
+                    .as_deref()
+                    .is_some_and(|note| note.contains("navigation"))
+        }),
+        "{:?}",
+        first.attempts
+    );
+    // The page's own content took the menu's place.
+    let second = worker.fetch(&url, &options());
+    assert!(
+        page(&second).contains("Drying boards in the loft"),
+        "{}",
+        page(&second)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_long_menu_beside_failed_content_is_not_mined() {
+    let dir = own_state("menu-long");
+    let (_server, url) = menu_site(LONG_MENU, false);
+    let mut worker = Worker::new(true);
+    let first = worker.fetch(&url, &options());
+    assert_eq!(first.transport, "program", "{:?}", first.attempts);
+    assert!(first.text_chars >= 400, "{}", first.text_chars);
+    assert!(!mined(&first), "{:?}", first.evidence);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn working_content_beside_a_menu_is_mined_and_replayed() {
+    let dir = own_state("menu-working");
+    let (_server, url) = menu_site(SHORT_MENU, true);
+    let mut worker = Worker::new(true);
+    let first = worker.fetch(&url, &options());
+    assert_eq!(first.transport, "program", "{:?}", first.attempts);
+    assert!(mined(&first), "{:?}", first.evidence);
+    let second = worker.fetch(&url, &options());
+    assert_eq!(second.transport, "replay", "{:?}", second.attempts);
+    assert_eq!(second.items, 5);
+    assert!(
+        page(&second).contains("Drying boards in the loft"),
+        "{}",
+        page(&second)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
