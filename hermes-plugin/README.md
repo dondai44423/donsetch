@@ -18,6 +18,9 @@ donsetch setup connect hermes
 
 Zero Python dependencies and zero API keys. If `donsetch` is not already installed, the plugin downloads the official SHA-256 verified GitHub Release binary on first tool use.
 
+> [!TIP]
+> **Why replace Hermes's built-in web tools?** Setup takes 1–2 minutes and scored **8.6 / 10 vs. 4.8 / 10** against Hermes's built-in `web_search` / `web_extract` in a head-to-head test across 3 searches and 10 live targets (winning search ranking, Cloudflare/DataDome stealth, live freshness, structured Reddit/GitHub/StackOverflow output, and token efficiency). **[Read the full head-to-head report →](https://github.com/dondai44423/donsetch/blob/master/docs/hermes-comparison.md)**
+
 ## What it provides
 
 - **Four native tools (`toolset: donsetch`):** `donsetch_search`, `donsetch_fetch`, `donsetch_crawl`, `donsetch_screenshot` — schemas are read dynamically from your `donsetch` binary so new parameters appear automatically with zero plugin maintenance.

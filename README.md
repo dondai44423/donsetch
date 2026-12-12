@@ -134,6 +134,9 @@ hermes plugins install dondai44423/donsetch/hermes-plugin
 
 Zero Python dependencies and zero API keys: registers `donsetch_search`, `donsetch_fetch`, `donsetch_crawl`, and `donsetch_screenshot` natively (auto-discovering schemas from your `donsetch` binary and auto-downloading a SHA-256 verified binary if missing), replaces Hermes's built-in `web` tools cleanly by default (toggle anytime via `/donsetch builtin-web on` or `Tab`/`W` in `donsetch setup`), seeds an optional editable starter skill at `~/.hermes/skills/donsetch/SKILL.md` once (stays gone permanently if deleted), and supports `hermes plugins auto-update on` + daily binary updates. Manage in chat with `/donsetch [status|test|update|builtin-web|browser|skill]`. *(Manual MCP YAML fallback in `~/.hermes/config.yaml` is also printed by `donsetch setup snippet hermes`.)*
 
+> [!TIP]
+> **Using Hermes Agent? Replace its built-in web tools — it takes 1–2 minutes and the quality gap is huge.** In a head-to-head test across 3 searches and 10 real-world fetch targets (Reddit, StackOverflow, GitHub Discussions, Reuters, Python/FastAPI docs, Medium, arXiv PDF, Wikipedia), DonSeTch scored **8.6 / 10** vs. **4.8 / 10** for Hermes's built-in `web_search` / `web_extract` — winning every category with primary-source search ranking, live Cloudflare/DataDome reads instead of bot walls or stale caches, structured forum/Q&A trees with intact code blocks, and focused ~1 KB reads instead of 50–135 KB dumps. **[Read the full Hermes head-to-head report →](docs/hermes-comparison.md)**
+
 **OpenCode** (`~/.config/opencode/opencode.json`):
 
 ```json
@@ -379,6 +382,7 @@ Settings live in `donsetch.toml`. Precedence: defaults → legacy environment �
 | [Proxies](docs/proxies.md) | Pool routing, environment proxies, credential formats, and diagnostics. |
 | [Architecture](docs/architecture.md) | Fetch, search, extraction, PDF, state, and the code behind them. |
 | [Measurements](docs/benchmarks.md) | Benchmark conditions and the live-web field report. |
+| [Hermes Agent comparison](docs/hermes-comparison.md) | Head-to-head benchmark vs. Hermes's built-in `web_search` / `web_extract` (8.6 vs. 4.8). |
 | [Firecrawl Cloud comparison](docs/firecrawl-comparison.md) | Fetch, crawl and search results, examples, environment, and methodology. |
 | [Local rules](docs/rules.md) | Refuse a host before fetching and give the agent your instructions. |
 | [Bright Data](docs/brightdata.md) | Optional SERP and Web Unlocker setup. |
