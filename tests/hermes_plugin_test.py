@@ -224,14 +224,20 @@ class HermesPluginTests(unittest.TestCase):
             def fake_404(url: str, timeout: float = 60.0) -> bytes:
                 raise urllib.error.HTTPError(url, 404, "Not Found", {}, io.BytesIO(b""))
 
+            stopped_on_404: list[bool] = []
             with (
                 mock.patch.dict(os.environ, {"DONSETCH_BINARY": ""}, clear=False),
                 mock.patch.object(binary, "_http_get_bytes", side_effect=fake_404),
             ):
-                res = binary.sync_binary_to_plugin(data_dir, "5.7.99")
+                res = binary.sync_binary_to_plugin(
+                    data_dir,
+                    "5.7.99",
+                    before_replace=lambda: stopped_on_404.append(True),
+                )
             self.assertTrue(res["ok"])
             self.assertFalse(res["updated"])
             self.assertEqual(res["status"], "tag_not_published")
+            self.assertEqual(stopped_on_404, [])
             self.assertEqual(binary.read_version(managed), "5.7.13")
 
             # External binary override is never modified.

@@ -385,6 +385,8 @@ def _first_semver_token(text: str) -> str:
         if parse_semver(cleaned) is not None:
             return cleaned
     return ""
+
+
 def _replace_file_safe(src: Path, dest: Path) -> None:
     """Atomically replace ``dest`` with ``src``, displacing locked Windows executables/DLLs."""
     tmp_dest = dest.parent / f".{dest.name}.new"
@@ -411,6 +413,7 @@ def install_latest_binary(
     *,
     tag: Optional[str] = None,
     log_fn: Optional[Callable[[str], None]] = None,
+    before_replace: Optional[Callable[[], None]] = None,
 ) -> Path:
     """Download, SHA-256 verify, and install the official donsetch release into ``data_dir/bin``."""
     asset = platform_asset_name()
@@ -459,6 +462,14 @@ def install_latest_binary(
                 for candidate in extract_root.iterdir():
                     if candidate.is_file() and candidate.name in (target_exe, "bladebro"):
                         os.chmod(candidate, 0o755)
+
+            # Stop any active daemon right before swapping binaries (never before network
+            # download/checksum verification succeeds, so 404/network errors leave it running).
+            if before_replace is not None:
+                try:
+                    before_replace()
+                except Exception:
+                    pass
 
             # Swap files into bin_dir atomically per file so runtime libs (Bladebro, DLLs, dylibs)
             # land right beside donsetch.
@@ -575,23 +586,14 @@ def sync_binary_to_plugin(
                 "message": "donsetch binary not installed yet.",
             }
         try:
-            installed = install_latest_binary(data_dir, tag=normalize_tag(target_ver))
-        except urllib.error.HTTPError as exc:
-            code = exc.code
-            exc.close()
-            if code == 404:
+            try:
+                installed = install_latest_binary(data_dir, tag=normalize_tag(target_ver))
+            except urllib.error.HTTPError as exc:
+                code = exc.code
+                exc.close()
+                if code != 404:
+                    raise
                 installed = install_latest_binary(data_dir)
-            else:
-                return {
-                    "ok": False,
-                    "updated": False,
-                    "skipped": False,
-                    "status": "error",
-                    "before": "",
-                    "after": "",
-                    "path": "",
-                    "message": f"Install failed: {exc}",
-                }
         except Exception as exc:
             return {
                 "ok": False,
@@ -645,14 +647,12 @@ def sync_binary_to_plugin(
             "message": f"DonSeTch v{before} already satisfies plugin v{target_ver}.",
         }
 
-    if before_replace is not None:
-        try:
-            before_replace()
-        except Exception:
-            pass
-
     try:
-        installed = install_latest_binary(data_dir, tag=normalize_tag(target_ver))
+        installed = install_latest_binary(
+            data_dir,
+            tag=normalize_tag(target_ver),
+            before_replace=before_replace,
+        )
         after = read_version(installed) or target_ver
         return {
             "ok": True,
@@ -735,7 +735,17 @@ def update_binary(
                 "path": "",
                 "message": "donsetch binary not installed; run `/donsetch install` first.",
             }
-        installed = install_latest_binary(data_dir)
+        try:
+            installed = install_latest_binary(data_dir)
+        except Exception as exc:
+            return {
+                "ok": False,
+                "updated": False,
+                "before": "",
+                "after": "",
+                "path": "",
+                "message": f"Install failed: {exc}",
+            }
         ver = read_version(installed)
         return {
             "ok": True,
