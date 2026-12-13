@@ -78,12 +78,16 @@ fn extract_xml_feed(text: &str, url: &str, opts: &ExtractOptions) -> Option<Extr
     }
     let doc = scraper::Html::parse_document(&text);
 
+    static FEED_SEL: std::sync::LazyLock<scraper::Selector> =
+        std::sync::LazyLock::new(|| scraper::Selector::parse("feed").expect("static selector"));
+    static ENTRY_SEL: std::sync::LazyLock<scraper::Selector> =
+        std::sync::LazyLock::new(|| scraper::Selector::parse("entry").expect("static selector"));
+    static ITEM_SEL: std::sync::LazyLock<scraper::Selector> =
+        std::sync::LazyLock::new(|| scraper::Selector::parse("item").expect("static selector"));
+
     // RSS: channel > title/rsslink/description, item > ...
     // Atom: feed > title, entry > ...
-    let is_atom = doc
-        .select(&scraper::Selector::parse("feed").ok()?)
-        .next()
-        .is_some();
+    let is_atom = doc.select(&FEED_SEL).next().is_some();
 
     let channel_title = first_text(&doc, &["channel > title", "feed > title"])
         .or_else(|| first_text(&doc, &["title"]))?;
@@ -91,9 +95,8 @@ fn extract_xml_feed(text: &str, url: &str, opts: &ExtractOptions) -> Option<Extr
     let site_link = first_attr(&doc, &["feed > link"], "href")
         .or_else(|| first_text(&doc, &["channel > rsslink"]));
 
-    let item_sel = if is_atom { "entry" } else { "item" };
-    let items_sel = scraper::Selector::parse(item_sel).ok()?;
-    let items: Vec<scraper::ElementRef<'_>> = doc.select(&items_sel).collect();
+    let items_sel = if is_atom { &*ENTRY_SEL } else { &*ITEM_SEL };
+    let items: Vec<scraper::ElementRef<'_>> = doc.select(items_sel).collect();
     if items.is_empty() {
         return None; // XML but not a recognizable feed
     }

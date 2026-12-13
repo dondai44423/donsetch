@@ -2508,8 +2508,34 @@ struct ParsedHermesEntry {
     has_inner_comments: bool,
 }
 
+fn split_yaml_inline_comment(raw: &str) -> (&str, &str) {
+    let bytes = raw.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut esc = false;
+    for i in 0..bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if esc {
+                esc = false;
+            } else if q == b'"' && b == b'\\' {
+                esc = true;
+            } else if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+            return (raw[..i].trim_end(), raw[i..].trim_end());
+        }
+    }
+    (raw.trim(), "")
+}
+
 fn parse_yaml_inline_list(raw: &str) -> Option<Vec<String>> {
-    let t = raw.trim();
+    let (value_part, _) = split_yaml_inline_comment(raw);
+    let t = value_part.trim();
     let inner = t.strip_prefix('[')?.strip_suffix(']')?.trim();
     if inner.is_empty() {
         return Some(Vec::new());
@@ -2551,28 +2577,7 @@ fn parse_yaml_inline_list(raw: &str) -> Option<Vec<String>> {
 }
 
 fn strip_yaml_inline_comment(raw: &str) -> &str {
-    let bytes = raw.as_bytes();
-    let mut quote: Option<u8> = None;
-    let mut esc = false;
-    for i in 0..bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if esc {
-                esc = false;
-            } else if q == b'"' && b == b'\\' {
-                esc = true;
-            } else if b == q {
-                quote = None;
-            }
-            continue;
-        }
-        if b == b'"' || b == b'\'' {
-            quote = Some(b);
-        } else if b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
-            return raw[..i].trim_end();
-        }
-    }
-    raw.trim()
+    split_yaml_inline_comment(raw).0
 }
 
 fn parse_hermes_entry_lines(block_lines: &[&str], block_indent: usize) -> ParsedHermesEntry {
@@ -2987,7 +2992,7 @@ fn yaml_list_contains(text: &str, top_key: &str, list_key: &str, needle: &str) -
         }
         let t = l.trim();
         if let Some(rest) = t.strip_prefix("- ")
-            && yaml_unquote(rest.split('#').next().unwrap_or(rest)) == needle
+            && yaml_unquote(strip_yaml_inline_comment(rest)) == needle
         {
             return true;
         }
@@ -3028,14 +3033,23 @@ fn yaml_update_list(
                 .strip_prefix(&format!("{list_key}:"))
                 .unwrap_or("")
                 .trim();
-            if let Some(mut items) = parse_yaml_inline_list(header_rest) {
+            let (header_value, header_comment) = split_yaml_inline_comment(header_rest);
+            let comment_suffix = if header_comment.is_empty() {
+                String::new()
+            } else {
+                format!(" {header_comment}")
+            };
+            if let Some(mut items) = parse_yaml_inline_list(header_value) {
                 if present {
                     items.push(item.to_string());
                 } else {
                     items.retain(|v| v != item);
                 }
                 let pad = " ".repeat(ind);
-                out.push(format!("{pad}{list_key}: [{}]", items.join(", ")));
+                out.push(format!(
+                    "{pad}{list_key}: [{}]{comment_suffix}",
+                    items.join(", ")
+                ));
                 for l in &lines[le..] {
                     out.push((*l).to_string());
                 }
@@ -3049,9 +3063,9 @@ fn yaml_update_list(
                     .map(|l| yaml_indent(l))
                     .unwrap_or(ind + 2);
                 let pad = " ".repeat(ind);
-                let is_empty_scalar = header_rest == "null" || header_rest == "~";
+                let is_empty_scalar = header_value == "null" || header_value == "~";
                 if is_empty_scalar {
-                    out.push(format!("{pad}{list_key}:"));
+                    out.push(format!("{pad}{list_key}:{comment_suffix}"));
                 } else {
                     out.push(lines[ls].to_string());
                 }
@@ -3072,7 +3086,7 @@ fn yaml_update_list(
                 if !yaml_is_blank_or_comment(l) && yaml_indent(l) > ind {
                     let t = l.trim();
                     if let Some(rest) = t.strip_prefix("- ")
-                        && yaml_unquote(rest.split('#').next().unwrap_or(rest)) == item
+                        && yaml_unquote(strip_yaml_inline_comment(rest)) == item
                     {
                         continue;
                     }
@@ -4577,5 +4591,46 @@ toolsets: [web]
                 .contains("/bin/donsetch")
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn yaml_update_list_preserves_inline_comments_on_inline_lists_and_null() {
+        let yaml = "agent:\n  disabled_toolsets: [] # e.g. [web, image]\nplugins:\n  enabled: [google] # active plugins\n";
+        let (step1, changed1) = yaml_update_list(yaml, "agent", "disabled_toolsets", "web", true);
+        assert!(changed1);
+        assert!(
+            step1.contains("  disabled_toolsets: [web] # e.g. [web, image]\n"),
+            "must stay a valid inline list and keep trailing comment:\n{step1}"
+        );
+        assert!(
+            !step1.contains("- web"),
+            "must never append block-list item under an inline list:\n{step1}"
+        );
+
+        let (step2, changed2) = yaml_update_list(&step1, "plugins", "enabled", "donsetch", true);
+        assert!(changed2);
+        assert!(
+            step2.contains("  enabled: [google, donsetch] # active plugins\n"),
+            "must append to inline list and keep trailing comment:\n{step2}"
+        );
+
+        // Removing the item restores empty inline list while preserving the comment.
+        let (step3, changed3) =
+            yaml_update_list(&step2, "agent", "disabled_toolsets", "web", false);
+        assert!(changed3);
+        assert!(
+            step3.contains("  disabled_toolsets: [] # e.g. [web, image]\n"),
+            "must keep comment on removal:\n{step3}"
+        );
+
+        // `null # comment` converts cleanly to a block list without leaving `null`.
+        let null_yaml = "agent:\n  disabled_toolsets: null # none disabled\n";
+        let (null_out, null_changed) =
+            yaml_update_list(null_yaml, "agent", "disabled_toolsets", "web", true);
+        assert!(null_changed);
+        assert!(
+            null_out.contains("  disabled_toolsets: # none disabled\n    - web\n"),
+            "must strip null scalar and keep comment:\n{null_out}"
+        );
     }
 }

@@ -50,8 +50,10 @@ pub fn human_verification_wall(body: &[u8], verdict: Verdict) -> bool {
     }
     let text = String::from_utf8_lossy(&body[..body.len().min(512 * 1024)]);
     let doc = scraper::Html::parse_document(&text);
-    let selector = scraper::Selector::parse("form#captcha-form, .g-recaptcha, .h-captcha, #px-captcha, iframe[src*='captcha-delivery'], iframe[src*='recaptcha'], iframe[src*='hcaptcha'], iframe[src*='arkoselabs']").expect("static captcha selectors");
-    doc.select(&selector).next().is_some()
+    static CAPTCHA_SEL: std::sync::LazyLock<scraper::Selector> = std::sync::LazyLock::new(|| {
+        scraper::Selector::parse("form#captcha-form, .g-recaptcha, .h-captcha, #px-captcha, iframe[src*='captcha-delivery'], iframe[src*='recaptcha'], iframe[src*='hcaptcha'], iframe[src*='arkoselabs']").expect("static captcha selectors")
+    });
+    doc.select(&CAPTCHA_SEL).next().is_some()
 }
 
 /// Whether an HTTP denial warrants a browser observation. Deadline checks

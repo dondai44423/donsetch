@@ -1008,18 +1008,22 @@ pub(super) fn find_rel_next(html: &str, base: &str) -> Option<String> {
 }
 
 pub(super) fn find_rel_next_classified(html: &str, base: &str) -> Option<NextLink> {
+    static REL_SEL: std::sync::LazyLock<scraper::Selector> = std::sync::LazyLock::new(|| {
+        scraper::Selector::parse("link[rel], a[rel]").expect("static selector")
+    });
+    static BASE_SEL: std::sync::LazyLock<scraper::Selector> = std::sync::LazyLock::new(|| {
+        scraper::Selector::parse("base[href]").expect("static selector")
+    });
     let doc = scraper::Html::parse_document(html);
-    let sel = scraper::Selector::parse("link[rel], a[rel]").ok()?;
     let mut resolve_base = url::Url::parse(base).ok()?;
-    if let Ok(base_sel) = scraper::Selector::parse("base[href]")
-        && let Some(base_el) = doc.select(&base_sel).next()
+    if let Some(base_el) = doc.select(&BASE_SEL).next()
         && let Some(href) = base_el.value().attr("href")
         && let Ok(joined) = resolve_base.join(href)
         && matches!(joined.scheme(), "http" | "https")
     {
         resolve_base = joined;
     }
-    for el in doc.select(&sel) {
+    for el in doc.select(&REL_SEL) {
         let rel = el.value().attr("rel").unwrap_or_default();
         let tokens: Vec<String> = rel
             .split_whitespace()

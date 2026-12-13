@@ -34,9 +34,10 @@ pub fn text_fallback(
     opts: &ExtractOptions,
     max_chars: usize,
 ) -> Option<Extracted> {
+    static BODY_SEL: std::sync::LazyLock<scraper::Selector> =
+        std::sync::LazyLock::new(|| scraper::Selector::parse("body").expect("static selector"));
     let doc = Html::parse_document(html_text);
-    let body_sel = scraper::Selector::parse("body").ok()?;
-    let body = doc.select(&body_sel).next()?;
+    let body = doc.select(&BODY_SEL).next()?;
 
     let mut paragraphs: Vec<String> = Vec::new();
     let mut current = String::new();

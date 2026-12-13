@@ -12,10 +12,25 @@ use crate::crawl::frontier;
 use crate::crawl::sitemap::{self, Robots, SitemapEntry};
 use crate::crawl::{FetchedPage, PageFetcher, SeedFailure};
 use crate::detect::walls::Verdict;
-use scraper::{Html, Selector};
+use scraper::{ElementRef, Html, Selector};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::Instant;
 use url::Url;
+
+/// Collect an element's visible text with whitespace collapsed in a single pass
+/// (avoids allocating an intermediate `String` + `Vec<&str>` per anchor link).
+fn collapse_el_text(el: ElementRef<'_>) -> String {
+    let mut out = String::new();
+    for chunk in el.text() {
+        for word in chunk.split_whitespace() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(word);
+        }
+    }
+    out
+}
 
 /// A map's inventory reads: robots (preflight, not counted here), llms.txt,
 /// the sitemap, one child, the page list or the seed fallback.
@@ -535,27 +550,26 @@ impl<'a> Collector<'a> {
         // Scraper's Html/Selector are not Send: extract every href inside a
         // synchronous block and drop the document before the feed await.
         let (links, feed_href) = {
+            static A_HREF_SEL: std::sync::LazyLock<Selector> =
+                std::sync::LazyLock::new(|| Selector::parse("a[href]").expect("static selector"));
+            static FEED_LINK_SEL: std::sync::LazyLock<Selector> = std::sync::LazyLock::new(|| {
+                Selector::parse(
+                    "link[type=\"application/rss+xml\"], link[type=\"application/atom+xml\"]",
+                )
+                .expect("static selector")
+            });
             let doc = Html::parse_document(&html);
             let mut links = Vec::new();
-            if let Ok(selector) = Selector::parse("a[href]") {
-                for el in doc.select(&selector) {
-                    if let Some(href) = el.value().attr("href") {
-                        let text = el.text().collect::<String>();
-                        let label = text.split_whitespace().collect::<Vec<_>>().join(" ");
-                        links.push((href.to_string(), label));
-                    }
+            for el in doc.select(&A_HREF_SEL) {
+                if let Some(href) = el.value().attr("href") {
+                    links.push((href.to_string(), collapse_el_text(el)));
                 }
             }
-            let feed_href = Selector::parse(
-                "link[type=\"application/rss+xml\"], link[type=\"application/atom+xml\"]",
-            )
-            .ok()
-            .and_then(|selector| {
-                doc.select(&selector)
-                    .next()
-                    .and_then(|e| e.value().attr("href"))
-                    .map(str::to_string)
-            });
+            let feed_href = doc
+                .select(&FEED_LINK_SEL)
+                .next()
+                .and_then(|e| e.value().attr("href"))
+                .map(str::to_string);
             (links, feed_href)
         };
         for (href, label) in links {
@@ -630,15 +644,14 @@ impl<'a> Collector<'a> {
             let html = text_of(&page);
             let base = Url::parse(&page.url).unwrap_or_else(|_| self.opts.seed.clone());
             let links = {
+                static A_HREF_SEL: std::sync::LazyLock<Selector> = std::sync::LazyLock::new(|| {
+                    Selector::parse("a[href]").expect("static selector")
+                });
                 let doc = Html::parse_document(&html);
                 let mut links = Vec::new();
-                if let Ok(selector) = Selector::parse("a[href]") {
-                    for el in doc.select(&selector) {
-                        if let Some(href) = el.value().attr("href") {
-                            let text = el.text().collect::<String>();
-                            let label = text.split_whitespace().collect::<Vec<_>>().join(" ");
-                            links.push((href.to_string(), label));
-                        }
+                for el in doc.select(&A_HREF_SEL) {
+                    if let Some(href) = el.value().attr("href") {
+                        links.push((href.to_string(), collapse_el_text(el)));
                     }
                 }
                 links
@@ -650,12 +663,12 @@ impl<'a> Collector<'a> {
     }
 
     fn feed(&mut self, page: &FetchedPage, base: &Url) {
+        static FEED_ITEM_LINK_SEL: std::sync::LazyLock<Selector> = std::sync::LazyLock::new(|| {
+            Selector::parse("item link, entry link").expect("static selector")
+        });
         let text = text_of(page);
         let doc = Html::parse_document(&text);
-        let Ok(selector) = Selector::parse("item link, entry link") else {
-            return;
-        };
-        for el in doc.select(&selector) {
+        for el in doc.select(&FEED_ITEM_LINK_SEL) {
             if let Some(href) = el.value().attr("href") {
                 self.add(href, None, None, "feed", base);
             } else {
