@@ -1,11 +1,31 @@
 # Changelog
 
-## [Unreleased]
+## [5.7.14] - 2026-12-13
+
+### Added
+
+- **Bounded binary updates for the native Hermes Agent plugin (`#520`, requested by `@itzpingcat`):**
+  - The plugin now ties binary updates to Hermes plugin updates by default (`sync_with_plugin: true`, `auto_update: false`), instead of running background daily auto-updates on its own.
+  - On first install, the plugin downloads the exact release tag matching `plugin.yaml`'s version (falling back to latest only if that tag is not yet published). When you update the Hermes plugin, it syncs the plugin-managed binary in `~/.hermes/.../bin` up to the plugin's release tag without downgrading newer binaries, touching externally managed (`npm`, Homebrew, `PATH`, `binary_path`, `DONSETCH_BINARY`) binaries, or disrupting a running daemon if a release tag is not yet published (`404`).
+  - Added `/donsetch auto-update [bounded|on|off]` and `/donsetch update sync` (`/donsetch sync`) commands, fingerprint-cached steady-state sync checks (zero subprocesses or network calls once aligned), and an offline unit/regression suite (`tests/hermes_plugin_test.py`, `just hermes-test`) wired into CI and `.githooks/pre-push` (now checking version parity across `Cargo.toml`, `npm/package.json`, and `hermes-plugin/plugin.yaml`).
+
+### Changed
+
+- **Embedded JS runtime upgraded to `deno_core` `0.414.0` / `v8` `158.1.0` (`#510`):** updated `RustAllocatorVtable<Meter>` in `crates/fetch/src/envelope.rs` (`max_allocation_size: None` so allocation refusals remain metered) and added Linux static PDFium symbol isolation (`isolate_linux_pdfium` in `build.rs` using `rust-lld -r` + `rust-objcopy --keep-global-symbols --remove-section=.llvm_addrsig`) so static PDFium and V8 158 never collide on Abseil/ICU global symbols.
 
 ### Fixed
 
-- **Windows: `donsetch update` failed with "rename old: Access is denied" while an MCP server from before the previous update was still running (`src/cli/update.rs`).** That server runs from `donsetch.exe.bak`, which Windows refuses to delete or replace. The updater now renames the old backup to `donsetch.exe.old-<pid>-<number>` instead, does the same for the sibling DLLs, and deletes these files in a later update or rollback, once nothing runs from them. A failed swap now also puts the previous backup back, and update and rollback errors name the files involved.
-- **Windows: `donsetch rollback` no longer loses the roll-forward copy while a server runs from the backup (`src/cli/rollback.rs`).**
+- **Windows: `donsetch update` failed with "rename old: Access is denied" while an MCP server from before the previous update was still running (`src/cli/update.rs`, `#519` by `@Mart-Bogdan`).** That server runs from `donsetch.exe.bak`, which Windows refuses to delete or replace. The updater now renames the old backup to `donsetch.exe.old-<pid>-<number>` instead, does the same for the sibling DLLs, and deletes these files in a later update or rollback, once nothing runs from them. A failed swap now also puts the previous backup back, and update and rollback errors name the files involved.
+- **Windows: `donsetch rollback` no longer loses the roll-forward copy while a server runs from the backup (`src/cli/rollback.rs`, `#519` by `@Mart-Bogdan`).**
+- **Hermes plugin release installer & updater (`hermes-plugin/binary.py`, `client.py`, `__init__.py`):**
+  - Switched SHA-256 verification to fetch per-asset `<asset>.sha256` manifests (replacing `SHA256SUMS.txt`, which 404ed on DonSeTch GitHub Releases) and switched latest-release discovery to GitHub's rate-limit-free `releases.atom` feed (skipping prereleases) with API fallback.
+  - Added Windows `.old-<pid>-<nanos>` locked-file displacement and cleanup, Bladebro companion anti-downgrade protection, explicit `HTTPError.close()` cleanup, structured error returns on fallback install failures, and deferred daemon stop until right before file swap.
+- **Hermes YAML inline-list comment preservation (`src/cli/mcp_setup/harnesses.rs`):** `donsetch setup` now strips and preserves trailing `# comments` on inline YAML lists (`disabled_toolsets: [] # comment`) and `null`/`~` scalars instead of emitting invalid block-list YAML.
+- **CLI `--out` upfront validation (`src/cli/tool.rs`):** `donsetch screenshot <url> --out` (missing or flag-like path) now fails immediately before constructing the daemon or launching Chromium, and removed `Box::leak` in flag stripping.
+
+### Performance
+
+- Cached hot-path static CSS selectors with `LazyLock` across wall detection (`src/detect/walls.rs`), pagination discovery (`src/mcp/server/fetch_tool.rs`), Hacker News / fallback / feed extractors (`src/extract/hn.rs`, `fallback.rs`, `feed.rs`), and crawl link/feed discovery (`src/crawl/model/inventory.rs`), and collapsed element text whitespace in a single pass.
 
 ## [5.7.13] - 2026-12-12
 
