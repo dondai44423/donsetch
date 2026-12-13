@@ -679,6 +679,9 @@ static VTABLE: deno_core::v8::RustAllocatorVtable<Meter> = deno_core::v8::RustAl
     allocate_uninitialized: buffer_allocate_uninitialized,
     free: buffer_free,
     drop: buffer_drop,
+    // Keep V8's default per-buffer cap so oversized allocations route through
+    // `buffer_allocate` and increment `Meter::refusals()` for `MintError::Buffers`.
+    max_allocation_size: None,
 };
 
 /// The allocator V8 uses for ArrayBuffers, refusing past `meter`'s cap.
