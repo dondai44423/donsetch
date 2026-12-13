@@ -221,6 +221,10 @@ tdist expression:
 npm-test:
     node --test --test-timeout=90000 npm/tests/*.test.js
 
+# Native Hermes Agent plugin offline unit & regression suite (stdlib unittest).
+hermes-test:
+    python3 -W error -m unittest -v tests/hermes_plugin_test.py
+
 # The heavy set on the shipped profile: soak, corpus, landmarks, live probes.
 heavy:
     {{budget}} cargo nextest run --cargo-profile dist-thin {{feat}} --ignore-default-filter -E '{{heavy_expr}}' --no-fail-fast

@@ -1392,7 +1392,7 @@ pub fn disconnect(
 pub fn manual_snippet(id: HarnessId, cmd: &McpCommand, existing_hint: Option<&str>) -> String {
     match id {
         HarnessId::Hermes => format!(
-            "# Recommended — install the native Hermes plugin (auto-updates, native tools, web provider & starter skill):\nhermes plugins install {HERMES_PLUGIN_INSTALL_SPEC}\n\n# Or manual MCP fallback in ~/.hermes/config.yaml:\nmcp_servers:\n  donsetch:\n    command: {}\n    args: [{}]",
+            "# Recommended — install the native Hermes plugin (bounded plugin-synced updates, native tools, web provider & starter skill):\nhermes plugins install {HERMES_PLUGIN_INSTALL_SPEC}\n\n# Or manual MCP fallback in ~/.hermes/config.yaml:\nmcp_servers:\n  donsetch:\n    command: {}\n    args: [{}]",
             yaml_quote(&cmd.program),
             cmd.args
                 .iter()

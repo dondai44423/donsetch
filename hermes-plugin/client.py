@@ -8,6 +8,7 @@ schemas dynamically via ``tools/list`` so plugin maintenance stays near zero.
 
 from __future__ import annotations
 
+from collections import deque
 import json
 import logging
 import subprocess
@@ -244,12 +245,18 @@ class DonSeTchClient:
         data_dir: Path,
         *,
         get_config: Callable[[str, Any], Any],
+        plugin_version: str = "",
+        state: Any = None,
     ) -> None:
         self._data_dir = data_dir
         self._get_config = get_config
+        self._plugin_version = (plugin_version or "").strip().lstrip("v")
+        self._state = state
         self._lifecycle_lock = threading.RLock()
         self._write_lock = threading.Lock()
         self._pending_lock = threading.Lock()
+        self._sync_lock = threading.Lock()
+        self._sync_attempted_version: Optional[str] = None
         self._pending: dict[int, _PendingRequest] = {}
         self._next_id = 1
         self._proc: Optional[subprocess.Popen[bytes]] = None
@@ -257,7 +264,10 @@ class DonSeTchClient:
         self._stderr_reader: Optional[threading.Thread] = None
         self._initialized = False
         self._binary_path: Optional[Path] = None
-        self._stderr_tail: list[str] = []
+        self._stderr_tail: deque[str] = deque(maxlen=20)
+
+    def plugin_version(self) -> str:
+        return self._plugin_version
 
     def configured_binary_path(self) -> str:
         val = self._get_config("binary_path", "")
@@ -266,6 +276,14 @@ class DonSeTchClient:
     def auto_install_enabled(self) -> bool:
         val = self._get_config("auto_install", True)
         return bool(val) if val is not None else True
+
+    def sync_with_plugin_enabled(self) -> bool:
+        val = self._get_config("sync_with_plugin", True)
+        return bool(val) if val is not None else True
+
+    def auto_update_enabled(self) -> bool:
+        val = self._get_config("auto_update", False)
+        return bool(val) if val is not None else False
 
     def default_timeout_s(self) -> float:
         raw = _positive_num(self._get_config("request_timeout_s", 120))
@@ -279,7 +297,84 @@ class DonSeTchClient:
             self._data_dir,
             configured_path=self.configured_binary_path(),
             auto_install=self.auto_install_enabled(),
+            target_version=self._plugin_version,
+            sync_with_plugin=self.sync_with_plugin_enabled(),
         )
+
+    def _record_synced_state(self, binary_path: Path) -> None:
+        if self._state is None or not self._plugin_version:
+            return
+        fp = bin_helper.binary_fingerprint(binary_path)
+        if not fp:
+            return
+        try:
+            self._state.set(
+                "plugin_binary_sync",
+                {"plugin_version": self._plugin_version, "fingerprint": fp},
+            )
+        except Exception:
+            pass
+
+    def needs_plugin_sync(self) -> bool:
+        """Fast check: True only when a plugin-managed binary exists and lags ``plugin_version``.
+
+        Steady-state calls hit the cached ``(plugin_version, binary_fingerprint)`` stamp in
+        plugin state and return False in sub-millisecond time with zero subprocesses or network I/O.
+        """
+        if not self.sync_with_plugin_enabled() or not bin_helper.parse_semver(self._plugin_version):
+            return False
+        if bin_helper.has_explicit_binary_override(self.configured_binary_path()):
+            return False
+        existing = self.find_binary()
+        if existing is None or not bin_helper.is_managed_binary(existing, self._data_dir):
+            return False
+        fp = bin_helper.binary_fingerprint(existing)
+        if fp and self._state is not None:
+            try:
+                cached = self._state.get("plugin_binary_sync")
+                if (
+                    isinstance(cached, dict)
+                    and cached.get("plugin_version") == self._plugin_version
+                    and cached.get("fingerprint") == fp
+                ):
+                    return False
+            except Exception:
+                pass
+        installed = bin_helper.read_version(existing)
+        if installed and not bin_helper.version_lt(installed, self._plugin_version):
+            self._record_synced_state(existing)
+            return False
+        return True
+
+    def sync_to_plugin_if_needed(
+        self,
+        *,
+        force: bool = False,
+        refresh_schemas: bool = False,
+    ) -> Optional[dict[str, Any]]:
+        """Sync the plugin-managed binary to ``plugin_version`` when bounded updates are active."""
+        if not self.sync_with_plugin_enabled() or not bin_helper.parse_semver(self._plugin_version):
+            return None
+        with self._sync_lock:
+            if not force and self._sync_attempted_version == self._plugin_version:
+                return None
+            if not force and not self.needs_plugin_sync():
+                return None
+            self._sync_attempted_version = self._plugin_version
+            res = bin_helper.sync_binary_to_plugin(
+                self._data_dir,
+                self._plugin_version,
+                configured_path=self.configured_binary_path(),
+                auto_install=False,
+                before_replace=self.close,
+            )
+            if res.get("status") in ("up_to_date", "synced", "ahead"):
+                managed = bin_helper.managed_binary_path(self._data_dir)
+                if managed.is_file():
+                    self._record_synced_state(managed)
+            if res.get("updated") and refresh_schemas:
+                load_or_discover_schemas(self, self._state, force_refresh=True)
+            return res
 
     @property
     def is_running(self) -> bool:
@@ -334,7 +429,7 @@ class DonSeTchClient:
                 if self._proc is proc:
                     self._proc = None
                     self._initialized = False
-            tail = " | ".join(self._stderr_tail[-3:])
+            tail = " | ".join(list(self._stderr_tail)[-3:])
             detail = f" ({tail})" if tail else ""
             self._fail_all_pending(RuntimeError(f"donsetch MCP server exited (code {code}){detail}"))
 
@@ -347,8 +442,6 @@ class DonSeTchClient:
                 text = raw_line.decode("utf-8", errors="replace").strip()
                 if text:
                     self._stderr_tail.append(text)
-                    if len(self._stderr_tail) > 20:
-                        self._stderr_tail = self._stderr_tail[-20:]
         except Exception:
             pass
 
@@ -384,12 +477,15 @@ class DonSeTchClient:
 
     def start(self) -> None:
         """Ensure the supervised MCP server is running and initialized."""
+        if self.is_running:
+            return
+        self.sync_to_plugin_if_needed(refresh_schemas=False)
         with self._lifecycle_lock:
             if self._proc is not None and self._proc.poll() is None and self._initialized:
                 return
             self._stop_locked()
             binary_path = self.ensure_binary()
-            self._stderr_tail = []
+            self._stderr_tail.clear()
 
             kwargs: dict[str, Any] = {
                 "stdin": subprocess.PIPE,
@@ -417,7 +513,10 @@ class DonSeTchClient:
                     {
                         "protocolVersion": MCP_PROTOCOL_VERSION,
                         "capabilities": {},
-                        "clientInfo": {"name": "hermes-donsetch-plugin", "version": "1.0.0"},
+                        "clientInfo": {
+                            "name": "hermes-donsetch-plugin",
+                            "version": self._plugin_version or "1.0.0",
+                        },
                     },
                     timeout=INIT_TIMEOUT_S,
                 )

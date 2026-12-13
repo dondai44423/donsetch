@@ -105,7 +105,7 @@ hermes plugins install dondai44423/donsetch/hermes-plugin
 donsetch setup connect hermes
 ```
 
-The native Hermes plugin registers `donsetch_search`, `donsetch_fetch`, `donsetch_crawl`, and `donsetch_screenshot` with live schemas read directly from the `donsetch` binary, replaces Hermes's built-in `web` toolset by default (`agent.disabled_toolsets: [web]`, reversible with `/donsetch builtin-web on` or `--keep-builtin-web`), seeds an editable starter skill at `~/.hermes/skills/donsetch/SKILL.md` once (permanently staying removed if deleted), and exposes `/donsetch [status|test|update|builtin-web|browser|skill]` and `hermes donsetch ...`. If you prefer raw MCP over stdio instead of the native plugin, add to `~/.hermes/config.yaml`:
+The native Hermes plugin registers `donsetch_search`, `donsetch_fetch`, `donsetch_crawl`, and `donsetch_screenshot` with live schemas read directly from the `donsetch` binary, replaces Hermes's built-in `web` toolset by default (`agent.disabled_toolsets: [web]`, reversible with `/donsetch builtin-web on` or `--keep-builtin-web`), seeds an editable starter skill at `~/.hermes/skills/donsetch/SKILL.md` once (permanently staying removed if deleted), keeps binary updates **bounded to the plugin** by default (`sync_with_plugin: true`, `auto_update: false` — the binary updates when you update the Hermes plugin, never on its own; switch anytime with `/donsetch auto-update [bounded|on|off]`), and exposes `/donsetch [status|test|update|auto-update|builtin-web|browser|skill]` and `hermes donsetch ...`. If you prefer raw MCP over stdio instead of the native plugin, add to `~/.hermes/config.yaml`:
 
 ```yaml
 mcp_servers:

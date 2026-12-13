@@ -49,9 +49,10 @@ node --check npm/bin/donsetch.js >/dev/null
 
 crate=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 npmpkg=$(sed -n 's/^  "version": "\(.*\)",$/\1/p' npm/package.json)
-if [ "$crate" != "$npmpkg" ]; then
-  echo "pre-push: version drift: Cargo.toml=$crate npm/package.json=$npmpkg"
-  echo "run: just ship <version> to keep both in step"
+hermespkg=$(sed -n 's/^version: "\(.*\)"/\1/p' hermes-plugin/plugin.yaml | head -1)
+if [ "$crate" != "$npmpkg" ] || [ "$crate" != "$hermespkg" ]; then
+  echo "pre-push: version drift: Cargo.toml=$crate npm/package.json=$npmpkg hermes-plugin/plugin.yaml=$hermespkg"
+  echo "run: just ship <version> to keep all three in step"
   exit 1
 fi
 echo "pre-push net ok (fmt, probes, dual-feature fast check, manifests in step, storage guard)"

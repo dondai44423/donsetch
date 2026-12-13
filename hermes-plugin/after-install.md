@@ -8,9 +8,10 @@ Native DonSeTch web tools are ready in Hermes Agent:
 - **`donsetch_screenshot`** — isolated Chromium PNG screenshots returned directly to vision models
 
 ### Quick commands
-- `/donsetch status` — inspect binary, daemon, built-in web mode, and skill state
+- `/donsetch status` — inspect plugin/binary version, daemon, built-in web mode, update policy, and skill state
 - `/donsetch test` — run a live MCP handshake self-test
+- `/donsetch auto-update [bounded|on|off]` — control binary updates (default: **bounded** — updates only when you update this Hermes plugin)
 - `/donsetch builtin-web on` — re-enable Hermes's built-in `web_search`/`web_extract` alongside DonSeTch (replaced by default)
-- `hermes plugins auto-update on` — keep this plugin auto-updated alongside DonSeTch's daily binary updater
+- `hermes plugins update donsetch` — update both the plugin and its managed `donsetch` binary together
 
-If `donsetch` is not installed yet, the plugin automatically downloads the SHA-256 verified release binary on first tool use.
+If `donsetch` is not installed yet, the plugin automatically downloads the SHA-256 verified release binary matching this plugin's version on first tool use.

@@ -9,8 +9,11 @@ Dead-simple, zero-maintenance integration:
   — stays gone permanently if the user or agent deletes it.
 - Optionally disables Hermes's built-in `web` toolset once on first load
   (`replace_builtin_web`, default true), reversible via `/donsetch builtin-web on`.
-- Exposes `/donsetch` (in-chat) and `hermes donsetch` (CLI) management commands
-  plus a daily idle task that keeps the `donsetch` binary updated automatically.
+- Exposes `/donsetch` (in-chat) and `hermes donsetch` (CLI) management commands.
+- Bounded updates by default (`sync_with_plugin: true`, `auto_update: false`):
+  never updates the binary on its own, and syncs the plugin-managed binary when
+  you update the Hermes plugin itself (opt-in daily idle auto-update via
+  `auto_update: true` or `/donsetch auto-update on`).
 """
 
 from __future__ import annotations
@@ -18,8 +21,10 @@ from __future__ import annotations
 import atexit
 import logging
 import os
+import re
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -269,18 +274,45 @@ def _builtin_web_status() -> str:
         return "(unknown)"
 
 
+def _plugin_version(ctx: Any) -> str:
+    """Return this plugin's release version from ``ctx.manifest`` or ``plugin.yaml``."""
+    manifest = getattr(ctx, "manifest", None)
+    ver = str(getattr(manifest, "version", "") or "").strip()
+    if ver:
+        return ver.lstrip("v")
+    try:
+        yaml_text = Path(__file__).with_name("plugin.yaml").read_text(encoding="utf-8")
+        m = re.search(r'(?m)^version:\s*["\']?([^"\'\s#]+)["\']?', yaml_text)
+        if m:
+            return m.group(1).strip().lstrip("v")
+    except OSError:
+        pass
+    return ""
+
+
+def _update_mode_summary(sync_with_plugin: bool, auto_update: bool, plugin_ver: str) -> str:
+    if auto_update:
+        extra = f" + synced to plugin v{plugin_ver}" if sync_with_plugin and plugin_ver else ""
+        return f"daily auto-update (auto_update: on{extra})"
+    if sync_with_plugin:
+        target = f" v{plugin_ver}" if plugin_ver else ""
+        return f"bounded to plugin{target} (updates when Hermes plugin updates; auto_update: off)"
+    return "manual only (sync_with_plugin: off, auto_update: off)"
+
+
 # ── Slash & CLI commands ──────────────────────────────────────────────────────
 
 
 def _help_text() -> str:
     return "\n".join([
         "DonSeTch commands (`/donsetch <cmd>` or `hermes donsetch <cmd>`):",
-        "  status                    Show binary, daemon, built-in web mode, auto-update, and skill state",
-        "  test                      Run a live MCP handshake + tools/list self-test",
-        "  update                    Update the donsetch binary and refresh tool schemas",
-        "  builtin-web [off|on]      Replace (off) or keep (on) Hermes's built-in web tools",
-        "  browser [status|on|off]   Inspect or toggle DonSeTch Tier-2 browser rendering",
-        "  skill [status|reset|remove] Manage the optional editable starter skill",
+        "  status                          Show plugin, binary, daemon, built-in web, update policy, and skill state",
+        "  test                            Run a live MCP handshake + tools/list self-test",
+        "  update [sync]                   Update the donsetch binary (`update sync` matches this plugin's release)",
+        "  auto-update [bounded|on|off]    Inspect or switch binary update policy (default: bounded to plugin)",
+        "  builtin-web [off|on]            Replace (off) or keep (on) Hermes's built-in web tools",
+        "  browser [status|on|off]         Inspect or toggle DonSeTch Tier-2 browser rendering",
+        "  skill [status|reset|remove]     Manage the optional editable starter skill",
     ])
 
 
@@ -289,6 +321,7 @@ def _dispatch_command(
     client: DonSeTchClient,
     state: Any,
     get_config: Callable[[str, Any], Any],
+    set_config: Optional[Callable[[str, Any], None]] = None,
 ) -> str:
     parts = (raw_args or "").strip().split()
     cmd = parts[0].lower() if parts else "status"
@@ -300,16 +333,34 @@ def _dispatch_command(
     if cmd == "status":
         binary = client.find_binary()
         version = bin_helper.read_version(binary) if binary else ""
+        plugin_ver = client.plugin_version()
         auto_install = bool(get_config("auto_install", True))
-        auto_update = bool(get_config("auto_update", True))
+        sync_with_plugin = bool(get_config("sync_with_plugin", True))
+        auto_update = bool(get_config("auto_update", False))
+        if binary is None:
+            bin_desc = "not installed (auto-installs on first use)" if auto_install else "not installed"
+        elif bin_helper.is_managed_binary(binary, client._data_dir):
+            bin_desc = f"{binary} (plugin-managed)"
+        else:
+            bin_desc = f"{binary} (external)"
+        ver_line = version or "n/a"
+        if (
+            binary is not None
+            and version
+            and plugin_ver
+            and not bin_helper.is_managed_binary(binary, client._data_dir)
+            and bin_helper.version_lt(version, plugin_ver)
+        ):
+            ver_line = f"{version} (plugin targets v{plugin_ver}; update via package manager or `/donsetch update`)"
         return "\n".join([
             "DonSeTch for Hermes — Status",
-            f"  binary:       {binary if binary else ('not installed (auto-installs on first use)' if auto_install else 'not installed')}",
-            f"  version:      {version or 'n/a'}",
+            f"  plugin:       v{plugin_ver}" if plugin_ver else "  plugin:       unknown",
+            f"  binary:       {bin_desc}",
+            f"  version:      {ver_line}",
             f"  mcp daemon:   {'running (warm)' if client.is_running else 'idle (starts lazily on first tool call)'}",
             "  tools:        donsetch_search, donsetch_fetch, donsetch_crawl, donsetch_screenshot",
             f"  builtin web:  {_builtin_web_status()}",
-            f"  auto_update:  {'on' if auto_update else 'off'}",
+            f"  updates:      {_update_mode_summary(sync_with_plugin, auto_update, plugin_ver)}",
             f"  skill:        {_skill_status(state)}",
         ])
 
@@ -325,16 +376,46 @@ def _dispatch_command(
         except Exception as exc:
             return f"DonSeTch self-test failed: {exc}"
 
-    if cmd in ("update", "install"):
-        client.close()
+    if cmd in ("update", "install", "sync"):
+        want_sync = cmd == "sync" or arg in ("sync", "bounded", "plugin")
+        target_ver = client.plugin_version() if want_sync else ""
         res = bin_helper.update_binary(
             client._data_dir,
             configured_path=client.configured_binary_path(),
             auto_install=True,
+            target_version=target_ver,
+            before_replace=client.close,
         )
-        if res.get("ok"):
+        if res.get("ok") and res.get("updated"):
+            managed = bin_helper.managed_binary_path(client._data_dir)
+            if managed.is_file():
+                client._record_synced_state(managed)
             load_or_discover_schemas(client, state, force_refresh=True)
         return str(res.get("message") or ("Updated." if res.get("ok") else "Update failed."))
+
+    if cmd in ("auto-update", "updates"):
+        plugin_ver = client.plugin_version()
+        if not arg or arg == "status":
+            sync_on = bool(get_config("sync_with_plugin", True))
+            auto_on = bool(get_config("auto_update", False))
+            return (
+                f"DonSeTch updates: {_update_mode_summary(sync_on, auto_on, plugin_ver)}\n"
+                "Usage: /donsetch auto-update [bounded|on|off]"
+            )
+        if set_config is None:
+            return "Could not persist plugin setting: ctx.set_config is unavailable."
+        if arg in ("bounded", "plugin", "sync"):
+            set_config("sync_with_plugin", True)
+            set_config("auto_update", False)
+            return "Set binary updates to **bounded** (default): binary updates only when you update the Hermes plugin."
+        if arg in ("on", "daily", "true", "enable"):
+            set_config("auto_update", True)
+            return "Enabled independent daily background binary updates (`auto_update: true`)."
+        if arg in ("off", "manual", "false", "disable"):
+            set_config("sync_with_plugin", False)
+            set_config("auto_update", False)
+            return "Disabled automatic and plugin-bounded binary updates — run `/donsetch update` manually when you want to upgrade."
+        return "Usage: /donsetch auto-update [bounded|on|off]"
 
     if cmd == "builtin-web":
         if arg in ("on", "keep", "enable", "true"):
@@ -390,6 +471,8 @@ def register(ctx: Any) -> None:
     data_dir = Path(state.data_dir) if state is not None and getattr(state, "data_dir", None) else _hermes_home() / "plugin-data" / "donsetch"
     is_validate_probe = getattr(ctx, "plugin_id", "") == _VALIDATE_PROBE_PLUGIN_ID
 
+    plugin_ver = _plugin_version(ctx)
+
     def _get_cfg(key: str, default: Any = None) -> Any:
         try:
             val = ctx.get_config(key, default)
@@ -397,11 +480,33 @@ def register(ctx: Any) -> None:
         except Exception:
             return default
 
-    client = DonSeTchClient(data_dir, get_config=_get_cfg)
+    set_cfg = getattr(ctx, "set_config", None)
+    client = DonSeTchClient(
+        data_dir,
+        get_config=_get_cfg,
+        plugin_version=plugin_ver,
+        state=state,
+    )
 
     if not is_validate_probe:
         _ensure_starter_skill_once(state, enabled=bool(_get_cfg("seed_starter_skill", True)))
         _ensure_builtin_web_policy_once(state, replace_builtin=bool(_get_cfg("replace_builtin_web", True)))
+        # Bounded updates: when the Hermes plugin was updated to a newer release and manages its
+        # own binary, sync the binary in the background without blocking plugin load.
+        if client.needs_plugin_sync():
+            def _bg_sync() -> None:
+                try:
+                    res = client.sync_to_plugin_if_needed(refresh_schemas=True)
+                    if res and res.get("updated"):
+                        logger.info("DonSeTch bounded update: %s", res.get("message"))
+                except Exception as exc:
+                    logger.debug("Background plugin-bounded binary sync skipped: %s", exc)
+
+            threading.Thread(
+                target=_bg_sync,
+                name="donsetch-plugin-sync",
+                daemon=True,
+            ).start()
 
     if is_validate_probe:
         from .client import FALLBACK_SCHEMAS
@@ -429,9 +534,9 @@ def register(ctx: Any) -> None:
     if hasattr(ctx, "register_command"):
         ctx.register_command(
             "donsetch",
-            lambda raw_args="", **_kw: _dispatch_command(raw_args, client, state, _get_cfg),
-            description="Manage DonSeTch (status, test, update, builtin-web, browser, skill)",
-            args_hint="[status|test|update|builtin-web|browser|skill]",
+            lambda raw_args="", **_kw: _dispatch_command(raw_args, client, state, _get_cfg, set_cfg),
+            description="Manage DonSeTch (status, test, update, auto-update, builtin-web, browser, skill)",
+            args_hint="[status|test|update|auto-update|builtin-web|browser|skill]",
             busy_policy="dispatch",
         )
 
@@ -441,29 +546,54 @@ def register(ctx: Any) -> None:
                 "action",
                 nargs="?",
                 default="status",
-                choices=["status", "test", "update", "install", "builtin-web", "browser", "skill", "help"],
+                choices=[
+                    "status",
+                    "test",
+                    "update",
+                    "sync",
+                    "install",
+                    "auto-update",
+                    "builtin-web",
+                    "browser",
+                    "skill",
+                    "help",
+                ],
                 help="Action to perform.",
             )
-            subparser.add_argument("value", nargs="?", default="", help="Optional argument (on/off, reset/remove).")
+            subparser.add_argument(
+                "value",
+                nargs="?",
+                default="",
+                help="Optional argument (bounded/on/off, sync, reset/remove).",
+            )
 
         def _handle_cli(args: Any) -> None:
             raw = f"{getattr(args, 'action', 'status')} {getattr(args, 'value', '')}".strip()
-            print(_dispatch_command(raw, client, state, _get_cfg))
+            print(_dispatch_command(raw, client, state, _get_cfg, set_cfg))
 
         ctx.register_cli_command(
             "donsetch",
-            help="Manage DonSeTch web tools (status, test, update, builtin-web, browser, skill)",
+            help="Manage DonSeTch web tools (status, test, update, auto-update, builtin-web, browser, skill)",
             setup_fn=_setup_cli,
             handler_fn=_handle_cli,
         )
 
     if hasattr(ctx, "register_idle_task") and not is_validate_probe:
         def _idle_binary_update(_run: Any) -> Optional[str]:
-            if not bool(_get_cfg("auto_update", True)) or client.find_binary() is None:
+            if not bool(_get_cfg("auto_update", False)):
+                return "skipped (bounded to plugin updates; enable auto_update for daily updates)"
+            if client.find_binary() is None:
                 return "skipped"
-            res = bin_helper.update_binary(client._data_dir, configured_path=client.configured_binary_path(), auto_install=False)
+            res = bin_helper.update_binary(
+                client._data_dir,
+                configured_path=client.configured_binary_path(),
+                auto_install=False,
+                before_replace=client.close,
+            )
             if res.get("updated"):
-                client.close()
+                managed = bin_helper.managed_binary_path(client._data_dir)
+                if managed.is_file():
+                    client._record_synced_state(managed)
                 load_or_discover_schemas(client, state, force_refresh=True)
                 return f"updated donsetch {res.get('before')} -> {res.get('after')}"
             return str(res.get("message") or "up to date")

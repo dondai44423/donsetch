@@ -31,11 +31,15 @@ config_schema:
   auto_install:
     type: bool
     default: true
-    description: "Automatically download the SHA-256 verified official donsetch binary on first use if missing."
-  auto_update:
+    description: "Automatically download the SHA-256 verified official donsetch binary matching this plugin's release on first use if missing."
+  sync_with_plugin:
     type: bool
     default: true
-    description: "Automatically update the managed donsetch binary during Hermes idle maintenance."
+    description: "Bounded updates: keep the plugin-managed donsetch binary synced to this plugin's version so it updates when you update the Hermes plugin, never on its own."
+  auto_update:
+    type: bool
+    default: false
+    description: "Opt-in: independently auto-update the donsetch binary to latest during daily Hermes idle maintenance even without updating the plugin."
   replace_builtin_web:
     type: bool
     default: true
