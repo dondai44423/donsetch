@@ -8,13 +8,14 @@
 //! Cross-platform:
 //!   Unix:   atomic rename swap. The running process keeps its
 //!           inode open.
-//!   Windows: rename running .exe to .bak, copy old .bak to .exe.
-//!           Also swaps pdfium.dll and onnxruntime.dll if a .bak exists.
+//!   Windows: three renames exchange .exe and .bak, so both may be
+//!           running. Also swaps every sibling runtime with a .bak.
 
 use std::path::{Path, PathBuf};
 
 use crate::DISPLAY_NAME;
 use crate::cli;
+use crate::cli::update::file_error;
 
 pub fn help() {
     cli::init();
@@ -206,35 +207,17 @@ pub fn run(args: &[String]) {
 
     #[cfg(windows)]
     {
-        let tmp = exe_dir.join(".donsetch.rollback.tmp");
-        recover_stale_rollback_tmp(&exe, &tmp);
-
-        if let Err(e) = std::fs::rename(&exe, &tmp).map_err(|e| e.to_string()) {
-            cli::check_fail("rename current", &e, "");
-            std::process::exit(1);
-        }
-
-        if let Err(e) = std::fs::copy(&bak_path, &exe).map_err(|e| {
-            let _ = std::fs::rename(&tmp, &exe);
-            e.to_string()
-        }) {
-            cli::check_fail("copy backup", &e, "");
-            std::process::exit(1);
-        }
-
-        match std::fs::rename(&tmp, &bak_path) {
-            Ok(()) => {
-                let _ = std::fs::write(&bak_ver_path, current);
-            }
+        match swap_windows(&exe, &bak_path, &bak_ver_path, current) {
+            Ok(Some(warning)) => cli::check_warn("roll-forward backup", &warning),
+            Ok(None) => {}
             Err(e) => {
-                cli::check_warn(
-                    "roll-forward backup",
-                    &format!("rollback OK, could not save roll-forward backup: {e}"),
-                );
+                cli::check_fail("swap failed", &e, "");
+                std::process::exit(1);
             }
         }
 
         restore_sibling_libs(exe_dir);
+        crate::cli::update::sweep_displaced(&exe);
     }
 
     if !bak_ver.is_empty() {
@@ -273,7 +256,7 @@ fn restore_sibling_libs(exe_dir: &std::path::Path) {
 
 /// Recover a stale `.donsetch.rollback.tmp` from an interrupted
 /// rollback. On Windows the swap renames the running exe aside to
-/// `tmp` and only then copies the backup into place: a crash in
+/// `tmp` and only then moves the backup into place: a crash in
 /// between leaves the ONLY copy of the current binary at `tmp` and
 /// nothing at the exe path. The next rollback used to `remove_file`
 /// that temp outright -- destroying the last copy before discovering
@@ -286,6 +269,40 @@ fn recover_stale_rollback_tmp(exe: &Path, tmp: &Path) {
     } else {
         let _ = std::fs::remove_file(tmp);
     }
+}
+
+/// Windows swap: the backup becomes the binary, the binary becomes the
+/// backup (for roll-forward). `Ok(Some(warning))` means the rollback
+/// itself succeeded but the roll-forward backup could not be saved; on
+/// `Err` the current binary is back under its own name.
+#[cfg(any(windows, test))]
+fn swap_windows(
+    exe: &Path,
+    bak_path: &Path,
+    bak_ver_path: &Path,
+    current: &str,
+) -> Result<Option<String>, String> {
+    let exe_dir = exe.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = exe_dir.join(".donsetch.rollback.tmp");
+    recover_stale_rollback_tmp(exe, &tmp);
+
+    // Renames only: a server started before the last update may still run
+    // from the backup. Copying the backup out would leave that file under
+    // the backup's name, where the current binary cannot replace it, and
+    // the roll-forward copy would be lost.
+    std::fs::rename(exe, &tmp).map_err(|e| file_error("rename", exe, &tmp, &e))?;
+    if let Err(e) = std::fs::rename(bak_path, exe) {
+        let _ = std::fs::rename(&tmp, exe);
+        return Err(file_error("rename", bak_path, exe, &e));
+    }
+    if let Err(e) = std::fs::rename(&tmp, bak_path) {
+        return Ok(Some(format!(
+            "rollback OK, could not save roll-forward backup: {}",
+            file_error("rename", &tmp, bak_path, &e)
+        )));
+    }
+    let _ = std::fs::write(bak_ver_path, current);
+    Ok(None)
 }
 
 /// Unix swap: the backup becomes the binary, the binary becomes the
@@ -316,15 +333,23 @@ fn swap_unix(
 
     // Stage: the backup as the future binary, the current binary as
     // the future backup. Nothing live is touched yet.
-    std::fs::copy(bak_path, &tmp).map_err(|e| format!("Copy backup failed: {e}"))?;
+    std::fs::copy(bak_path, &tmp).map_err(|e| {
+        format!(
+            "Copy backup failed: {}",
+            file_error("copy", bak_path, &tmp, &e)
+        )
+    })?;
     if let Err(e) = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)) {
         let _ = std::fs::remove_file(&tmp);
-        return Err(format!("chmod failed: {e}"));
+        return Err(format!("chmod {} failed: {e}", tmp.display()));
     }
     if let Err(e) = std::fs::copy(exe, &bak_tmp) {
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(&bak_tmp);
-        return Err(format!("Save current as backup failed: {e}"));
+        return Err(format!(
+            "Save current as backup failed: {}",
+            file_error("copy", exe, &bak_tmp, &e)
+        ));
     }
 
     // Atomic replace. On failure both stages are discarded and the
@@ -332,7 +357,10 @@ fn swap_unix(
     if let Err(e) = std::fs::rename(&tmp, exe) {
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(&bak_tmp);
-        return Err(format!("Atomic rename failed: {e}"));
+        return Err(format!(
+            "Atomic rename failed: {}",
+            file_error("rename", &tmp, exe, &e)
+        ));
     }
 
     // Only now does the previous backup get replaced. If this fails,
@@ -343,7 +371,8 @@ fn swap_unix(
     if let Err(e) = std::fs::rename(&bak_tmp, bak_path) {
         let _ = std::fs::remove_file(&bak_tmp);
         return Ok(Some(format!(
-            "Rollback OK, but could not save roll-forward backup: {e}"
+            "Rollback OK, but could not save roll-forward backup: {}",
+            file_error("rename", &bak_tmp, bak_path, &e)
         )));
     }
     // Version metadata: the version we just rolled away from.
@@ -429,6 +458,63 @@ mod tests {
 
         assert_eq!(read(&exe), "current-bin");
         assert!(!tmp.exists(), "debris kept next to a healthy exe");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_swap_exchanges_binary_and_backup_both_ways() {
+        let dir = scratch("swap-windows");
+        let exe = dir.join("donsetch.exe");
+        let bak = dir.join("donsetch.exe.bak");
+        let ver = dir.join("donsetch.bak.ver");
+        std::fs::write(&exe, "v2").unwrap();
+        std::fs::write(&bak, "v1").unwrap();
+
+        assert_eq!(swap_windows(&exe, &bak, &ver, "2.0.0"), Ok(None));
+        assert_eq!((read(&exe), read(&bak)), ("v1".into(), "v2".into()));
+        assert_eq!(read(&ver), "2.0.0");
+
+        assert_eq!(swap_windows(&exe, &bak, &ver, "1.0.0"), Ok(None));
+        assert_eq!((read(&exe), read(&bak)), ("v2".into(), "v1".into()));
+        assert_eq!(read(&ver), "1.0.0");
+        assert!(!dir.join(".donsetch.rollback.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // There is no backup file, so restoring it fails.
+    #[test]
+    fn windows_swap_puts_the_current_binary_back_when_the_restore_fails() {
+        let dir = scratch("swap-windows-fail");
+        let exe = dir.join("donsetch.exe");
+        let bak = dir.join("donsetch.exe.bak");
+        let ver = dir.join("donsetch.bak.ver");
+        std::fs::write(&exe, "v2").unwrap();
+
+        swap_windows(&exe, &bak, &ver, "2.0.0").expect_err("nothing to restore");
+
+        assert_eq!(read(&exe), "v2");
+        assert!(!ver.exists());
+        assert!(!dir.join(".donsetch.rollback.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Fails if `swap_windows` copies the backup out instead of renaming it.
+    #[cfg(windows)]
+    #[test]
+    fn rollback_keeps_the_roll_forward_copy_while_a_server_runs_from_the_backup() {
+        let dir = scratch("swap-in-use");
+        let exe = dir.join("donsetch.exe");
+        let bak = dir.join("donsetch.exe.bak");
+        let ver = dir.join("donsetch.bak.ver");
+        std::fs::write(&exe, "v2").unwrap();
+        let server = crate::cli::update::tests::RunningImage::start(&bak);
+
+        assert_eq!(swap_windows(&exe, &bak, &ver, "2.0.0"), Ok(None));
+
+        assert_eq!(std::fs::read(&exe).unwrap(), server.image);
+        assert_eq!(read(&bak), "v2", "roll-forward copy not saved");
+        assert_eq!(read(&ver), "2.0.0");
+        drop(server);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
