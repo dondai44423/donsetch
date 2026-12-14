@@ -1,6 +1,6 @@
 # Changelog
 
-## [5.7.14] - 2026-12-13
+## [5.7.14] - 2026-12-14
 
 ### Added
 
@@ -11,7 +11,7 @@
 
 ### Changed
 
-- **Embedded JS runtime upgraded to `deno_core` `0.414.0` / `v8` `158.1.0` (`#510`):** updated `RustAllocatorVtable<Meter>` in `crates/fetch/src/envelope.rs` (`max_allocation_size: None` so allocation refusals remain metered) and added Linux static PDFium symbol isolation (`isolate_linux_pdfium` in `build.rs` using `rust-lld -r` + `rust-objcopy --keep-global-symbols --remove-section=.llvm_addrsig`) so static PDFium and V8 158 never collide on Abseil/ICU global symbols.
+- **Embedded JS runtime upgraded to `deno_core` `0.414.0` / `v8` `158.1.0` (`#510`):** updated `RustAllocatorVtable<Meter>` in `crates/fetch/src/envelope.rs` (`max_allocation_size: None` so allocation refusals remain metered) and added Linux and macOS static PDFium symbol isolation (`isolate_linux_pdfium` using `rust-lld -r` + `rust-objcopy` and `isolate_macos_pdfium` using `ld -r -exported_symbols_list` in `build.rs`) so static PDFium and V8 158 never collide on Abseil/ICU global symbols.
 
 ### Fixed
 

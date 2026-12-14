@@ -203,7 +203,19 @@ fn main() {
                 println!("cargo:rustc-link-lib=dylib=m");
             }
             "macos" => {
-                println!("cargo:rustc-link-lib=static=pdfium");
+                // Static PDFium (Chromium 149) and embedded V8 (158+) both
+                // statically bundle Abseil (`absl::container_internal::*`) and
+                // ICU (`icu_78::*`) from different Chromium milestones. Apple's
+                // linker emits duplicate-symbol warnings and mixes both ABIs in
+                // the final binary unless PDFium's internal symbols are localized
+                // to the C API declared in `src/pdf/sys.rs`.
+                let out_dir = PathBuf::from(env::var("OUT_DIR").expect("no OUT_DIR"));
+                if isolate_macos_pdfium(&manifest, &libdir, &out_dir, &arch) {
+                    println!("cargo:rustc-link-search=native={}", out_dir.display());
+                    println!("cargo:rustc-link-lib=static=pdfium_isolated");
+                } else {
+                    println!("cargo:rustc-link-lib=static=pdfium");
+                }
                 println!("cargo:rustc-link-lib=dylib=c++");
                 for f in ["CoreGraphics", "CoreFoundation", "CoreText", "AppKit"] {
                     println!("cargo:rustc-link-lib=framework={}", f);
@@ -696,6 +708,102 @@ fn isolate_linux_pdfium(manifest: &Path, libdir: &Path, out_dir: &Path) -> bool 
     if !archived {
         let _ = fs::remove_file(&archive_tmp);
         panic!("donsetch build: failed to archive libpdfium_isolated.a: {last_err}");
+    }
+
+    fs::rename(&archive_tmp, &archive_path).expect("rename libpdfium_isolated.a");
+    let _ = fs::write(&stamp_path, stamp);
+    true
+}
+
+/// Relink `libpdfium.a` on macOS into a single relocatable Mach-O object whose
+/// only external symbols are the C API functions declared in `src/pdf/sys.rs`.
+/// Prevents Chromium 149 PDFium's bundled Abseil and ICU (`icu_78::*`) from
+/// colliding with embedded V8 (`deno_core` / `v8 158+`).
+fn isolate_macos_pdfium(manifest: &Path, libdir: &Path, out_dir: &Path, arch: &str) -> bool {
+    if !env::var("HOST").is_ok_and(|h| h.contains("apple-darwin")) {
+        return false;
+    }
+
+    let macho_arch = match arch {
+        "aarch64" => "arm64",
+        "x86_64" => "x86_64",
+        _ => return false,
+    };
+
+    let sys_rs = manifest.join("src").join("pdf").join("sys.rs");
+    println!("cargo:rerun-if-changed={}", sys_rs.display());
+
+    let pdfium_a = libdir.join("libpdfium.a");
+    if !pdfium_a.is_file() {
+        return false;
+    }
+
+    // Mach-O C symbols carry a leading underscore.
+    let syms: Vec<String> = pdfium_ffi_symbols(&sys_rs)
+        .into_iter()
+        .map(|s| format!("_{s}"))
+        .collect();
+    let archive_path = out_dir.join("libpdfium_isolated.a");
+    let stamp_path = out_dir.join("libpdfium_isolated.stamp");
+    let stamp = format!(
+        "v1-macos\n{macho_arch}\n{}\n{}\n",
+        file_stamp(&pdfium_a),
+        syms.join(",")
+    );
+    if archive_path.is_file()
+        && fs::read_to_string(&stamp_path).ok().as_deref() == Some(stamp.as_str())
+    {
+        return true;
+    }
+
+    let isolated_o = out_dir.join("pdfium_isolated.o");
+    let exports_txt = out_dir.join("pdfium_exports.txt");
+    let archive_tmp = out_dir.join("libpdfium_isolated.a.tmp");
+    let _ = fs::remove_file(&isolated_o);
+    let _ = fs::remove_file(&archive_tmp);
+
+    fs::write(&exports_txt, format!("{}\n", syms.join("\n"))).expect("write pdfium_exports.txt");
+
+    // 1. Relocatable link pulling only archive members reachable from our FFI
+    //    symbols and localizing every other defined symbol (Abseil, ICU, etc.).
+    let mut link = Command::new("ld");
+    link.args(["-r", "-arch", macho_arch, "-exported_symbols_list"])
+        .arg(&exports_txt)
+        .arg("-o")
+        .arg(&isolated_o);
+    for sym in &syms {
+        link.arg("-u").arg(sym);
+    }
+    link.arg(&pdfium_a);
+    let out = link.output().expect("run ld -r for macOS PDFium isolation");
+    if !out.status.success() {
+        panic!(
+            "donsetch build: ld -r failed isolating macOS PDFium:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 2. Archive into `libpdfium_isolated.a`.
+    let mut archived = false;
+    let mut last_err = String::new();
+    for archiver in ["ar", "llvm-ar"] {
+        if let Ok(out) = Command::new(archiver)
+            .args(["rcs"])
+            .arg(&archive_tmp)
+            .arg(&isolated_o)
+            .output()
+        {
+            if out.status.success() {
+                archived = true;
+                break;
+            }
+            last_err = String::from_utf8_lossy(&out.stderr).into_owned();
+        }
+    }
+    let _ = fs::remove_file(&isolated_o);
+    if !archived {
+        let _ = fs::remove_file(&archive_tmp);
+        panic!("donsetch build: failed to archive macOS libpdfium_isolated.a: {last_err}");
     }
 
     fs::rename(&archive_tmp, &archive_path).expect("rename libpdfium_isolated.a");

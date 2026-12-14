@@ -90,14 +90,21 @@ OUT=$(./"$BIN" --version 2>&1 || true)
 echo "$OUT" | grep -q "$VERSION" || fail "binary does not report version $VERSION: $OUT"
 
 # Doctor PROBES the ONNX runtime payload (and bundled Bladebro in CI).
-DOCTOR=$(./"$BIN" doctor 2>&1 || true)
+DOCTOR_RC=0
+DOCTOR=$(./"$BIN" doctor 2>&1) || DOCTOR_RC=$?
 echo "$DOCTOR" | grep -q "ONNX Runtime.*${EXPECT}" || {
-    echo "$DOCTOR" | grep -i onnx || true
+    echo "gates: doctor exited with code ${DOCTOR_RC}"
+    if echo "$DOCTOR" | grep -qi onnx; then
+        echo "$DOCTOR" | grep -i onnx || true
+    else
+        echo "gates: doctor output (last 40 lines):"
+        printf '%s\n' "$DOCTOR" | tail -n 40
+    fi
     fail "doctor did not report the expected ONNX state (${EXPECT})"
 }
 if [ -n "${CI:-}" ]; then
     echo "$DOCTOR" | grep -q "Browser tier (tier 2).*bladebro" || {
-        echo "$DOCTOR" | grep -i -E "browser|bladebro" || true
+        echo "$DOCTOR" | grep -i -E "browser|bladebro" || printf '%s\n' "$DOCTOR" | tail -n 20
         fail "doctor did not detect bundled native bladebro beside the binary"
     }
 fi
@@ -129,9 +136,15 @@ if [ "$platform" = "linux-x64" ]; then
         rm -f "$DONSETCH_CACHE_DIR/avx.json"
         QOUT=$(qemu-x86_64 -cpu qemu64 "./$BIN" --version 2>&1 || true)
         [ -n "$QOUT" ] || fail "binary crashed (SIGILL) on a non-AVX CPU (qemu64)"
-        QDOC=$(qemu-x86_64 -cpu Nehalem "./$BIN" doctor 2>&1 || true)
+        QDOC_RC=0
+        QDOC=$(qemu-x86_64 -cpu Nehalem "./$BIN" doctor 2>&1) || QDOC_RC=$?
         echo "$QDOC" | grep -q "ONNX Runtime.*shared library present" || {
-            echo "$QDOC" | grep -i onnx || true
+            echo "gates: qemu Nehalem doctor exited with code ${QDOC_RC}"
+            if echo "$QDOC" | grep -qi onnx; then
+                echo "$QDOC" | grep -i onnx || true
+            else
+                printf '%s\n' "$QDOC" | tail -n 40
+            fi
             fail "doctor on a non-AVX CPU did not report the runtime present"
         }
         echo "gates: non-AVX CPU ok (qemu64, Nehalem)"
