@@ -503,7 +503,9 @@ pub fn extract(
     if is_pdf {
         match crate::pdf::parse(body) {
             Ok(parsed) => {
-                return downstream(
+                let pages_read = parsed.pages_meta.len();
+                let page_count = parsed.page_count;
+                let mut extracted = downstream(
                     &parsed.meta,
                     parsed.blocks,
                     body.len(),
@@ -517,7 +519,15 @@ pub fn extract(
                     max_chars,
                     None,
                     None,
-                );
+                )?;
+                if pages_read < page_count {
+                    extracted.partial = Some(PartialContent {
+                        reason: "PDF page limit".into(),
+                        items_found: pages_read,
+                        items_total: Some(page_count),
+                    });
+                }
+                return Ok(extracted);
             }
             Err(crate::pdf::PdfFailure::Encrypted) => {
                 return Ok(empty_pdf(

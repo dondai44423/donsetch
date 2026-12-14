@@ -199,11 +199,17 @@ Set `DONSETCH_CONFIG=/absolute/path/donsetch.toml` to use another file. A bare i
 ```toml
 [fetch]
 pdf_max_mb = 100
+pdf_max_pages = 500
 dns_cache_ttl_secs = 30
 
 [bypass]
 max_daily = 20
 ```
+
+`fetch.pdf_max_pages` bounds the number of pages read per PDF
+(default 500, valid range 1..=10000). If the document exceeds the limit,
+the result is marked partial; missing probe terms are unverified rather
+than confirmed absent. OCR has its own independent page limit.
 
 Later layers win:
 
