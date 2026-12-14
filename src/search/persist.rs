@@ -104,9 +104,8 @@ pub(crate) fn load_cache_disk() -> CacheMap {
     };
     let now_wall = now_unix();
     for (key, written, results, total, reports, quality) in entries {
-        // TTL is intent + recency keyed. Handles both modern keys
-        // (`{query}|{intent}|lang={tag}` / `byok|{query}|{intent}|lang={tag}`)
-        // and legacy two-part keys (`{query}|{intent}` / `byok|{query}|{intent}`).
+        // TTL is intent + recency keyed. The shared parser handles
+        // source-aware local keys, BYOK keys and legacy formats.
         let (qpart, intent) = super::parse_cache_key(&key);
         if !key.starts_with("byok|") && quality.confidence != super::quality::Confidence::High {
             continue;
