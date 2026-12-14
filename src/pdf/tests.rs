@@ -684,8 +684,13 @@ fn pdf_page_cap_propagates_partial_content() {
     use crate::extract::view::{self, Term, Verdict, View};
     use crate::extract::{self, ExtractOptions};
 
+    // nextest isolates each test in its own process.
+    // Use a small cap to keep this regression inexpensive.
+    unsafe {
+        std::env::set_var("DONSETCH_FETCH__PDF_MAX_PAGES", "5");
+    }
     let cap = crate::config::cfg().fetch.pdf_max_pages;
-    assert_eq!(cap, 500);
+    assert_eq!(cap, 5);
 
     let bytes = empty_pages_pdf(cap + 1);
 
