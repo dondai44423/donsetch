@@ -738,6 +738,27 @@ fn isolate_macos_pdfium(manifest: &Path, libdir: &Path, out_dir: &Path, arch: &s
         return false;
     }
 
+    let default_min = if macho_arch == "arm64" {
+        "11.0"
+    } else {
+        "10.12"
+    };
+    println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
+    let min_ver = env::var("MACOSX_DEPLOYMENT_TARGET")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default_min.to_string());
+    let sdk_ver = Command::new("xcrun")
+        .args(["--show-sdk-version"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| min_ver.clone());
+
     // Mach-O C symbols carry a leading underscore.
     let syms: Vec<String> = pdfium_ffi_symbols(&sys_rs)
         .into_iter()
@@ -746,7 +767,7 @@ fn isolate_macos_pdfium(manifest: &Path, libdir: &Path, out_dir: &Path, arch: &s
     let archive_path = out_dir.join("libpdfium_isolated.a");
     let stamp_path = out_dir.join("libpdfium_isolated.stamp");
     let stamp = format!(
-        "v1-macos\n{macho_arch}\n{}\n{}\n",
+        "v2-macos\n{macho_arch}\n{min_ver}\n{sdk_ver}\n{}\n{}\n",
         file_stamp(&pdfium_a),
         syms.join(",")
     );
@@ -766,11 +787,22 @@ fn isolate_macos_pdfium(manifest: &Path, libdir: &Path, out_dir: &Path, arch: &s
 
     // 1. Relocatable link pulling only archive members reachable from our FFI
     //    symbols and localizing every other defined symbol (Abseil, ICU, etc.).
+    //    Apple's arm64 linker requires `-platform_version` even for `-r`, and
+    //    emitting it on x86_64 avoids `no platform load command found` warnings.
     let mut link = Command::new("ld");
-    link.args(["-r", "-arch", macho_arch, "-exported_symbols_list"])
-        .arg(&exports_txt)
-        .arg("-o")
-        .arg(&isolated_o);
+    link.args([
+        "-r",
+        "-arch",
+        macho_arch,
+        "-platform_version",
+        "macos",
+        &min_ver,
+        &sdk_ver,
+        "-exported_symbols_list",
+    ])
+    .arg(&exports_txt)
+    .arg("-o")
+    .arg(&isolated_o);
     for sym in &syms {
         link.arg("-u").arg(sym);
     }
