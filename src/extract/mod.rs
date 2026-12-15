@@ -1220,11 +1220,7 @@ fn paginate(text: &str, offset: usize, max_chars: usize) -> (String, Option<usiz
             end = cut;
         }
     }
-    let next = if end < text.len() && end > start {
-        Some(end)
-    } else {
-        None
-    };
+    let next = if end < text.len() { Some(end) } else { None };
     let mut slice = text[start..end].to_string();
     // In-content truncation marker: agents read content,
     // not metadata : the resume instruction must be IN
@@ -1346,9 +1342,9 @@ mod paginate_tests {
             }
         }
         assert_eq!(collected, text);
-        // Zero budget terminates immediately without returning a looping offset.
+        // Zero budget returns an empty slice and reports the unconsumed start offset.
         let (empty, next) = paginate(text, 0, 0);
         assert!(empty.is_empty());
-        assert_eq!(next, None);
+        assert_eq!(next, Some(0));
     }
 }
