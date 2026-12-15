@@ -104,18 +104,21 @@ impl Robots {
                     }
                 }
                 "crawl-delay" if in_star_group => {
-                    r.crawl_delay = v
+                    if let Some(d) = v
                         .parse::<f64>()
                         .ok()
                         .filter(|d| d.is_finite() && *d >= 0.0)
-                        .map(|d| d.min(MAX_CRAWL_DELAY_SECS));
+                        .map(|d| d.min(MAX_CRAWL_DELAY_SECS))
+                    {
+                        r.crawl_delay = Some(d);
+                    }
                 }
                 "sitemap" => {
                     // Sitemap directives apply outside groups. A
                     // root-relative one resolves against the origin
                     // the robots.txt itself came from, scheme and
                     // port included.
-                    if v.starts_with("http") {
+                    if v.starts_with("http://") || v.starts_with("https://") {
                         r.sitemaps.push(v.to_string());
                     } else if v.starts_with('/') {
                         r.sitemaps.push(format!("{base_origin}{v}"));
@@ -329,18 +332,28 @@ fn next_block_open(b: &[u8], from: usize) -> Option<(usize, String)> {
         }
         let name_end = b[name_start..]
             .iter()
-            .position(|&c| !c.is_ascii_alphabetic())
+            .position(|&c| !(c.is_ascii_alphanumeric() || c == b':' || c == b'_' || c == b'-'))
             .map(|p| p + name_start)?;
-        let name = &b[name_start..name_end];
-        let (is_block, close) = match name {
-            b"url" => (true, "</url>"),
-            b"sitemap" => (true, "</sitemap>"),
-            _ => (false, ""),
-        };
-        let gt = find_from(b, b">", name_end)? + 1;
+        let raw_name = &b[name_start..name_end];
+        let gt_pos = find_from(b, b">", name_end)?;
+        let gt = gt_pos + 1;
         pos = gt;
-        if is_block {
-            return Some((gt, close.to_string()));
+        // Skip self-closing tags like `<url/>` so they never swallow the next block.
+        let self_closing = b[name_end..gt_pos]
+            .iter()
+            .rev()
+            .find(|&&c| !c.is_ascii_whitespace())
+            == Some(&b'/');
+        if self_closing {
+            continue;
+        }
+        let local = raw_name
+            .iter()
+            .position(|&c| c == b':')
+            .map_or(raw_name, |colon| &raw_name[colon + 1..]);
+        if local == b"url" || local == b"sitemap" {
+            let close = format!("</{}>", String::from_utf8_lossy(raw_name));
+            return Some((gt, close));
         }
     }
 }
@@ -359,11 +372,27 @@ fn find_from(b: &[u8], needle: &[u8], from: usize) -> Option<usize> {
 fn extract_tag(block: &str, tag: &str) -> Option<String> {
     let open = format!("<{tag}");
     let close = format!("</{tag}>");
-    let s = block.find(&open)?;
-    let after = block[s + open.len()..].find('>')? + s + open.len() + 1;
-    let e = block[after..].find(&close)? + after;
-    let v = xml_text(block[after..e].trim());
-    (!v.is_empty()).then_some(v)
+    let mut cursor = 0usize;
+    while let Some(rel) = block[cursor..].find(&open) {
+        let s = cursor + rel;
+        let after_name = s + open.len();
+        let boundary = block.as_bytes().get(after_name).copied();
+        if !matches!(boundary, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n')) {
+            cursor = after_name;
+            continue;
+        }
+        let gt_rel = block[after_name..].find('>')?;
+        let attrs = &block[after_name..after_name + gt_rel];
+        let after = after_name + gt_rel + 1;
+        if attrs.trim_end().ends_with('/') {
+            cursor = after;
+            continue;
+        }
+        let e = block[after..].find(&close)? + after;
+        let v = xml_text(block[after..e].trim());
+        return (!v.is_empty()).then_some(v);
+    }
+    None
 }
 
 /// Element text → its value: CDATA unwrapped, the XML entities

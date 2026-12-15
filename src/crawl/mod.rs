@@ -562,7 +562,9 @@ impl Crawler {
         // contract TTL is the cheap default.
         if !opts.force_fresh_map
             && let Some(prev) = previous.as_ref()
+            && prev.seed == seed
             && prev.focus.as_deref() == opts.focus.as_deref()
+            && !prev.pages.is_empty()
             && prev
                 .summary
                 .generated_at
@@ -675,14 +677,15 @@ impl Crawler {
             .as_ref()
             .map(|m| m.inventory_hash.clone())
             .unwrap_or_default();
-        let contract_same = previous
-            .as_ref()
-            .and_then(|d| d.contract.as_ref())
-            .is_some_and(|c| c.inventory_hash == inventory_hash && c.page_list_stable);
         let old_pages = previous
             .as_ref()
             .map(|d| d.pages.clone())
             .unwrap_or_default();
+        let contract_same = !old_pages.is_empty()
+            && previous
+                .as_ref()
+                .and_then(|d| d.contract.as_ref())
+                .is_some_and(|c| c.inventory_hash == inventory_hash && c.page_list_stable);
         let mut new = 0usize;
         let mut changed = 0usize;
         let mut unchanged = 0usize;
@@ -1068,7 +1071,11 @@ impl Crawler {
                     None,
                 )
                 .await;
-                sitemap::robots_for_origin(page.status, &page.body, &seed_origin)
+                let robots = sitemap::robots_for_origin(page.status, &page.body, &seed_origin);
+                if let (Some(h), Some(d)) = (seed_url.host_str(), robots.crawl_delay) {
+                    self.governor.set_host_crawl_delay(h, Some(d));
+                }
+                robots
             } else {
                 sitemap::Robots::default()
             };

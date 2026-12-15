@@ -97,7 +97,7 @@ pub fn canonical_scheme(url: &Url, seed: &Url) -> Url {
 /// multi-language sites (MDN, Wikipedia, React docs, etc.).
 /// When two URLs differ ONLY in this prefix, they are translations
 /// of the same content : fetching both wastes crawl budget.
-const LOCALE_PREFIXES: &[&str] = &[
+pub(crate) const LOCALE_PREFIXES: &[&str] = &[
     // ISO 639-1 two-letter codes
     "en", "de", "es", "fr", "ja", "ko", "ru", "it", "nl", "pl", "tr", "ar", "hi", "th", "vi", "id",
     "pt", "zh", "cs", "el", "he", "fa", "sv", "da", "fi", "no", "hu", "uk", "ro", "sk", "sl", "bg",
@@ -144,6 +144,7 @@ pub fn locale_canonical(url: &Url, seed: &Url) -> String {
     // a missed merge costs one extra fetch, a wrong merge loses a page.
     let u = canonical_scheme(&without_www(&normalized_url(url)), &without_www(seed));
     let (_, rest) = locale_split(u.path());
+    let rest = if rest.is_empty() { "/" } else { rest };
     format!(
         "{}{rest}{}",
         &u[..url::Position::BeforePath],
@@ -336,6 +337,9 @@ const PRUNE_SLACK: usize = MAX_QUEUE / 4;
 pub struct FrontierQueue {
     heap: BinaryHeap<Frontier>,
     seen: HashSet<String>,
+    /// Current highest queued score per live queued URL (`O(1)` re-push check +
+    /// lazy-deletion tracking so bumping a score never scans or rebuilds the heap).
+    queued: std::collections::HashMap<String, f64>,
     /// Entries let go at the ceiling.
     dropped: usize,
     /// crawl-shape: pop a reader-like jitter inside the
@@ -357,6 +361,7 @@ impl FrontierQueue {
         Self {
             heap: BinaryHeap::new(),
             seen: HashSet::new(),
+            queued: std::collections::HashMap::new(),
             dropped: 0,
             shaper: false,
             rng: 0x9e3779b97f4a7c15,
@@ -371,6 +376,7 @@ impl FrontierQueue {
         Self {
             heap: BinaryHeap::new(),
             seen: HashSet::new(),
+            queued: std::collections::HashMap::new(),
             dropped: 0,
             shaper: shaper_enabled,
             rng: seed,
@@ -399,23 +405,24 @@ impl FrontierQueue {
     ) -> bool {
         let key = normalize(&url);
         if !self.seen.insert(key.clone()) {
-            let Some(cur) = self.heap.iter().find(|f| f.url == key).map(|f| f.score) else {
+            let Some(&cur) = self.queued.get(&key) else {
                 return false;
             };
             if score <= cur {
                 return false;
             }
-            let mut items: Vec<Frontier> = std::mem::take(&mut self.heap).into_vec();
-            if let Some(f) = items.iter_mut().find(|f| f.url == key) {
-                f.score = score;
-                f.depth = f.depth.min(depth);
-                if parent.is_some() {
-                    f.parent = parent;
-                }
-            }
-            self.heap = items.into_iter().collect();
+            self.queued.insert(key.clone(), score);
+            self.heap.push(Frontier {
+                url: key,
+                score,
+                depth,
+                retries: 0,
+                parent,
+            });
+            self.prune_over(MAX_QUEUE + PRUNE_SLACK);
             return true;
         }
+        self.queued.insert(key.clone(), score);
         self.heap.push(Frontier {
             url: key,
             score,
@@ -432,7 +439,7 @@ impl FrontierQueue {
         self.dropped
     }
 
-    /// Past `limit`, keep the best MAX_QUEUE. Pushes allow the slack
+    /// Past `limit`, keep the best MAX_QUEUE live entries. Pushes allow the slack
     /// so this sorts rarely; a snapshot trims to the ceiling itself.
     /// The dropped URLs stay in `seen`: a page that links to them
     /// again does not get them back.
@@ -440,17 +447,34 @@ impl FrontierQueue {
         if self.heap.len() <= limit {
             return;
         }
-        let mut sorted = std::mem::take(&mut self.heap).into_sorted_vec();
-        // into_sorted_vec is ascending: the best are at the end.
-        let excess = sorted.len() - MAX_QUEUE;
-        sorted.drain(..excess);
-        self.dropped += excess;
-        self.heap = sorted.into_iter().collect();
+        let raw = std::mem::take(&mut self.heap).into_sorted_vec();
+        // Discard lazy-deleted duplicates first (keep the highest-scored entry per URL).
+        let mut live: Vec<Frontier> = Vec::with_capacity(self.queued.len());
+        let mut kept_urls: HashSet<String> = HashSet::with_capacity(self.queued.len());
+        for f in raw.into_iter().rev() {
+            if self
+                .queued
+                .get(&f.url)
+                .is_some_and(|&best| best.to_bits() == f.score.to_bits())
+                && kept_urls.insert(f.url.clone())
+            {
+                live.push(f);
+            }
+        }
+        // `live` is descending (best first). Drop anything past MAX_QUEUE.
+        if live.len() > MAX_QUEUE {
+            for dropped in live.drain(MAX_QUEUE..) {
+                self.queued.remove(&dropped.url);
+                self.dropped += 1;
+            }
+        }
+        self.heap = live.into_iter().collect();
     }
 
     /// Requeue a popped item (e.g. host boxed, try later).
     /// NOT dedup'd : the seen-set already knows it.
     pub fn requeue(&mut self, f: Frontier) {
+        self.queued.insert(f.url.clone(), f.score);
         self.heap.push(f);
     }
 
@@ -471,6 +495,7 @@ impl FrontierQueue {
         retries: u8,
         parent: Option<String>,
     ) {
+        self.queued.insert(url.clone(), score);
         self.heap.push(Frontier {
             url,
             score,
@@ -485,9 +510,23 @@ impl FrontierQueue {
         self.seen.iter().cloned().collect()
     }
 
+    fn pop_live(&mut self) -> Option<Frontier> {
+        while let Some(f) = self.heap.pop() {
+            if self
+                .queued
+                .get(&f.url)
+                .is_some_and(|&best| best.to_bits() == f.score.to_bits())
+            {
+                self.queued.remove(&f.url);
+                return Some(f);
+            }
+        }
+        None
+    }
+
     pub fn pop(&mut self) -> Option<Frontier> {
-        if !self.shaper || self.heap.len() < 2 {
-            return self.heap.pop();
+        if !self.shaper || self.queued.len() < 2 {
+            return self.pop_live();
         }
         // Take a small head window, pick with weights decaying head-first
         // (top twice more likely than second, halving down), put the
@@ -495,8 +534,12 @@ impl FrontierQueue {
         // the order changes.
         const WINDOW: usize = 4;
         const WEIGHTS: [u32; WINDOW] = [8, 4, 2, 1];
-        let take = WINDOW.min(self.heap.len());
-        let mut head: Vec<Frontier> = (0..take).filter_map(|_| self.heap.pop()).collect();
+        let take = WINDOW.min(self.queued.len());
+        let mut head: Vec<Frontier> = (0..take).filter_map(|_| self.pop_live()).collect();
+        if head.is_empty() {
+            return None;
+        }
+        let take = head.len();
         let pick = {
             let mut x = self.rng;
             if x == 0 {
@@ -520,6 +563,7 @@ impl FrontierQueue {
         };
         let chosen = head.swap_remove(pick);
         for f in head {
+            self.queued.insert(f.url.clone(), f.score);
             self.heap.push(f);
         }
         Some(chosen)
@@ -530,18 +574,25 @@ impl FrontierQueue {
     /// survives.
     pub fn snapshot_entries(&mut self) -> Vec<(String, f64, u32, u8, Option<String>)> {
         self.prune_over(MAX_QUEUE);
+        let mut seen_snap = HashSet::with_capacity(self.queued.len());
         self.heap
             .iter()
+            .filter(|f| {
+                self.queued
+                    .get(&f.url)
+                    .is_some_and(|&best| best.to_bits() == f.score.to_bits())
+                    && seen_snap.insert(f.url.as_str())
+            })
             .map(|f| (f.url.clone(), f.score, f.depth, f.retries, f.parent.clone()))
             .collect()
     }
 
     pub fn len(&self) -> usize {
-        self.heap.len()
+        self.queued.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.heap.is_empty()
+        self.queued.is_empty()
     }
 
     /// Insert `key` into the seen set without touching the queue; true

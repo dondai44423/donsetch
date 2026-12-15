@@ -100,7 +100,6 @@ fn parse_blocks(markdown: &str) -> (Vec<String>, Vec<Block>) {
     let mut blocks = Vec::new();
     let mut cur = String::new();
     let mut cur_start = 0usize;
-    let mut in_fence = false;
     let mut fence = String::new();
     let mut fence_start = 0usize;
 
@@ -118,11 +117,12 @@ fn parse_blocks(markdown: &str) -> (Vec<String>, Vec<Block>) {
         cur.clear();
     };
 
+    let mut fence_ticks = 0usize;
     for line in text.lines() {
-        if in_fence {
+        if fence_ticks > 0 {
             fence.push_str(line);
             fence.push('\n');
-            if line.trim_start().starts_with("```") {
+            if fence_closes(line, fence_ticks) {
                 let t = fence.trim_end().to_string();
                 blocks.push(Block {
                     text: t.clone(),
@@ -132,13 +132,14 @@ fn parse_blocks(markdown: &str) -> (Vec<String>, Vec<Block>) {
                     start: fence_start,
                 });
                 fence.clear();
-                in_fence = false;
+                fence_ticks = 0;
             }
             continue;
         }
-        if line.trim_start().starts_with("```") {
+        let open_ticks = fence_open_ticks(line);
+        if open_ticks >= 3 {
             flush(&mut cur, cur_start, &mut blocks);
-            in_fence = true;
+            fence_ticks = open_ticks;
             fence.clear();
             fence.push_str(line);
             fence.push('\n');
@@ -474,14 +475,20 @@ fn is_fenced_block(block: &str) -> bool {
 /// Remove every prose body block that repeats across cards. Fenced code blocks,
 /// card headings, and the `H:` line are never touched.
 fn dedupe_cards(pages: &mut [DigestPage], removed: &mut usize) {
+    if pages.len() < 2 {
+        return;
+    }
     let mut freq: HashMap<String, usize> = HashMap::new();
     for p in pages.iter() {
+        // Count each block at most once per page so repeated prose on a single
+        // page never deletes itself.
+        let mut seen_on_page: HashSet<String> = HashSet::new();
         for block in card_body(&p.card).1 {
             if is_fenced_block(&block) {
                 continue;
             }
             let n = norm(&block);
-            if n.chars().count() >= 40 {
+            if n.chars().count() >= 40 && seen_on_page.insert(n.clone()) {
                 *freq.entry(n).or_default() += 1;
             }
         }
@@ -515,8 +522,12 @@ fn dedupe_cards(pages: &mut [DigestPage], removed: &mut usize) {
 /// block pass sees a different paragraph on each page. Remove repeated long
 /// prose lines too; fenced code blocks, headings, and the `H:` line remain.
 fn dedupe_lines(pages: &mut [DigestPage], removed: &mut usize) {
+    if pages.len() < 2 {
+        return;
+    }
     let mut freq: HashMap<String, usize> = HashMap::new();
     for p in pages.iter() {
+        let mut seen_on_page: HashSet<String> = HashSet::new();
         let (_, blocks) = card_body(&p.card);
         for block in &blocks {
             if is_fenced_block(block) {
@@ -524,7 +535,7 @@ fn dedupe_lines(pages: &mut [DigestPage], removed: &mut usize) {
             }
             for line in block.lines() {
                 let n = norm(line);
-                if n.chars().count() >= 40 {
+                if n.chars().count() >= 40 && seen_on_page.insert(n.clone()) {
                     *freq.entry(n).or_default() += 1;
                 }
             }

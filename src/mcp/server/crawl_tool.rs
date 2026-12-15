@@ -195,12 +195,24 @@ fn crawl_forget(args: &Value) -> Value {
     let host = url::Url::parse(raw)
         .ok()
         .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
-        .unwrap_or_else(|| raw.trim_start_matches("www.").to_ascii_lowercase());
-    if crate::crawl::model::dossier::forget(&host) {
+        .unwrap_or_else(|| raw.to_ascii_lowercase());
+    let alt_host = if let Some(bare) = host.strip_prefix("www.") {
+        bare.to_string()
+    } else {
+        format!("www.{host}")
+    };
+    let forgotten = if crate::crawl::model::dossier::forget(&host) {
+        Some(host.clone())
+    } else if crate::crawl::model::dossier::forget(&alt_host) {
+        Some(alt_host)
+    } else {
+        None
+    };
+    if let Some(removed_host) = forgotten {
         json!({
-            "content": [{"type": "text", "text": format!("forgot {host}: dossier removed; fetch cache untouched")}],
-            "structuredContent": {"ok": true, "mode": "forget", "host": host, "forgotten": true},
-            "_meta": {"com.donsetch/crawl-debug": {"mode": "forget", "host": host}},
+            "content": [{"type": "text", "text": format!("forgot {removed_host}: dossier removed; fetch cache untouched")}],
+            "structuredContent": {"ok": true, "mode": "forget", "host": removed_host, "forgotten": true},
+            "_meta": {"com.donsetch/crawl-debug": {"mode": "forget", "host": removed_host}},
         })
     } else {
         tool_error(format!("crawl forget: no dossier for {host}"))
@@ -285,6 +297,7 @@ fn crawl_get(args: &Value) -> Value {
         });
     let rendered = crate::extract::view::render(&page.markdown, &view, incomplete.as_deref());
     let content_complete = rendered.next_offset.is_none()
+        && page.next_offset.is_none()
         && page.partial.is_none()
         && !page.focus.as_ref().is_some_and(|f| f.omitted);
     let mut text = format!("# [{handle}]");
@@ -1768,10 +1781,13 @@ fn crawl_complete(result: &crate::crawl::CrawlResult, mode: CrawlMode) -> bool {
         return result.run.as_ref().is_some_and(|r| r.complete);
     }
     if mode == CrawlMode::Diff {
-        return result
-            .delta
-            .as_ref()
-            .is_some_and(|d| d.new + d.changed == 0);
+        return match result.run.as_ref() {
+            Some(run) => run.complete,
+            None => result
+                .delta
+                .as_ref()
+                .is_some_and(|d| d.new + d.changed == 0),
+        };
     }
     if mode == CrawlMode::Plan {
         return result

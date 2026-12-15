@@ -517,6 +517,19 @@ pub fn build(req: PlanRequest<'_>) -> Plan {
         }
     }
 
+    // Prefer each planned URL's own sitemap/inventory lastmod over the coarse
+    // family-level max lastmod so `crawl diff` tracks per-page changes accurately.
+    let url_lastmod: HashMap<&str, &str> = req
+        .urls
+        .iter()
+        .filter_map(|u| u.lastmod.as_deref().map(|lm| (u.url.as_str(), lm)))
+        .collect();
+    for row in pages.iter_mut().chain(reserves.iter_mut()) {
+        if let Some(&lm) = url_lastmod.get(row.url.as_str()) {
+            row.freshness = Some(lm.to_string());
+        }
+    }
+
     let section_urls: BTreeMap<String, usize> =
         sections.iter().map(|s| (s.path.clone(), s.urls)).collect();
     let urls_total: usize = sections.iter().map(|s| s.urls).sum();
@@ -610,17 +623,19 @@ impl Plan {
     /// plan has no reserve left.
     pub fn replace_failed(&mut self, failed_url: &str) -> Option<PlanRow> {
         let index = self.pages.iter().position(|p| p.url == failed_url)?;
+        let pos = {
+            let failed = &self.pages[index];
+            self.reserves
+                .iter()
+                .position(|r| r.section == failed.section)
+                .or_else(|| {
+                    self.reserves
+                        .iter()
+                        .position(|r| r.template == failed.template)
+                })
+                .or_else(|| (!self.reserves.is_empty()).then_some(0))?
+        };
         let failed = self.pages.remove(index);
-        let pos = self
-            .reserves
-            .iter()
-            .position(|r| r.section == failed.section)
-            .or_else(|| {
-                self.reserves
-                    .iter()
-                    .position(|r| r.template == failed.template)
-            })
-            .or_else(|| (!self.reserves.is_empty()).then_some(0))?;
         let mut replacement = self.reserves.remove(pos);
         replacement.kind = failed.kind;
         replacement.reason = format!("replacement for {} ({})", failed.section, failed.url);
@@ -1122,9 +1137,9 @@ fn section_cmp(kind: SiteKind, a: &Section, b: &Section) -> Ordering {
 
 fn date_key(section: &Section) -> String {
     if section.date
-        && let Some(first) = section.path.split('/').next()
+        && let Some(last) = section.path.rsplit('/').next()
     {
-        let digits: String = first.chars().filter(char::is_ascii_digit).collect();
+        let digits: String = last.chars().filter(char::is_ascii_digit).collect();
         if digits.len() >= 4 {
             return digits;
         }

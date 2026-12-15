@@ -663,20 +663,20 @@ impl<'a> Collector<'a> {
     }
 
     fn feed(&mut self, page: &FetchedPage, base: &Url) {
-        static FEED_ITEM_LINK_SEL: std::sync::LazyLock<Selector> = std::sync::LazyLock::new(|| {
-            Selector::parse("item link, entry link").expect("static selector")
+        static ATOM_LINK_SEL: std::sync::LazyLock<Selector> = std::sync::LazyLock::new(|| {
+            Selector::parse("entry link[href], item link[href]").expect("static selector")
         });
         let text = text_of(page);
+        // RSS 2.0 `<link>https://...</link>` is parsed as an empty void element
+        // by HTML5 parsers (`scraper::Html`), so extract `<item><link>...</link></item>`
+        // directly from XML before scanning Atom `<link href="...">` elements.
+        for link in rss_item_links(&text) {
+            self.add(&link, None, None, "feed", base);
+        }
         let doc = Html::parse_document(&text);
-        for el in doc.select(&FEED_ITEM_LINK_SEL) {
+        for el in doc.select(&ATOM_LINK_SEL) {
             if let Some(href) = el.value().attr("href") {
                 self.add(href, None, None, "feed", base);
-            } else {
-                let text = el.text().collect::<String>();
-                let link = text.trim();
-                if link.starts_with("http") {
-                    self.add(link, None, None, "feed", base);
-                }
             }
         }
     }
@@ -861,13 +861,54 @@ fn same_host(a: &Url, b: &Url) -> bool {
     }
 }
 
+fn rss_item_links(xml: &str) -> Vec<String> {
+    let mut links = Vec::new();
+    let mut rest = xml;
+    while let Some((_, after)) = rest.split_once("<item") {
+        let next = after.as_bytes().first().copied();
+        if !matches!(next, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n')) {
+            rest = after;
+            continue;
+        }
+        let Some((_, after_gt)) = after.split_once('>') else {
+            break;
+        };
+        let (block, tail) = after_gt.split_once("</item>").unwrap_or((after_gt, ""));
+        let mut inner = block;
+        while let Some((_, after_link)) = inner.split_once("<link") {
+            let lnext = after_link.as_bytes().first().copied();
+            if !matches!(lnext, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n')) {
+                inner = after_link;
+                continue;
+            }
+            let Some((attrs, body)) = after_link.split_once('>') else {
+                break;
+            };
+            if attrs.trim_end().ends_with('/') {
+                inner = body;
+                continue;
+            }
+            if let Some((raw, _)) = body.split_once("</link>") {
+                let cleaned = raw
+                    .trim()
+                    .trim_start_matches("<![CDATA[")
+                    .trim_end_matches("]]>")
+                    .trim()
+                    .replace("&amp;", "&");
+                if cleaned.starts_with("http://") || cleaned.starts_with("https://") {
+                    links.push(cleaned);
+                }
+            }
+            break;
+        }
+        rest = tail;
+    }
+    links
+}
+
 fn locale_like(seg: &str) -> bool {
-    let b = seg.as_bytes();
-    (b.len() == 2 && b.iter().all(u8::is_ascii_alphabetic))
-        || (b.len() == 5
-            && b[..2].iter().all(u8::is_ascii_alphabetic)
-            && b[2] == b'-'
-            && b[3..].iter().all(u8::is_ascii_alphanumeric))
+    let lower = seg.to_ascii_lowercase();
+    crate::crawl::frontier::LOCALE_PREFIXES.contains(&lower.as_str())
 }
 
 fn child_locale_ok(loc: &str, seed_locale: Option<&str>) -> bool {
@@ -993,5 +1034,39 @@ fn collect_paths(value: &serde_json::Value, out: &mut Vec<String>) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rss_item_links_extracts_rss2_and_cdata_links() {
+        let xml = r#"<?xml version="1.0"?>
+            <rss version="2.0"><channel>
+              <item><title>A</title><link>https://example.com/a?x=1&amp;y=2</link></item>
+              <item><title>B</title><link><![CDATA[https://example.com/b]]></link></item>
+            </channel></rss>"#;
+        assert_eq!(
+            rss_item_links(xml),
+            vec![
+                "https://example.com/a?x=1&y=2".to_string(),
+                "https://example.com/b".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn locale_like_only_matches_known_locale_prefixes() {
+        assert!(locale_like("en"));
+        assert!(locale_like("en-US"));
+        assert!(locale_like("pt-BR"));
+        // Technical 2-letter / hyphenated paths must never be mistaken for locales.
+        assert!(!locale_like("go"));
+        assert!(!locale_like("ai"));
+        assert!(!locale_like("js"));
+        assert!(!locale_like("ui"));
+        assert!(!locale_like("ci-cd"));
     }
 }
