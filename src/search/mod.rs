@@ -312,6 +312,26 @@ fn lang_tag(query: &str, lang: Option<&Lang>) -> String {
         .unwrap_or_default()
 }
 
+/// Local search keys include the optional source configuration.
+fn local_cache_key(
+    query: &str,
+    intent: Intent,
+    lang: Option<&Lang>,
+    config: &crate::config::SearchSection,
+) -> String {
+    let optional = lang.is_none();
+
+    format!(
+        "{}|{}|lang={}|sources={}{}{}",
+        norm_query(query),
+        intent.code(),
+        lang_tag(query, lang),
+        u8::from(optional && config.exa_mcp),
+        u8::from(optional && config.keenable),
+        u8::from(optional && config.parallel_mcp),
+    )
+}
+
 fn norm_query(q: &str) -> String {
     const STOP: &[&str] = &[
         "a", "an", "the", "is", "are", "was", "were", "of", "in", "on", "at", "to", "for", "and",
@@ -392,11 +412,16 @@ fn byok_cache_key(query: &str, intent: Intent, lang: Option<&Lang>) -> String {
 }
 
 /// Extract `(norm_query, intent)` from any search cache key:
-/// - `{query}|{intent}|lang={tag}` (current local)
+/// - `{query}|{intent}|lang={tag}|sources={mask}` (current local)
+/// - `{query}|{intent}|lang={tag}` (legacy local)
 /// - `byok|{query}|{intent}|lang={tag}` (current BYOK)
 /// - `{query}|{intent}` / `byok|{query}|{intent}` (legacy)
 pub(super) fn parse_cache_key(key: &str) -> (&str, Intent) {
     let body = key.strip_prefix("byok|").unwrap_or(key);
+    let body = match body.rsplit_once('|') {
+        Some((head, tail)) if tail.starts_with("sources=") => head,
+        _ => body,
+    };
     let without_lang = match body.rsplit_once('|') {
         Some((head, tail)) if tail.starts_with("lang=") => head,
         _ => body,
@@ -1548,12 +1573,7 @@ impl Searcher {
         // max_results: the leader publishes the full top-12 into
         // the cache, so a query run once at max=2 and again at
         // max=10 shares one fan-out instead of paying two.
-        let lang_key = lang_tag(query, lang);
-        let sf_key = format!(
-            "{}|{}|lang={lang_key}",
-            norm_query(query),
-            intent_probe.code()
-        );
+        let sf_key = local_cache_key(query, intent_probe, lang, &crate::config::cfg().search);
         let flight = loop {
             let (leader, flight) = {
                 let mut map = self
@@ -1641,14 +1661,10 @@ impl Searcher {
         let intent = forced_intent.unwrap_or_else(|| intent::detect(query));
         // The caller's language, or the English default for a Latin query.
         // No script is turned into a language or a market here.
+        let cache_key = local_cache_key(query, intent, lang, &crate::config::cfg().search);
         let explicit_lang = lang.is_some();
         let lang = lang::effective(query, lang);
         let effective_lang_tag = lang.as_ref().map(|lang| lang.tag()).unwrap_or_default();
-        let cache_key = format!(
-            "{}|{}|lang={effective_lang_tag}",
-            norm_query(query),
-            intent.code(),
-        );
 
         if let Some((at, cached, _total, reports, quality)) = self
             .cache
@@ -3010,12 +3026,7 @@ mod tests {
 
     /// The cache/single-flight key `search_inner` uses for a Latin query.
     fn test_cache_key(query: &str, intent: Intent) -> String {
-        format!(
-            "{}|{}|lang={}",
-            norm_query(query),
-            intent.code(),
-            lang_tag(query, None)
-        )
+        local_cache_key(query, intent, None, &crate::config::cfg().search)
     }
 
     // nextest isolates the installed process configuration and native_script cache.
@@ -3890,6 +3901,111 @@ mod tests {
         assert!(s.byok_cache_get("shared query", Intent::News, 5).is_none());
     }
 
+    #[test]
+    fn local_cache_keys_isolate_optional_source_configurations() {
+        let query = "Oracle ORA-01552 cause action";
+        let intent = Intent::Web;
+        let mut keys = std::collections::HashSet::new();
+
+        for mask in 0..8 {
+            let cfg = crate::config::SearchSection {
+                exa_mcp: mask & 4 != 0,
+                keenable: mask & 2 != 0,
+                parallel_mcp: mask & 1 != 0,
+                ..Default::default()
+            };
+
+            let key = local_cache_key(query, intent, None, &cfg);
+
+            assert!(keys.insert(key.clone()));
+            assert!(key.ends_with(&format!("sources={mask:03b}")));
+
+            let (normalized, parsed_intent) = parse_cache_key(&key);
+
+            assert_eq!(normalized, norm_query(query));
+            assert_eq!(parsed_intent, intent);
+
+            assert_eq!(key, local_cache_key(query, intent, None, &cfg));
+
+            let explicit = local_cache_key(query, intent, Some(&Lang::en()), &cfg);
+
+            assert!(explicit.ends_with("sources=000"));
+        }
+
+        assert_eq!(keys.len(), 8);
+
+        let legacy = format!("{}|{}|lang=en", norm_query(query), intent.code());
+
+        let (normalized, parsed_intent) = parse_cache_key(&legacy);
+
+        assert_eq!(normalized, norm_query(query));
+        assert_eq!(parsed_intent, intent);
+
+        let byok = byok_cache_key(query, intent, None);
+        let (normalized, parsed_intent) = parse_cache_key(&byok);
+
+        assert_eq!(normalized, norm_query(query));
+        assert_eq!(parsed_intent, intent);
+        assert!(!keys.contains(&byok));
+    }
+
+    // Uses nextest's process-per-test isolation for the cache root.
+    #[test]
+    fn source_aware_cache_survives_reload_and_forget() {
+        let s = test_searcher();
+        let query = "Oracle ORA-01552 cause action";
+        let other = "tokio runtime overview";
+
+        let enabled = crate::config::SearchSection::default();
+        let mut disabled = enabled.clone();
+
+        disabled.exa_mcp = false;
+        disabled.keenable = false;
+        disabled.parallel_mcp = false;
+
+        let on = local_cache_key(query, Intent::Web, None, &enabled);
+        let off = local_cache_key(query, Intent::Web, None, &disabled);
+        let unrelated = local_cache_key(other, Intent::Web, None, &enabled);
+
+        assert_ne!(on, off);
+
+        let mut map = persist::CacheMap::new();
+
+        for key in [&on, &off, &unrelated] {
+            map.insert(
+                key.clone(),
+                (
+                    Instant::now(),
+                    vec![merged("https://example.test/")],
+                    1,
+                    Vec::new(),
+                    quality::Assessment {
+                        confidence: quality::Confidence::High,
+                        ..Default::default()
+                    },
+                ),
+            );
+        }
+
+        persist::save_cache_disk(&map);
+
+        let loaded = persist::load_cache_disk();
+
+        assert!(loaded.contains_key(&on));
+        assert!(loaded.contains_key(&off));
+        assert!(loaded.contains_key(&unrelated));
+
+        *s.cache.lock().unwrap() = loaded;
+
+        s.forget(query);
+
+        let cache = s.cache.lock().unwrap();
+
+        assert!(!cache.contains_key(&on));
+        assert!(!cache.contains_key(&off));
+        assert!(cache.contains_key(&unrelated));
+    }
+
     const JAGUAR_REVIEW: &str = "https://cars.example/jaguar-f-type-review";
 
     /// Bench every engine and vertical the queries would fan out to,
@@ -3927,6 +4043,78 @@ mod tests {
                     ..Default::default()
                 },
             ),
+        );
+    }
+
+    // nextest isolates the installed process configuration.
+    #[tokio::test]
+    async fn disabled_search_sources_do_not_reuse_enabled_source_cache() {
+        let mut cfg = crate::config::DonsetchConfig::default();
+
+        cfg.search.exa_mcp = false;
+        cfg.search.keenable = false;
+        cfg.search.parallel_mcp = false;
+
+        crate::config::install(cfg).unwrap();
+
+        let s = test_searcher();
+        let query = "Oracle ORA-01552 cause action";
+
+        bench_every_source(&s, &[query]);
+
+        // Simulate an existing high-confidence entry produced
+        // before the operator disabled the optional sources.
+        let key = format!(
+            "{}|{}|lang={}",
+            norm_query(query),
+            Intent::Web.code(),
+            lang_tag(query, None)
+        );
+
+        let mut result = merged("https://cached.example/oracle-error");
+        result.sources = vec![
+            ("keenable".into(), 0),
+            ("exa-mcp".into(), 0),
+            ("parallel-mcp".into(), 0),
+        ];
+
+        s.cache.lock().unwrap().insert(
+            key,
+            (
+                Instant::now(),
+                vec![result],
+                1,
+                Vec::new(),
+                quality::Assessment {
+                    confidence: quality::Confidence::High,
+                    ..Default::default()
+                },
+            ),
+        );
+
+        let legacy = format!(
+            "{}|{}|lang={}",
+            norm_query(query),
+            Intent::Web.code(),
+            lang_tag(query, None)
+        );
+
+        let entry = s.cache.lock().unwrap().get(&legacy).unwrap().clone();
+
+        let enabled = crate::config::SearchSection::default();
+
+        s.cache
+            .lock()
+            .unwrap()
+            .insert(local_cache_key(query, Intent::Web, None, &enabled), entry);
+
+        let outcome = s.search(query, 5, Some(Intent::Web), None).await;
+
+        assert!(
+            matches!(&outcome, Err(e)
+                if e.to_string().contains("all engines failed")),
+            "disabled sources must not leak through the cache: {:?}",
+            outcome.map(|out| (out.cached, out.results))
         );
     }
 
