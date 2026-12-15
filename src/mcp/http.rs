@@ -118,6 +118,9 @@ pub async fn run(host: String, port: u16) -> Result<(), Box<dyn std::error::Erro
     let daemon = Arc::new(Daemon::new().await.map_err(|e| e.to_string())?);
     daemon.start_prober();
 
+    let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
+    let bound_port = listener.local_addr()?.port();
+
     let (stop_streams, stopping) = watch::channel(false);
     let state = HttpState {
         daemon: Arc::clone(&daemon),
@@ -127,7 +130,7 @@ pub async fn run(host: String, port: u16) -> Result<(), Box<dyn std::error::Erro
         auth_token,
         timeout,
         cors_enabled,
-        bound: Bound::new(&host, port),
+        bound: Bound::new(&host, bound_port),
         stopping,
     };
 
@@ -153,11 +156,12 @@ pub async fn run(host: String, port: u16) -> Result<(), Box<dyn std::error::Erro
     };
     let app = app.with_state(state);
 
-    let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
     if auth_enabled {
-        crate::diag!("[mcp] HTTP server listening on http://{host}:{port} (bearer auth enabled)");
+        crate::diag!(
+            "[mcp] HTTP server listening on http://{host}:{bound_port} (bearer auth enabled)"
+        );
     } else {
-        crate::diag!("[mcp] HTTP server listening on http://{host}:{port}");
+        crate::diag!("[mcp] HTTP server listening on http://{host}:{bound_port}");
     }
 
     let signals = stop_signals();
@@ -683,21 +687,29 @@ async fn mcp_handler(State(state): State<HttpState>, headers: HeaderMap, body: B
 
     let mut response = match outcome {
         Err(_) => {
-            // Timed out: drop any registry entry so the id can be
-            // reused without leaking a dead watch sender.
+            // Timed out: signal cancellation to any in-flight tool and drop the
+            // registry entry so the id can be reused without leaking a sender.
             if let Some(rid) = request_id
                 && let Some(sender) = cancels
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(&rid)
             {
-                drop(sender);
+                let _ = sender.send(true);
             }
-            rpc_error(
+            let id = req.get("id").cloned().unwrap_or(Value::Null);
+            (
                 StatusCode::GATEWAY_TIMEOUT,
-                -32603,
-                &format!("request timed out after {}s", state.timeout.as_secs()),
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32603,
+                        "message": format!("request timed out after {}s", state.timeout.as_secs())
+                    }
+                })),
             )
+                .into_response()
         }
         Ok(Some(resp_line)) => {
             let resp: Value = serde_json::from_str(&resp_line).unwrap_or_else(|_| {

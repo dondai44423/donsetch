@@ -2793,6 +2793,9 @@ fn validate(c: &DonsetchConfig) -> Result<(), ConfigError> {
             ));
         }
     }
+    if !(1..=4).contains(&c.browser.lanes) {
+        return err("browser.lanes must be 1..=4".into());
+    }
     if c.browser.probe_scan_secs == 0 || c.browser.probe_scan_secs > 3600 {
         return err("browser.probe_scan_secs must be 1..=3600".into());
     }
@@ -2803,12 +2806,14 @@ fn validate(c: &DonsetchConfig) -> Result<(), ConfigError> {
     if !cdp.is_empty() {
         let parsed = url::Url::parse(cdp).map_err(|_| {
             ConfigError::Validate(format!(
-                "browser.cdp_url must be a valid http(s):// or ws(s):// URL (got {cdp:?})"
+                "browser.cdp_url must be a valid http(s):// or ws(s):// URL (got {:?})",
+                mask_url_credentials(cdp)
             ))
         })?;
         if !matches!(parsed.scheme(), "http" | "https" | "ws" | "wss") || !parsed.has_host() {
             return err(format!(
-                "browser.cdp_url must use http(s):// or ws(s):// with a host (got {cdp:?})"
+                "browser.cdp_url must use http(s):// or ws(s):// with a host (got {:?})",
+                mask_url_credentials(cdp)
             ));
         }
     }
@@ -2975,7 +2980,9 @@ fn mask_url_secret(url: &str) -> String {
     });
     if let Some(scheme_end) = scheme_end {
         let rest = &url[scheme_end + 3..];
-        if let Some(at) = rest.rfind('@') {
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if let Some(at) = authority.rfind('@') {
             return format!("{}://***@{}", &url[..scheme_end], &rest[at + 1..]);
         }
         return url.to_string();
@@ -5221,5 +5228,31 @@ crawl_rotate = true
         assert!(parsed.proxy.crawl_rotate);
         // Existing commented section header is reused, not duplicated.
         assert_eq!(updated.matches("search").count(), 1, "{updated}");
+    }
+
+    #[test]
+    fn browser_lanes_validated_and_url_masking_scopes_to_authority() {
+        let mut cfg = DonsetchConfig::default();
+        cfg.browser.lanes = 0;
+        assert!(validate(&cfg).is_err());
+        cfg.browser.lanes = 5;
+        assert!(validate(&cfg).is_err());
+        cfg.browser.lanes = 2;
+        assert!(validate(&cfg).is_ok());
+
+        // Invalid cdp_url error must not echo embedded basic-auth credentials.
+        cfg.browser.cdp_url = "ftp://alice:supersecret@127.0.0.1:9222".into();
+        let err = validate(&cfg).unwrap_err().to_string();
+        assert!(!err.contains("supersecret"), "leaked secret in error: {err}");
+
+        // '@' in the path of a credential-free URL must not be masked.
+        assert_eq!(
+            mask_url_secret("https://example.com/@user/search"),
+            "https://example.com/@user/search"
+        );
+        assert_eq!(
+            mask_url_secret("https://alice:secret@example.com/@user"),
+            "https://***@example.com/@user"
+        );
     }
 }

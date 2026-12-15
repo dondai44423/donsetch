@@ -195,12 +195,14 @@ pub async fn web_screenshot_tool(
                         crate::detect::walls::Verdict::ContentOk => "browser.error",
                     }
                 };
+                let kind = super::errors::verdict_kind(verdict, capture.http_status);
                 structured["content_ok"] = json!(false);
                 structured["code"] = json!(code);
+                structured["errorKind"] = json!(kind);
                 structured["next_action"] = json!(super::errors::next_action_for(
                     Some(verdict),
                     capture.http_status,
-                    super::errors::verdict_kind(verdict, capture.http_status),
+                    kind,
                 ));
                 format!(
                     "Captured {} ({} view, {} PNG bytes) — page returned {verdict:?} ({code})",

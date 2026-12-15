@@ -217,9 +217,8 @@ pub async fn run(args: &[String]) {
         return;
     }
 
-    // Clean up leftovers from a previous interrupted update and take the lock
-    // now that we know we are modifying disk.
-    cleanup_previous(&exe);
+    // Acquire the update lock BEFORE cleaning up previous leftovers so a
+    // concurrent `donsetch update` never deletes an active updater's workspace.
     let _update_lock = match acquire_update_lock() {
         Ok(f) => f,
         Err(e) => {
@@ -228,6 +227,7 @@ pub async fn run(args: &[String]) {
             std::process::exit(1);
         }
     };
+    cleanup_previous(&exe);
 
     // ── Major-version guard ──────────────────────────────────
     if is_major_jump(current, &target_version)

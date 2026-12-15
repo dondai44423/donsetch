@@ -19,6 +19,7 @@ Dead-simple, zero-maintenance integration:
 from __future__ import annotations
 
 import atexit
+import json
 import logging
 import os
 import re
@@ -65,6 +66,21 @@ except ImportError:  # pragma: no cover — bare-interpreter validation probe
 # ── Native Hermes WebSearchProvider ───────────────────────────────────────────
 
 
+def _split_text_meta(text: str) -> tuple[dict[str, Any], str]:
+    """Parse DonSeTch's leading `[meta] {json}` header emitted under `mcp.text_only = true`."""
+    if not text.startswith("[meta] "):
+        return {}, text
+    first, _, rest = text.partition("\n")
+    raw_json = first[len("[meta] "):].strip()
+    try:
+        parsed = json.loads(raw_json)
+    except (ValueError, TypeError):
+        return {}, text
+    if not isinstance(parsed, dict):
+        return {}, text
+    return parsed, rest.lstrip("\r\n")
+
+
 class DonSeTchWebProvider(_BaseWebProvider):
     """Routes Hermes's built-in web_search / web_extract through DonSeTch when selected."""
 
@@ -89,15 +105,20 @@ class DonSeTchWebProvider(_BaseWebProvider):
             raw = self._client.call_tool_raw("web_search", {"query": query, "max_results": capped})
         except Exception as exc:
             return {"success": False, "error": str(exc)}
-        if raw.get("isError"):
-            blocks = raw.get("content") or []
-            msg = next((b.get("text") for b in blocks if isinstance(b, dict) and b.get("text")), "DonSeTch search failed")
-            return {"success": False, "error": str(msg)}
+        blocks = raw.get("content") if isinstance(raw.get("content"), list) else []
+        raw_text = "\n".join(
+            str(b["text"]) for b in blocks if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
+        ).strip()
+        text_meta, clean_body = _split_text_meta(raw_text)
+        sc = raw.get("structuredContent") if isinstance(raw.get("structuredContent"), dict) else {}
+        effective_sc = sc if sc else text_meta
+        if raw.get("isError") or effective_sc.get("ok") is False:
+            msg = str(effective_sc.get("error") or clean_body or raw_text or "DonSeTch search failed")
+            return {"success": False, "error": msg}
 
         meta = raw.get("_meta") if isinstance(raw.get("_meta"), dict) else {}
         debug = meta.get("com.donsetch/search-debug") if isinstance(meta.get("com.donsetch/search-debug"), dict) else {}
-        sc = raw.get("structuredContent") if isinstance(raw.get("structuredContent"), dict) else {}
-        items = debug.get("results") or sc.get("results") or []
+        items = debug.get("results") or effective_sc.get("results") or []
         rows = []
         for idx, item in enumerate(items[:capped], start=1):
             if isinstance(item, dict) and str(item.get("url") or "").strip():
@@ -124,17 +145,19 @@ class DonSeTchWebProvider(_BaseWebProvider):
                 raw = self._client.call_tool_raw("web_fetch", call_args)
                 sc = raw.get("structuredContent") if isinstance(raw.get("structuredContent"), dict) else {}
                 blocks = raw.get("content") if isinstance(raw.get("content"), list) else []
-                body = "\n".join(
+                raw_body = "\n".join(
                     str(b["text"]) for b in blocks if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
                 ).strip()
-                if raw.get("isError") or sc.get("ok") is False:
-                    out.append({"url": url, "title": "", "content": "", "raw_content": "", "error": str(sc.get("error") or body or "DonSeTch fetch failed")})
+                text_meta, body = _split_text_meta(raw_body)
+                effective_sc = sc if sc else text_meta
+                if raw.get("isError") or effective_sc.get("ok") is False:
+                    out.append({"url": url, "title": "", "content": "", "raw_content": "", "error": str(effective_sc.get("error") or body or raw_body or "DonSeTch fetch failed")})
                     continue
-                title = str(sc.get("title") or "").strip()
+                title = str(effective_sc.get("title") or "").strip()
                 if not title and body:
                     title = next((ln.strip()[2:].strip() for ln in body.splitlines()[:10] if ln.strip().startswith("# ")), "")
                 out.append({
-                    "url": str(sc.get("url") or url),
+                    "url": str(effective_sc.get("url") or url),
                     "title": title,
                     "content": body,
                     "raw_content": body,

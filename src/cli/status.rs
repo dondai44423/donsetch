@@ -408,15 +408,24 @@ pub async fn run(args: &[String]) {
 // ── Helpers ──────────────────────────────────────────────────
 
 fn dir_size(path: &std::path::Path) -> u64 {
-    fn walk(path: &std::path::Path, total: &mut u64) {
-        if *total > 2_000_000_000 {
+    fn walk(path: &std::path::Path, total: &mut u64, visited: &mut usize) {
+        if *total > 2_000_000_000 || *visited >= 50_000 {
             return;
         }
         if let Ok(entries) = std::fs::read_dir(path) {
             for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_dir() {
-                    walk(&p, total);
+                *visited += 1;
+                if *visited >= 50_000 {
+                    return;
+                }
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                if ft.is_dir() {
+                    walk(&entry.path(), total, visited);
                 } else if let Ok(meta) = entry.metadata() {
                     *total += meta.len();
                 }
@@ -424,7 +433,8 @@ fn dir_size(path: &std::path::Path) -> u64 {
         }
     }
     let mut total = 0u64;
-    walk(path, &mut total);
+    let mut visited = 0usize;
+    walk(path, &mut total, &mut visited);
     total
 }
 

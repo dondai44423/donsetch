@@ -67,9 +67,10 @@ FALLBACK_SCHEMAS: dict[str, dict[str, Any]] = {
                     "items": {"type": "string"},
                     "description": "Optional additional search query variants.",
                 },
-                "intent": {"type": "string", "description": "Optional query intent (web, news, code, docs, paper, shopping)."},
+                "intent": {"type": "string", "description": "Optional query intent (auto, web, code, paper, news, entity, image)."},
                 "lang": {"type": "string", "description": "Optional explicit BCP-47 language/region tag (e.g. en, de-DE)."},
                 "read": {"type": "integer", "description": "Hydrate snippets from the top N results."},
+                "deadline_ms": {"type": "integer", "description": "Optional search deadline in milliseconds."},
             },
             "required": ["query"],
         },
@@ -84,11 +85,12 @@ FALLBACK_SCHEMAS: dict[str, dict[str, Any]] = {
         "parameters": {
             "type": "object",
             "properties": {
-                "url": {"type": "string", "description": "Target URL or search handle to fetch."},
-                "urls": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Multiple URLs to fetch in one batch.",
+                "url": {
+                    "oneOf": [
+                        {"type": "string"},
+                        {"type": "array", "items": {"type": "string"}},
+                    ],
+                    "description": "Target URL (or array of URLs) or search handle to fetch.",
                 },
                 "focus": {"type": "string", "description": "Extract passages most relevant to this topic/question."},
                 "must_contain": {"type": "string", "description": "Return passages containing this required term/phrase."},
@@ -99,6 +101,7 @@ FALLBACK_SCHEMAS: dict[str, dict[str, Any]] = {
                 "since_last": {"type": "boolean", "description": "Show only changes since the previous fetch of this URL."},
                 "deadline_ms": {"type": "integer", "description": "Optional fetch deadline in milliseconds."},
             },
+            "required": ["url"],
         },
     },
     "donsetch_crawl": {
@@ -112,11 +115,12 @@ FALLBACK_SCHEMAS: dict[str, dict[str, Any]] = {
             "type": "object",
             "properties": {
                 "url": {"type": "string", "description": "Seed URL to crawl or map."},
-                "mode": {"type": "string", "description": "Crawl mode: full, map, plan, run, resume, get, diff, sites, forget."},
+                "mode": {"type": "string", "description": "Crawl mode: full, map, plan, run, get, diff, sites, forget."},
                 "focus": {"type": "string", "description": "Topic terms to prioritize during planning and digesting."},
                 "max_pages": {"type": "integer", "description": "Maximum number of pages to fetch (default 10, max 200)."},
                 "handle": {"type": "string", "description": "Page handle (e.g. p1) for mode='get'."},
-                "job_id": {"type": "string", "description": "Durable job ID for resume or get."},
+                "job": {"type": "string", "description": "Durable job ID for mode='get'."},
+                "resume": {"type": "string", "description": "Durable job ID to resume a previous crawl."},
                 "deadline_s": {"type": "integer", "description": "Overall crawl deadline in seconds."},
             },
         },
@@ -132,9 +136,8 @@ FALLBACK_SCHEMAS: dict[str, dict[str, Any]] = {
             "properties": {
                 "url": {"type": "string", "description": "Target URL to screenshot."},
                 "full_page": {"type": "boolean", "description": "Capture the full scrollable page."},
-                "width": {"type": "integer", "description": "Viewport width in pixels."},
-                "height": {"type": "integer", "description": "Viewport height in pixels."},
                 "wait_ms": {"type": "integer", "description": "Extra wait after load in milliseconds."},
+                "deadline_ms": {"type": "integer", "description": "Optional screenshot deadline in milliseconds."},
             },
             "required": ["url"],
         },
@@ -162,7 +165,7 @@ def call_timeout_for(mcp_tool: str, args: dict[str, Any], default_timeout_s: flo
     if mcp_tool == "web_crawl":
         secs = _positive_num(args.get("deadline_s"))
         budget_s = secs if secs is not None else 120.0
-    elif mcp_tool == "web_fetch":
+    else:
         ms = _positive_num(args.get("deadline_ms"))
         if ms is not None:
             budget_s = ms / 1000.0
@@ -470,6 +473,18 @@ class DonSeTchClient:
         if not req.event.wait(timeout=timeout):
             with self._pending_lock:
                 self._pending.pop(req_id, None)
+            # Notify the daemon so expensive in-flight crawls/fetches abort
+            # instead of continuing in the background after client timeout.
+            try:
+                self._send_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "notifications/cancelled",
+                        "params": {"requestId": req_id, "reason": "client timeout"},
+                    }
+                )
+            except Exception:
+                pass
             raise TimeoutError(f"donsetch MCP {method} timed out after {timeout:.0f}s")
         if req.error is not None:
             raise req.error
@@ -554,7 +569,7 @@ class DonSeTchClient:
         """Call a DonSeTch tool by its Hermes tool name and format the result for Hermes."""
         mcp_name = HERMES_TO_MCP.get(hermes_tool, hermes_tool)
         raw = self.call_tool_raw(mcp_name, arguments)
-        return _format_mcp_result(raw, allow_multimodal=(mcp_name == "web_screenshot"))
+        return _format_mcp_result(raw, allow_multimodal=True)
 
     def health_check(self) -> dict[str, Any]:
         """Run a live initialize + tools/list self-test and return latency + tool list."""

@@ -2474,8 +2474,14 @@ fn find_yaml_child_block(
                 let mut end = i + 1;
                 while end < parent_end {
                     let nl = lines[end];
-                    if !yaml_is_blank_or_comment(nl) && yaml_indent(nl) <= ind {
-                        break;
+                    if !yaml_is_blank_or_comment(nl) {
+                        let nl_ind = yaml_indent(nl);
+                        let nl_t = nl.trim_start();
+                        let same_ind_seq =
+                            nl_ind == ind && (nl_t == "-" || nl_t.starts_with("- "));
+                        if nl_ind < ind || (nl_ind == ind && !same_ind_seq) {
+                            break;
+                        }
                     }
                     end += 1;
                 }
@@ -2987,10 +2993,14 @@ fn yaml_list_contains(text: &str, top_key: &str, list_key: &str, needle: &str) -
         return items.iter().any(|item| item == needle);
     }
     for l in &lines[ls + 1..le] {
-        if yaml_is_blank_or_comment(l) || yaml_indent(l) <= ind {
+        if yaml_is_blank_or_comment(l) {
             continue;
         }
+        let l_ind = yaml_indent(l);
         let t = l.trim();
+        if l_ind < ind || (l_ind == ind && !t.starts_with("- ")) {
+            continue;
+        }
         if let Some(rest) = t.strip_prefix("- ")
             && yaml_unquote(strip_yaml_inline_comment(rest)) == needle
         {
@@ -3059,7 +3069,11 @@ fn yaml_update_list(
             if present {
                 let item_ind = lines[ls + 1..le]
                     .iter()
-                    .find(|l| !yaml_is_blank_or_comment(l) && yaml_indent(l) > ind)
+                    .find(|l| {
+                        !yaml_is_blank_or_comment(l)
+                            && (yaml_indent(l) > ind
+                                || (yaml_indent(l) == ind && l.trim_start().starts_with("- ")))
+                    })
                     .map(|l| yaml_indent(l))
                     .unwrap_or(ind + 2);
                 let pad = " ".repeat(ind);
@@ -3083,14 +3097,18 @@ fn yaml_update_list(
             let mut remaining = 0usize;
             let mut kept_children: Vec<String> = Vec::new();
             for l in &lines[ls + 1..le] {
-                if !yaml_is_blank_or_comment(l) && yaml_indent(l) > ind {
+                if !yaml_is_blank_or_comment(l) {
+                    let l_ind = yaml_indent(l);
                     let t = l.trim();
-                    if let Some(rest) = t.strip_prefix("- ")
-                        && yaml_unquote(strip_yaml_inline_comment(rest)) == item
-                    {
-                        continue;
+                    let is_child = l_ind > ind || (l_ind == ind && t.starts_with("- "));
+                    if is_child {
+                        if let Some(rest) = t.strip_prefix("- ")
+                            && yaml_unquote(strip_yaml_inline_comment(rest)) == item
+                        {
+                            continue;
+                        }
+                        remaining += 1;
                     }
-                    remaining += 1;
                 }
                 kept_children.push((*l).to_string());
             }
@@ -4632,5 +4650,32 @@ toolsets: [web]
             null_out.contains("  disabled_toolsets: # none disabled\n    - web\n"),
             "must strip null scalar and keep comment:\n{null_out}"
         );
+    }
+
+    #[test]
+    fn yaml_list_helpers_handle_pyyaml_zero_indent_sequences() {
+        let yaml = "plugins:\n  enabled:\n  - google\n  - donsetch\n";
+        assert!(yaml_list_contains(yaml, "plugins", "enabled", "donsetch"));
+        assert!(!yaml_list_contains(yaml, "plugins", "enabled", "other"));
+
+        // Adding an already-present item is a no-op (must not duplicate).
+        let (same, changed) = yaml_update_list(yaml, "plugins", "enabled", "donsetch", true);
+        assert!(!changed);
+        assert_eq!(same, yaml);
+
+        // Adding a new item matches the existing zero-indent style.
+        let (added, changed) = yaml_update_list(yaml, "plugins", "enabled", "extra", true);
+        assert!(changed);
+        assert!(
+            added.contains("  - donsetch\n  - extra\n"),
+            "must match PyYAML indentation:\n{added}"
+        );
+
+        // Removing an item drops it cleanly while preserving siblings.
+        let (removed, changed) = yaml_update_list(&added, "plugins", "enabled", "donsetch", false);
+        assert!(changed);
+        assert!(!yaml_list_contains(&removed, "plugins", "enabled", "donsetch"));
+        assert!(yaml_list_contains(&removed, "plugins", "enabled", "google"));
+        assert!(yaml_list_contains(&removed, "plugins", "enabled", "extra"));
     }
 }

@@ -446,13 +446,33 @@ impl SetupApp {
                     }
                 }
                 Modal::ConfirmConnectAll {
-                    plans,
+                    mut plans,
                     unchanged,
                     errors,
                     mut scroll,
                 } => match key {
                     KeyEvent::Char('y') | KeyEvent::Char('Y') => {
                         self.apply_confirmed_connect_all(&plans);
+                    }
+                    KeyEvent::Tab | KeyEvent::Char('w') | KeyEvent::Char('W') => {
+                        for plan in &mut plans {
+                            if plan.harness == HarnessId::Hermes {
+                                let next_replace = !plan.hermes_replace_builtin_web.unwrap_or(true);
+                                if let Ok(updated) = harnesses::plan_connect_hermes(
+                                    &self.env,
+                                    self.scope,
+                                    next_replace,
+                                ) {
+                                    *plan = updated;
+                                }
+                            }
+                        }
+                        self.modal = Some(Modal::ConfirmConnectAll {
+                            plans,
+                            unchanged,
+                            errors,
+                            scroll,
+                        });
                     }
                     KeyEvent::Esc
                     | KeyEvent::Char('n')

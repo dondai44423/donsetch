@@ -405,6 +405,73 @@ class HermesPluginTests(unittest.TestCase):
             self.assertFalse(binary._bladebro_is_newer(staged, live))
             self.assertFalse(binary._bladebro_is_newer(live, live))
 
+    def test_web_provider_handles_text_only_meta_errors_and_strips_meta_header(self) -> None:
+        class _FakeClient:
+            def __init__(self, responses):
+                self._responses = list(responses)
+
+            def call_tool_raw(self, _tool, _args):
+                return self._responses.pop(0)
+
+        # Classified fetch wall under mcp.text_only = true (no structuredContent, isError=False).
+        client = _FakeClient([
+            {
+                "isError": False,
+                "content": [
+                    {
+                        "type": "text",
+                        "text": '[meta] {"ok":false,"verdict":"Challenge(Cloudflare)","error":"blocked"}\n\nblocked at https://wall.test',
+                    }
+                ],
+            },
+            {
+                "isError": False,
+                "content": [
+                    {
+                        "type": "text",
+                        "text": '[meta] {"ok":true,"title":"Real Page","url":"https://ok.test/"}\n\n# Real Page\n\nBody text.',
+                    }
+                ],
+            },
+            {
+                "isError": False,
+                "content": [
+                    {
+                        "type": "text",
+                        "text": '[meta] {"ok":false,"error":"all engines failed"}\n\nall engines failed',
+                    }
+                ],
+            },
+        ])
+        provider = plugin.DonSeTchWebProvider(client)  # type: ignore[arg-type]
+        extracted = provider.extract(["https://wall.test", "https://ok.test/"])
+        self.assertIn("error", extracted[0])
+        self.assertEqual(extracted[0]["content"], "")
+        self.assertNotIn("error", extracted[1])
+        self.assertEqual(extracted[1]["title"], "Real Page")
+        self.assertTrue(extracted[1]["content"].startswith("# Real Page"))
+        self.assertNotIn("[meta]", extracted[1]["content"])
+
+        search_res = provider.search("test query")
+        self.assertFalse(search_res["success"])
+        self.assertIn("all engines failed", search_res["error"])
+
+    def test_fallback_schemas_match_mcp_spec_parameters(self) -> None:
+        fetch_props = client_mod.FALLBACK_SCHEMAS["donsetch_fetch"]["parameters"]["properties"]
+        self.assertIn("url", fetch_props)
+        self.assertNotIn("urls", fetch_props)
+        crawl_props = client_mod.FALLBACK_SCHEMAS["donsetch_crawl"]["parameters"]["properties"]
+        self.assertIn("job", crawl_props)
+        self.assertIn("resume", crawl_props)
+        self.assertNotIn("job_id", crawl_props)
+        shot_props = client_mod.FALLBACK_SCHEMAS["donsetch_screenshot"]["parameters"]["properties"]
+        self.assertNotIn("width", shot_props)
+        self.assertNotIn("height", shot_props)
+        self.assertGreater(
+            client_mod.call_timeout_for("web_search", {"deadline_ms": 45000}, 120.0),
+            45.0,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

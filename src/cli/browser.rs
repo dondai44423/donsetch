@@ -590,14 +590,20 @@ async fn reset(mut opts: ResetOpts) {
             ),
         );
     } else {
-        let counts = crate::fetch::layer::reset_persisted_hosts_opts(&affected, false);
+        let mut all_hosts: Vec<String> = affected.clone();
+        for host in crate::fetch::layer::persisted_host_inventory().into_keys() {
+            if !all_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
+                all_hosts.push(host);
+            }
+        }
+        let counts = crate::fetch::layer::reset_persisted_hosts_opts(&all_hosts, false);
         cli::check_pass(
             "reset",
             &format!(
                 "every lane stopped; profiles, renders, learned ledger, {} cookie(s), and {} contract(s) cleared ({} host(s))",
                 counts.cookies_removed,
                 counts.contracts_removed,
-                affected.len()
+                all_hosts.len()
             ),
         );
     }

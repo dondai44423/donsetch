@@ -2408,7 +2408,7 @@ async fn fetch_single_inner(
             })),
         );
     }
-    if shell_like || login_redirected {
+    if shell_like || login_redirected || auth_gate {
         // A document with no content that tells script-less clients where
         // to go (`<noscript><meta http-equiv=refresh>`, duckduckgo's HTML
         // site) is followed once, on the same site: it is the site's own

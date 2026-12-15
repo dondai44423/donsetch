@@ -2218,15 +2218,24 @@ async fn bright_zone_probe_async(
 /// Recursively sum file sizes under `path`. Capped at ~1GB to
 /// avoid walking pathological trees.
 fn dir_size(path: &Path) -> u64 {
-    fn walk(path: &Path, total: &mut u64) {
-        if *total > 1_000_000_000 {
+    fn walk(path: &Path, total: &mut u64, visited: &mut usize) {
+        if *total > 1_000_000_000 || *visited >= 50_000 {
             return;
         }
         if let Ok(entries) = std::fs::read_dir(path) {
             for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_dir() {
-                    walk(&p, total);
+                *visited += 1;
+                if *visited >= 50_000 {
+                    return;
+                }
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                if ft.is_dir() {
+                    walk(&entry.path(), total, visited);
                 } else if let Ok(meta) = entry.metadata() {
                     *total += meta.len();
                 }
@@ -2235,7 +2244,8 @@ fn dir_size(path: &Path) -> u64 {
     }
 
     let mut total = 0u64;
-    walk(path, &mut total);
+    let mut visited = 0usize;
+    walk(path, &mut total, &mut visited);
     total
 }
 

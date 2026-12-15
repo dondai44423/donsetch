@@ -107,13 +107,16 @@ impl TerminalGuard {
             if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &raw) } != 0 {
                 return Err(io::Error::last_os_error());
             }
+            // Construct guard immediately so raw mode is always restored even if
+            // writing the alternate-screen escape sequence fails.
+            let guard = Self {
+                orig_termios: orig,
+                active: true,
+            };
             let mut out = io::stdout().lock();
             out.write_all(b"\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H")?;
             out.flush()?;
-            Ok(Self {
-                orig_termios: orig,
-                active: true,
-            })
+            Ok(guard)
         }
         #[cfg(windows)]
         {
@@ -128,14 +131,15 @@ impl TerminalGuard {
                 if SetConsoleMode(h, raw) == 0 {
                     return Err(io::Error::last_os_error());
                 }
-                let mut out = io::stdout().lock();
-                out.write_all(b"\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H")?;
-                out.flush()?;
-                Ok(Self {
+                let guard = Self {
                     in_handle: h,
                     orig_in_mode: mode,
                     active: true,
-                })
+                };
+                let mut out = io::stdout().lock();
+                out.write_all(b"\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H")?;
+                out.flush()?;
+                Ok(guard)
             }
         }
     }

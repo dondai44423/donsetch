@@ -108,26 +108,29 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let daemon = Arc::new(Daemon::new().await?);
     daemon.start_prober();
     let (tx, mut rx) = mpsc::channel::<String>(256);
+    let (stdout_dead_tx, mut stdout_dead_rx) = tokio::sync::watch::channel(false);
 
     // Single writer: response lines can never interleave.
     let writer = tokio::spawn(async move {
         let mut out = tokio::io::stdout();
         while let Some(line) = rx.recv().await {
             // A broken stdout (client died, pipe closed) must not be
-            // swallowed: every later response would be silently
-            // dropped while the daemon pretends to serve. Log the
-            // real cause and stop : the client is gone.
+            // swallowed: signal the main loop so `daemon.shutdown().await`
+            // stops any live browser processes cleanly before exiting.
             if let Err(e) = out.write_all(line.as_bytes()).await {
                 crate::diag!("[mcp] stdout write failed, shutting down: {e}");
-                std::process::exit(1);
+                let _ = stdout_dead_tx.send(true);
+                break;
             }
             if let Err(e) = out.write_all(b"\n").await {
                 crate::diag!("[mcp] stdout write failed, shutting down: {e}");
-                std::process::exit(1);
+                let _ = stdout_dead_tx.send(true);
+                break;
             }
             if let Err(e) = out.flush().await {
                 crate::diag!("[mcp] stdout flush failed, shutting down: {e}");
-                std::process::exit(1);
+                let _ = stdout_dead_tx.send(true);
+                break;
             }
         }
     });
@@ -149,8 +152,21 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut stdin = BufReader::new(tokio::io::stdin());
+    let mut stdout_broken = false;
     loop {
-        let line = match next_incoming(&mut stdin).await {
+        let incoming = tokio::select! {
+            biased;
+            _ = stdout_dead_rx.changed(), if !*stdout_dead_rx.borrow() => {
+                stdout_broken = true;
+                break;
+            }
+            inc = next_incoming(&mut stdin) => inc,
+        };
+        if *stdout_dead_rx.borrow() {
+            stdout_broken = true;
+            break;
+        }
+        let line = match incoming {
             Incoming::Request(l) => l,
             Incoming::Malformed(reason) => {
                 let _ = tx.send(parse_error(&reason)).await;
@@ -204,10 +220,13 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // stdin EOF: graceful shutdown, no orphan browsers.
+    // stdin EOF or broken stdout: graceful shutdown, no orphan browsers.
     drop(tx);
     daemon.shutdown().await;
     let _ = writer.await;
+    if stdout_broken {
+        return Err("stdout pipe closed".into());
+    }
     Ok(())
 }
 

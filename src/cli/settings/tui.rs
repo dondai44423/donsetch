@@ -1283,13 +1283,18 @@ impl App {
                 let handle = tokio::spawn(async {
                     crate::fetch::browser::reset().await;
                     let mut ghost = crate::state::GhostState::load();
-                    let affected = ghost.reset_browser_all();
-                    let counts = crate::fetch::layer::reset_persisted_hosts_opts(&affected, false);
+                    let mut all_hosts = ghost.reset_browser_all();
+                    for host in crate::fetch::layer::persisted_host_inventory().into_keys() {
+                        if !all_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
+                            all_hosts.push(host);
+                        }
+                    }
+                    let counts = crate::fetch::layer::reset_persisted_hosts_opts(&all_hosts, false);
                     Ok(format!(
                         "Full reset: stopped lanes and cleared {} cookie(s), {} contract(s) across {} host(s)",
                         counts.cookies_removed,
                         counts.contracts_removed,
-                        affected.len()
+                        all_hosts.len()
                     ))
                 });
                 self.pending_job = Some(PendingJob {

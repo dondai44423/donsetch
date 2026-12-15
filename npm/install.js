@@ -445,6 +445,9 @@ function requestThroughProxy(target, proxy, extraHeaders = {}) {
       method: 'CONNECT',
       path: authority,
       headers: connectHeaders,
+      // Dedicated one-shot socket: never ride Node's keep-alive globalAgent
+      // for raw HTTP CONNECT tunnels.
+      agent: false,
     });
     proxyReq.once('connect', (response, socket) => {
       if (response.statusCode !== 200) {
