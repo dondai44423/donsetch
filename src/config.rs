@@ -114,6 +114,7 @@ section!(FetchSection {
     crawl_shape: bool = true,
     prewarm: bool = true,
     pdf_max_mb: usize = 100,
+    pdf_max_pages: usize = 500,
     ocr: bool = true,
     ocr_max_pages: u32 = 25,
     /// Intra-op threads per ONNX OCR session (0 = auto, capped at 4).
@@ -2015,6 +2016,13 @@ pub(crate) fn fieldbook() -> &'static Fieldbook {
         ),
         (
             "fetch",
+            "pdf_max_pages",
+            FieldKind::Int,
+            "500",
+            "max pages read per PDF (1..=10000)",
+        ),
+        (
+            "fetch",
             "ocr",
             FieldKind::Bool,
             "true",
@@ -2742,6 +2750,9 @@ fn validate(c: &DonsetchConfig) -> Result<(), ConfigError> {
     }
     if !(1..=4096).contains(&c.fetch.pdf_max_mb) {
         return err("fetch.pdf_max_mb must be 1..=4096".into());
+    }
+    if !(1..=10000).contains(&c.fetch.pdf_max_pages) {
+        return err("fetch.pdf_max_pages must be 1..=10000".into());
     }
     if c.fetch.ocr_max_pages == 0 || c.fetch.ocr_max_pages > 500 {
         return err("fetch.ocr_max_pages must be 1..=500".into());
@@ -4994,6 +5005,38 @@ mod tests {
         );
         assert_eq!(std::fs::read(&p).unwrap(), b"new");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pdf_max_pages_defaults_and_validation() {
+        let mut cfg = DonsetchConfig::default();
+
+        assert_eq!(cfg.fetch.pdf_max_pages, 500);
+        assert!(validate(&cfg).is_ok());
+
+        for pages in [1, 3000, 10000] {
+            cfg.fetch.pdf_max_pages = pages;
+            assert!(validate(&cfg).is_ok());
+        }
+
+        for pages in [0, 10001] {
+            cfg.fetch.pdf_max_pages = pages;
+            assert!(validate(&cfg).is_err());
+        }
+
+        let parsed = validate_toml_document("[fetch]\npdf_max_pages = 3000\n")
+            .expect("valid PDF page limit");
+
+        assert_eq!(parsed.fetch.pdf_max_pages, 3000);
+
+        let (map, warnings, errors) = new_env_layer_from(vec![(
+            std::ffi::OsString::from("DONSETCH_FETCH__PDF_MAX_PAGES"),
+            std::ffi::OsString::from("3000"),
+        )]);
+
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(map.contains_key("fetch"));
     }
 
     #[test]

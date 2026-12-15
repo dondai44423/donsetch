@@ -238,7 +238,7 @@ When the local engine honestly cannot read a page — a challenge it cannot mint
 
 **Search ranks evidence.** Sources are selected by query type, merged by measured index independence, and ranked with BM25+, RM3, and a compiled linear model for the query types where it won validation. No LLM, embeddings, or model download.
 
-**PDFs use text and pixels together.** PDFium supplies glyphs and rendered pixels from the same document. DonSeTch uses both to recover reading order, tables, and forms. Scans and corrupt text regions can use optional OCR, with uncertainty marked.
+**PDFs use text and pixels together.** PDFium supplies glyphs and rendered pixels from the same document. DonSeTch uses both to recover reading order, tables, and forms. Scans and corrupt text regions can use optional OCR, with uncertainty marked. The PDF page limit is configurable through `donsetch settings set fetch.pdf_max_pages 500` or the interactive Fetch tab. Truncated reads are marked partial.
 
 [Architecture, cache behavior, local state, and source map →](docs/architecture.md)
 

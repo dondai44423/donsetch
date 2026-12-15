@@ -113,7 +113,7 @@ fn pdf_date(raw: &Option<String>) -> Option<String> {
 
 /// Parse `bytes` into DonSift blocks with full honesty flags.
 pub fn parse(bytes: &[u8]) -> Result<ParsedPdf, PdfFailure> {
-    parse_with(bytes, engine::MAX_PAGES)
+    parse_with(bytes, crate::config::cfg().fetch.pdf_max_pages)
 }
 
 /// `parse` with the per-document page cap chosen by the caller.

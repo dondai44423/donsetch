@@ -660,6 +660,8 @@ fn pages_past_the_cap_are_reported_not_read() {
     let bytes = empty_pages_pdf(8);
     let doc = crate::pdf::parse_with(&bytes, 5).expect("parse");
     assert_eq!(doc.page_count, 8, "the true page count is reported");
+    assert_eq!(doc.pages_meta.len(), 5);
+
     assert!(
         doc.notes
             .iter()
@@ -670,9 +672,67 @@ fn pages_past_the_cap_are_reported_not_read() {
     // Under the cap nothing changes and nothing is noted.
     let small = crate::pdf::parse_with(&empty_pages_pdf(3), 5).expect("parse");
     assert_eq!(small.page_count, 3);
+    assert_eq!(small.pages_meta.len(), 3);
+
     assert!(!small.notes.iter().any(|x| x.contains("page cap")));
     // The production cap is what `parse` uses.
     assert_eq!(crate::pdf::engine::MAX_PAGES, 500);
+}
+
+#[test]
+fn pdf_page_cap_propagates_partial_content() {
+    use crate::extract::view::{self, Term, Verdict, View};
+    use crate::extract::{self, ExtractOptions};
+
+    // nextest isolates each test in its own process.
+    // Use a small cap to keep this regression inexpensive.
+    unsafe {
+        std::env::set_var("DONSETCH_FETCH__PDF_MAX_PAGES", "5");
+    }
+    let cap = crate::config::cfg().fetch.pdf_max_pages;
+    assert_eq!(cap, 5);
+
+    let bytes = empty_pages_pdf(cap + 1);
+
+    let extracted = extract::extract(
+        &bytes,
+        "application/pdf",
+        "https://example.com/capped.pdf",
+        &ExtractOptions::default(),
+    )
+    .expect("extract capped PDF");
+
+    let partial = extracted
+        .partial
+        .as_ref()
+        .expect("PDF page cap must mark source content partial");
+
+    assert_eq!(partial.reason, "PDF page limit");
+    assert_eq!(partial.items_found, cap);
+    assert_eq!(partial.items_total, Some(cap + 1));
+
+    let probe = View {
+        focus: None,
+        section: None,
+        toc: false,
+        must_contain: vec![Term::parse("NONEXISTENTREGRESSIONTERM").unwrap()],
+        offset: 0,
+        max_chars: 16000,
+    };
+
+    let result = view::render(&extracted.markdown, &probe, Some(partial.reason.as_ref()));
+
+    assert_eq!(result.verdict, Some(Verdict::Unverified));
+
+    let complete = extract::extract(
+        &empty_pages_pdf(3),
+        "application/pdf",
+        "https://example.com/complete.pdf",
+        &ExtractOptions::default(),
+    )
+    .expect("extract uncapped PDF");
+
+    assert!(complete.partial.is_none());
 }
 
 // ---------- OCR pass: what it renders, and how much at once ----------
