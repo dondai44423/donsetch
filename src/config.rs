@@ -5243,7 +5243,10 @@ crawl_rotate = true
         // Invalid cdp_url error must not echo embedded basic-auth credentials.
         cfg.browser.cdp_url = "ftp://alice:supersecret@127.0.0.1:9222".into();
         let err = validate(&cfg).unwrap_err().to_string();
-        assert!(!err.contains("supersecret"), "leaked secret in error: {err}");
+        assert!(
+            !err.contains("supersecret"),
+            "leaked secret in error: {err}"
+        );
 
         // '@' in the path of a credential-free URL must not be masked.
         assert_eq!(

@@ -403,12 +403,7 @@ fn norm_query(q: &str) -> String {
 /// prefix keeps them out of the local path's slot, `|lang=` isolates
 /// explicit-language answers (e.g. SearXNG) across languages, and optional
 /// `|scope=` isolates answers across provider/plugin/SearXNG config switches.
-fn byok_cache_key_scoped(
-    query: &str,
-    intent: Intent,
-    lang: Option<&Lang>,
-    scope: &str,
-) -> String {
+fn byok_cache_key_scoped(query: &str, intent: Intent, lang: Option<&Lang>, scope: &str) -> String {
     let base = format!(
         "byok|{}|{}|lang={}",
         norm_query(query),
@@ -1048,24 +1043,12 @@ impl Searcher {
         })
     }
 
-    /// The single-flight key for a BYOK query, keyed by query + intent + lang + provider scope.
-    pub fn byok_flight_key_scoped(
-        &self,
-        query: &str,
-        intent: Intent,
-        lang: Option<&Lang>,
-        scope: &str,
-    ) -> String {
-        byok_cache_key_scoped(query, intent, lang, scope)
-    }
-
     /// BYOK single-flight: a concurrent identical query JOINS the
     /// leader's provider round-trip instead of double-billing the
     /// metered provider. Uses a `LocalFlight` slot with pointer-checked
     /// drop guard so a follower never steals or removes the leader's slot.
     pub async fn byok_flight(
         &self,
-        key: String,
         query: &str,
         intent: Intent,
         max: usize,
@@ -1073,6 +1056,7 @@ impl Searcher {
         scope: &str,
         compute: impl std::future::Future<Output = Result<SearchOutcome, String>>,
     ) -> Result<SearchOutcome, String> {
+        let key = byok_cache_key_scoped(query, intent, lang, scope);
         let started = Instant::now();
         let wait_cap = Duration::from_secs(35).max(single_flight_wait());
         let flight = loop {
@@ -4000,8 +3984,14 @@ mod tests {
         let scoped_a = byok_cache_key_scoped(query, intent, None, "aaaa1111bbbb2222");
         let scoped_b = byok_cache_key_scoped(query, intent, None, "cccc3333dddd4444");
         assert_ne!(scoped_a, scoped_b);
-        assert_eq!(parse_cache_key(&scoped_a), (norm_query(query).as_str(), intent));
-        assert_eq!(parse_cache_key(&scoped_b), (norm_query(query).as_str(), intent));
+        assert_eq!(
+            parse_cache_key(&scoped_a),
+            (norm_query(query).as_str(), intent)
+        );
+        assert_eq!(
+            parse_cache_key(&scoped_b),
+            (norm_query(query).as_str(), intent)
+        );
     }
 
     // Uses nextest's process-per-test isolation for the cache root.

@@ -794,16 +794,13 @@ async fn byok_search_cached(
     // Single-flight on the scoped byok cache key: two concurrent identical
     // queries share one provider round-trip instead of both missing
     // the cache and both billing the metered provider.
-    let key = daemon
-        .searcher
-        .byok_flight_key_scoped(query, resolved, lang, &scope);
     let d2 = Arc::clone(daemon);
     let q2 = query.to_string();
     let lang_owned = lang.cloned();
     let scope_owned = scope.clone();
     let mut out = daemon
         .searcher
-        .byok_flight(key, query, resolved, max, lang, &scope, async move {
+        .byok_flight(query, resolved, max, lang, &scope, async move {
             let daemon = d2;
             let query = q2.as_str();
             let lang_ref = lang_owned.as_ref();

@@ -2390,11 +2390,41 @@ mod tests {
 
     #[test]
     fn cookie_prefix_check_does_not_panic_on_multibyte_utf8_names() {
-        assert!(cookie_prefix_valid_parts("日本語クッキー名", false, None, Some("/")));
-        assert!(cookie_prefix_valid_parts("abcdef日本語", false, None, Some("/")));
-        assert!(!cookie_prefix_valid_parts("__Secure-tok", false, None, Some("/")));
-        assert!(cookie_prefix_valid_parts("__Secure-tok", true, None, Some("/")));
-        assert!(!cookie_prefix_valid_parts("__Host-tok", true, Some("example.com"), Some("/")));
-        assert!(cookie_prefix_valid_parts("__Host-tok", true, None, Some("/")));
+        assert!(cookie_prefix_valid_parts(
+            "日本語クッキー名",
+            false,
+            None,
+            Some("/")
+        ));
+        assert!(cookie_prefix_valid_parts(
+            "abcdef日本語",
+            false,
+            None,
+            Some("/")
+        ));
+        assert!(!cookie_prefix_valid_parts(
+            "__Secure-tok",
+            false,
+            None,
+            Some("/")
+        ));
+        assert!(cookie_prefix_valid_parts(
+            "__Secure-tok",
+            true,
+            None,
+            Some("/")
+        ));
+        assert!(!cookie_prefix_valid_parts(
+            "__Host-tok",
+            true,
+            Some("example.com"),
+            Some("/")
+        ));
+        assert!(cookie_prefix_valid_parts(
+            "__Host-tok",
+            true,
+            None,
+            Some("/")
+        ));
     }
 }

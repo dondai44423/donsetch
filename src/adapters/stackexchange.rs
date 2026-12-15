@@ -352,8 +352,9 @@ fn score_of(post: &ElementRef) -> i64 {
 
 /// (score, body-md, author, date) for a question or answer post.
 fn post_parts(post: &ElementRef, base_url: &str) -> Option<(i64, String, String, String)> {
-    static BODY_SEL: std::sync::LazyLock<Selector> =
-        std::sync::LazyLock::new(|| Selector::parse("div.js-post-body, div.post-text").expect("static"));
+    static BODY_SEL: std::sync::LazyLock<Selector> = std::sync::LazyLock::new(|| {
+        Selector::parse("div.js-post-body, div.post-text").expect("static")
+    });
     static OWNER_SEL: std::sync::LazyLock<Selector> =
         std::sync::LazyLock::new(|| Selector::parse(".post-signature.owner").expect("static"));
     static AUTHOR_SEL: std::sync::LazyLock<Selector> =

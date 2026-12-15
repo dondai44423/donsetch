@@ -328,7 +328,8 @@ fn parse_bing(doc: &Html) -> Vec<Hit> {
     let fallback_link = static_sel!("a.tilk, a[data-h]");
     let any_link = static_sel!("a[href]");
     // Primary: .b_caption p; fallback: .b_lineclamp*, [data-text]
-    let cap = static_sel!(".b_caption p, .b_lineclamp2, .b_lineclamp3, .b_lineclamp4, p[data-text]");
+    let cap =
+        static_sel!(".b_caption p, .b_lineclamp2, .b_lineclamp3, .b_lineclamp4, p[data-text]");
     let h2 = static_sel!("h2");
     let mut hits = Vec::new();
     for (rank, li) in doc.select(items).enumerate() {

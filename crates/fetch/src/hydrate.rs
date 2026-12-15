@@ -752,34 +752,34 @@ pub fn materialize_inline_state(html: &str, page_url: &str) -> Option<InlineMate
 
     // 2. Scan `<script>` elements for JSON blocks and `window.<ident> = {...}` assignments.
     for script in doc.select(&SEL_SCRIPT) {
-            if script.value().attr("src").is_some() {
-                continue;
-            }
-            let ty = script
+        if script.value().attr("src").is_some() {
+            continue;
+        }
+        let ty = script
+            .value()
+            .attr("type")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if ty == "application/ld+json" || ty == "importmap" {
+            continue;
+        }
+        let raw: String = script.text().collect();
+        let trimmed = raw.trim();
+        if trimmed.len() < 120 || trimmed.len() > 8 * 1024 * 1024 {
+            continue;
+        }
+        if ty == "application/json" {
+            let label = script
                 .value()
-                .attr("type")
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
-            if ty == "application/ld+json" || ty == "importmap" {
-                continue;
+                .attr("id")
+                .unwrap_or("script[application/json]")
+                .to_string();
+            if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                candidates.push((label, val));
             }
-            let raw: String = script.text().collect();
-            let trimmed = raw.trim();
-            if trimmed.len() < 120 || trimmed.len() > 8 * 1024 * 1024 {
-                continue;
-            }
-            if ty == "application/json" {
-                let label = script
-                    .value()
-                    .attr("id")
-                    .unwrap_or("script[application/json]")
-                    .to_string();
-                if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-                    candidates.push((label, val));
-                }
-                continue;
-            }
+            continue;
+        }
         scan_global_json_assignments(trimmed, &mut candidates);
     }
 

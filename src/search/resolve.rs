@@ -1159,9 +1159,8 @@ fn find_item(page: &str, item: &str) -> Option<DocLink> {
         return None;
     }
     let doc = scraper::Html::parse_document(page);
-    static A_HREF: std::sync::LazyLock<scraper::Selector> = std::sync::LazyLock::new(|| {
-        scraper::Selector::parse("a[href]").expect("static selector")
-    });
+    static A_HREF: std::sync::LazyLock<scraper::Selector> =
+        std::sync::LazyLock::new(|| scraper::Selector::parse("a[href]").expect("static selector"));
     let mut by_href: Option<DocLink> = None;
     for el in doc.select(&A_HREF) {
         let Some(href) = el.value().attr("href") else {

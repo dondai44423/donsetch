@@ -2477,8 +2477,7 @@ fn find_yaml_child_block(
                     if !yaml_is_blank_or_comment(nl) {
                         let nl_ind = yaml_indent(nl);
                         let nl_t = nl.trim_start();
-                        let same_ind_seq =
-                            nl_ind == ind && (nl_t == "-" || nl_t.starts_with("- "));
+                        let same_ind_seq = nl_ind == ind && (nl_t == "-" || nl_t.starts_with("- "));
                         if nl_ind < ind || (nl_ind == ind && !same_ind_seq) {
                             break;
                         }
@@ -4674,7 +4673,9 @@ toolsets: [web]
         // Removing an item drops it cleanly while preserving siblings.
         let (removed, changed) = yaml_update_list(&added, "plugins", "enabled", "donsetch", false);
         assert!(changed);
-        assert!(!yaml_list_contains(&removed, "plugins", "enabled", "donsetch"));
+        assert!(!yaml_list_contains(
+            &removed, "plugins", "enabled", "donsetch"
+        ));
         assert!(yaml_list_contains(&removed, "plugins", "enabled", "google"));
         assert!(yaml_list_contains(&removed, "plugins", "enabled", "extra"));
     }
