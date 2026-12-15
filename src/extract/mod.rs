@@ -1205,6 +1205,11 @@ fn paginate(text: &str, offset: usize, max_chars: usize) -> (String, Option<usiz
     while !text.is_char_boundary(end) {
         end -= 1;
     }
+    // Guarantee forward progress when max_chars is smaller than the next
+    // multi-byte UTF-8 character; otherwise `next == Some(start)` loops forever.
+    if end == start && start < text.len() && max_chars > 0 {
+        end = ceil_char_boundary(text, start + 1);
+    }
     if end < text.len() {
         // Prefer a block boundary within the last quarter of the window.
         let window_start = ceil_char_boundary(text, start + (end - start) * 3 / 4);
@@ -1215,7 +1220,11 @@ fn paginate(text: &str, offset: usize, max_chars: usize) -> (String, Option<usiz
             end = cut;
         }
     }
-    let next = if end < text.len() { Some(end) } else { None };
+    let next = if end < text.len() && end > start {
+        Some(end)
+    } else {
+        None
+    };
     let mut slice = text[start..end].to_string();
     // In-content truncation marker: agents read content,
     // not metadata : the resume instruction must be IN
@@ -1314,4 +1323,32 @@ fn count_ascii_ci(hay: &str, needle: &str, max: usize) -> usize {
         }
     }
     count
+}
+
+#[cfg(test)]
+mod paginate_tests {
+    use super::paginate;
+
+    #[test]
+    fn paginate_advances_past_multibyte_char_when_budget_is_tiny() {
+        let text = "日本語テスト";
+        let mut offset = 0usize;
+        let mut collected = String::new();
+        for _ in 0..16 {
+            let (chunk, next) = paginate(text, offset, 2);
+            collected.push_str(&chunk);
+            match next {
+                Some(n) => {
+                    assert!(n > offset, "paginate must advance past {offset}, got {n}");
+                    offset = n;
+                }
+                None => break,
+            }
+        }
+        assert_eq!(collected, text);
+        // Zero budget terminates immediately without returning a looping offset.
+        let (empty, next) = paginate(text, 0, 0);
+        assert!(empty.is_empty());
+        assert_eq!(next, None);
+    }
 }

@@ -477,8 +477,14 @@ mod imp {
             if !r.status().is_success() {
                 return Err(format!("model download failed: HTTP {}", r.status()));
             }
-            let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
-            std::io::copy(&mut r, &mut f).map_err(|e| e.to_string())?;
+            {
+                let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+                if let Err(e) = std::io::copy(&mut r, &mut f) {
+                    drop(f);
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e.to_string());
+                }
+            }
             let sz = std::fs::metadata(&tmp).map(|m2| m2.len()).unwrap_or(0);
             if sz < m.min_bytes {
                 let _ = std::fs::remove_file(&tmp);

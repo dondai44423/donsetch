@@ -221,6 +221,7 @@ fn mono_font_name(name: &str) -> bool {
 /// direct `fonts[family]` index panicked (release panic=abort → a
 /// remote DoS on a fetched PDF). Bounds-check like the sibling
 /// `font_dingbat.get(family)` a few lines down already does.
+#[cfg(test)]
 fn font_is_mono(fonts: &[String], family: u16) -> bool {
     fonts
         .get(family as usize)
@@ -548,6 +549,7 @@ where
         let mut font_index: std::collections::HashMap<String, u16> =
             std::collections::HashMap::new();
         let mut font_dingbat: Vec<bool> = Vec::new();
+        let mut font_mono: Vec<bool> = Vec::new();
         let mut mbuf: Vec<u16> = Vec::with_capacity(512);
         raw.meta.title = get_meta(doc, "Title", &mut mbuf);
         raw.meta.author = get_meta(doc, "Author", &mut mbuf);
@@ -668,24 +670,25 @@ where
                             .iter()
                             .position(|&b| b == 0)
                             .unwrap_or(namebuf.len());
-                        let mut s = String::from_utf8_lossy(&namebuf[..nul]).into_owned();
+                        let raw_name = String::from_utf8_lossy(&namebuf[..nul]);
                         // Strip the six-letter subset prefix ("ABCDEF+Font").
-                        if let Some(p) = s.find('+')
-                            && p <= 8
-                        {
-                            s = s[p + 1..].to_string();
-                        }
-                        match font_index.get(&s) {
+                        let clean = match raw_name.find('+') {
+                            Some(p) if p <= 8 => &raw_name[p + 1..],
+                            _ => raw_name.as_ref(),
+                        };
+                        match font_index.get(clean) {
                             Some(&idx) => idx,
                             None => {
+                                let owned = clean.to_owned();
                                 let idx = if raw.fonts.len() < u16::MAX as usize {
-                                    font_dingbat.push(is_dingbat_family(&s));
-                                    raw.fonts.push(s.clone());
+                                    font_dingbat.push(is_dingbat_family(&owned));
+                                    font_mono.push(mono_font_name(&owned));
+                                    raw.fonts.push(owned.clone());
                                     (raw.fonts.len() - 1) as u16
                                 } else {
                                     0
                                 };
-                                font_index.insert(s, idx);
+                                font_index.insert(owned, idx);
                                 idx
                             }
                         }
@@ -703,7 +706,7 @@ where
                         size,
                         weight,
                         flags: flags as u32
-                            | if font_is_mono(&raw.fonts, family) {
+                            | if font_mono.get(family as usize).copied().unwrap_or(false) {
                                 DONSETCH_MONO_HINT
                             } else {
                                 0
@@ -746,6 +749,8 @@ where
             }
         }
 
+        // Form-fill environment references `doc`; exit it BEFORE closing `doc`.
+        drop(_form_guard);
         drop(guard);
         Ok((raw, pages_out))
     }

@@ -244,23 +244,10 @@ fn build_table(run: &[Line], fusion: Option<&FusionData>) -> Option<Block> {
     let mut table: Vec<Vec<String>> = Vec::with_capacity(bands.len());
     let mut straddle = 0usize;
     let mut total_words = 0usize;
-    for (bi, l_any) in bands.iter().enumerate() {
-        let band = l_any;
+    for (bi, band) in bands.iter().enumerate() {
         table.push(vec![String::new(); cuts.len() + 1]);
-        for l in run {
-            // For band-rows: line belongs to band by center. For text-rows:
-            // one line == one band by construction.
-            let in_band = if rule_grid {
-                let cy = (l.y0 + l.y1) * 0.5;
-                cy >= band.0 && cy < band.1
-            } else {
-                let y = bands[bi];
-                (y.0 - l.y0).abs() < 0.1 && (y.1 - l.y1).abs() < 0.1
-            };
-            if !in_band {
-                continue;
-            }
-            let acuts = &active_cuts[bi];
+        let acuts = &active_cuts[bi];
+        let mut push_line = |l: &Line| {
             for w in &l.words {
                 total_words += 1;
                 let col = word_col(w, acuts);
@@ -273,6 +260,18 @@ fn build_table(run: &[Line], fusion: Option<&FusionData>) -> Option<Block> {
                 }
                 table[bi][col].push_str(&w.text);
             }
+        };
+        if rule_grid {
+            // For band-rows: line belongs to band by center.
+            for l in run {
+                let cy = (l.y0 + l.y1) * 0.5;
+                if cy >= band.0 && cy < band.1 {
+                    push_line(l);
+                }
+            }
+        } else {
+            // For text-rows: one line == one band by construction.
+            push_line(&run[bi]);
         }
     }
 

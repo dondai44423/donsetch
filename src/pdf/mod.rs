@@ -135,6 +135,8 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
     let mut raw_chars_total = 0usize;
     let mut all_widgets: Vec<(usize, forms::FormWidget)> = Vec::new();
     let mut rotated_pages = 0usize;
+    let mut page_rotations: std::collections::HashMap<usize, f32> =
+        std::collections::HashMap::new();
     let (raw, ()) = match engine::load_document(bytes, &opts, |input| {
         let engine::PageInput {
             chars,
@@ -148,8 +150,9 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
         // Orientation canonicalization: one pipeline for every frame.
         let mut chars = chars;
         let rot = rotate::canonicalize(&mut chars);
-        if rot.is_some() {
+        if let Some(q) = rot {
             rotated_pages += 1;
+            page_rotations.insert(chars.index, q);
         }
         let bitmap = match (rot, bitmap) {
             (Some(q), Some(b)) => {
@@ -320,8 +323,33 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
                             break;
                         }
                     };
-                    let Some(bmp) = &pixels else {
+                    let Some(raw_bmp) = pixels else {
                         continue;
+                    };
+                    // Match Pass 1 orientation so OCR reads upright text and
+                    // maps coordinates onto the canonicalized page frame.
+                    let bmp = if let Some(&q) = page_rotations.get(pi) {
+                        let quarters = (q / 90.0).round() as i32;
+                        let (w, h, buf) = rotate::rotate_bitmap_quarters(
+                            raw_bmp.w,
+                            raw_bmp.h,
+                            &raw_bmp.buf,
+                            quarters,
+                        );
+                        let (pw, ph) = if quarters.rem_euclid(2) == 1 {
+                            (raw_bmp.page_h_pt, raw_bmp.page_w_pt)
+                        } else {
+                            (raw_bmp.page_w_pt, raw_bmp.page_h_pt)
+                        };
+                        pixels::PageBitmap {
+                            w,
+                            h,
+                            buf,
+                            page_w_pt: pw,
+                            page_h_pt: ph,
+                        }
+                    } else {
+                        raw_bmp
                     };
                     // `pi` is a document page index, but `pages` holds only
                     // the pages that loaded: after a page PDFium could not
@@ -331,7 +359,7 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
                     };
                     let t0 = std::time::Instant::now();
                     let hint = decided_hint.unwrap_or(script_hint);
-                    match ocr::ocr_page(bmp, hint) {
+                    match ocr::ocr_page(&bmp, hint) {
                         Ok((olines, kind)) if !olines.is_empty() => {
                             // First page of a cascaded doc locks the winner.
                             if decided_hint.is_none() {
@@ -351,7 +379,7 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
                             ocr_conf_sum += conf;
                             ocr_conf_pages += 1;
                             ocr_page_conf.insert(*pi, conf);
-                            let (pw, ph) = (pages[at].width, pages[at].height);
+                            let (pw, ph) = (bmp.page_w_pt, bmp.page_h_pt);
                             let pc = ocr::lines_to_chars(&olines, *pi, pw, ph);
                             let mut pl = layout::assemble(pc);
                             pl.fusion = pages[at].fusion.clone();

@@ -86,8 +86,14 @@ impl FormWidget {
     fn display_name(&self) -> String {
         let last = self.name.rsplit('.').next().unwrap_or(&self.name);
         let trimmed = last
-            .trim_end_matches(|ch: char| ch.is_ascii_digit())
-            .trim_end_matches('[');
+            .strip_suffix(']')
+            .and_then(|s| {
+                let before_digits = s.trim_end_matches(|ch: char| ch.is_ascii_digit());
+                (before_digits.len() < s.len())
+                    .then(|| before_digits.strip_suffix('['))
+                    .flatten()
+            })
+            .unwrap_or(last);
         if trimmed.is_empty() {
             self.name.clone()
         } else {
@@ -214,4 +220,37 @@ pub(crate) unsafe fn collect_widgets(handle: FpdfFormhandle, page: FpdfPage) -> 
         unsafe { FPDFPage_CloseAnnot(annot) };
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn widget(name: &str) -> FormWidget {
+        FormWidget {
+            left: 0.0,
+            top: 0.0,
+            right: 100.0,
+            bottom: 20.0,
+            kind: WidgetKind::TextField,
+            name: name.to_string(),
+            value: String::new(),
+            export_value: String::new(),
+            read_only: false,
+            required: false,
+        }
+    }
+
+    #[test]
+    fn display_name_strips_array_index_suffix_and_preserves_plain_names() {
+        assert_eq!(
+            widget("topmostSubform[0].Page1[0].FirstName[0]").display_name(),
+            "FirstName"
+        );
+        assert_eq!(widget("Line12[42]").display_name(), "Line12");
+        // Negative: non-numeric bracket or trailing digits without brackets stay intact.
+        assert_eq!(widget("Field2").display_name(), "Field2");
+        assert_eq!(widget("Item[abc]").display_name(), "Item[abc]");
+        assert_eq!(widget("Item[]").display_name(), "Item[]");
+    }
 }
