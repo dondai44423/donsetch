@@ -47,18 +47,24 @@ pub fn extract(html: &str, url: &str, opts: &ExtractOptions) -> Option<Extracted
         return None;
     }
 
+    static Q_SEL: std::sync::LazyLock<Selector> =
+        std::sync::LazyLock::new(|| Selector::parse("div.question, #question").expect("static"));
+    static TITLE_SEL: std::sync::LazyLock<Selector> =
+        std::sync::LazyLock::new(|| Selector::parse("a.question-hyperlink").expect("static"));
+    static ANS_SEL: std::sync::LazyLock<Selector> =
+        std::sync::LazyLock::new(|| Selector::parse("div.answer").expect("static"));
+
     let doc = Html::parse_document(html);
-    let q_sel = Selector::parse("div.question, #question").ok()?;
-    let question = doc.select(&q_sel).next()?;
+    let question = doc.select(&Q_SEL).next()?;
 
     let title = doc
-        .select(&Selector::parse("a.question-hyperlink").ok()?)
+        .select(&TITLE_SEL)
         .next()
         .map(text_of)
         .filter(|t| !t.is_empty())?;
 
     let mut md = format!("# {title}\n");
-    if let Some((score, body, author, date)) = post_parts(&question) {
+    if let Some((score, body, author, date)) = post_parts(&question, url) {
         let who = if author.is_empty() {
             "anon".to_string()
         } else {
@@ -69,14 +75,13 @@ pub fn extract(html: &str, url: &str, opts: &ExtractOptions) -> Option<Extracted
         md.push_str("\n\n");
     }
 
-    let ans_sel = Selector::parse("div.answer").ok()?;
-    let mut answers = doc.select(&ans_sel).collect::<Vec<_>>();
+    let mut answers = doc.select(&ANS_SEL).collect::<Vec<_>>();
     // Highest score first (SE renders them sorted already, but be
     // honest about it rather than trusting DOM order).
     answers.sort_by_key(|a| -score_of(a));
     let mut n = 0;
     for ans in answers.iter().take(MAX_ANSWERS) {
-        let Some((score, body, author, date)) = post_parts(ans) else {
+        let Some((score, body, author, date)) = post_parts(ans, url) else {
             continue;
         };
         let accepted = ans.value().classes().any(|c| c == "accepted-answer");
@@ -330,12 +335,15 @@ fn text_of(el: ElementRef) -> String {
 }
 
 fn score_of(post: &ElementRef) -> i64 {
+    static VOTE_SEL: std::sync::LazyLock<Selector> = std::sync::LazyLock::new(|| {
+        Selector::parse("div.js-vote-count, span.vote-count-post").expect("static")
+    });
     if let Some(s) = post.value().attr("data-score")
         && let Ok(n) = s.parse()
     {
         return n;
     }
-    post.select(&Selector::parse("div.js-vote-count, span.vote-count-post").unwrap())
+    post.select(&VOTE_SEL)
         .next()
         .map(|s| text_of(s))
         .and_then(|t| t.replace(",", "").parse().ok())
@@ -343,34 +351,39 @@ fn score_of(post: &ElementRef) -> i64 {
 }
 
 /// (score, body-md, author, date) for a question or answer post.
-fn post_parts(post: &ElementRef) -> Option<(i64, String, String, String)> {
+fn post_parts(post: &ElementRef, base_url: &str) -> Option<(i64, String, String, String)> {
+    static BODY_SEL: std::sync::LazyLock<Selector> =
+        std::sync::LazyLock::new(|| Selector::parse("div.js-post-body, div.post-text").expect("static"));
+    static OWNER_SEL: std::sync::LazyLock<Selector> =
+        std::sync::LazyLock::new(|| Selector::parse(".post-signature.owner").expect("static"));
+    static AUTHOR_SEL: std::sync::LazyLock<Selector> =
+        std::sync::LazyLock::new(|| Selector::parse(".user-details a").expect("static"));
+    static DATE_SEL: std::sync::LazyLock<Selector> = std::sync::LazyLock::new(|| {
+        Selector::parse("span[title], span.relativetime").expect("static")
+    });
+    static TIME_SEL: std::sync::LazyLock<Selector> = std::sync::LazyLock::new(|| {
+        Selector::parse("time[itemprop='dateCreated']").expect("static")
+    });
+
     let score = score_of(post);
-    let body_sel = Selector::parse("div.js-post-body, div.post-text").ok()?;
-    let body = post.select(&body_sel).next()?;
+    let body = post.select(&BODY_SEL).next()?;
     let opts = ExtractOptions {
         include_links: true, // links to fiddles/docs are content here
         ..ExtractOptions::default()
     };
-    let md = crate::extract::inline::markdown(body, "https://stackoverflow.com", &opts).0;
+    let md = crate::extract::inline::markdown(body, base_url, &opts).0;
     // The OWNER signature is the asker/answerer; edited-by blocks
     // and "modified" stamps would otherwise win as first matches.
-    let owner_sel = Selector::parse(".post-signature.owner").unwrap();
-    let owner = post.select(&owner_sel).next();
+    let owner = post.select(&OWNER_SEL).next();
     let author = owner
-        .and_then(|o| {
-            o.select(&Selector::parse(".user-details a").unwrap())
-                .next()
-        })
+        .and_then(|o| o.select(&AUTHOR_SEL).next())
         .map(text_of)
         .filter(|a| !a.is_empty())
         .unwrap_or_default();
     // "asked <span title='2014-04-25 12:45:54Z' class='relativetime'>"
     // : the title attr is ISO; fall back to visible text.
     let date = owner
-        .and_then(|o| {
-            o.select(&Selector::parse("span[title], span.relativetime").unwrap())
-                .next()
-        })
+        .and_then(|o| o.select(&DATE_SEL).next())
         .map(|t| match t.value().attr("title") {
             Some(ts) if ts.starts_with(|c: char| c.is_ascii_digit()) => {
                 ts.chars().take(10).collect::<String>()
@@ -378,7 +391,7 @@ fn post_parts(post: &ElementRef) -> Option<(i64, String, String, String)> {
             _ => text_of(t),
         })
         .or_else(|| {
-            post.select(&Selector::parse("time[itemprop='dateCreated']").unwrap())
+            post.select(&TIME_SEL)
                 .next()
                 .and_then(|t| t.value().attr("datetime").map(String::from))
                 .map(|dt| dt.chars().take(10).collect())

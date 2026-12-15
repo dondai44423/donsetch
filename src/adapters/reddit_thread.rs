@@ -1029,8 +1029,9 @@ fn extract_continue_children(slice: &str, existing_ids: &HashSet<String>) -> Str
     // Extract everything inside the root `<shreddit-comment>...</shreddit-comment>`
     // starting from its first nested `<shreddit-comment`.
     let inner_start = first_start + open_end_rel + 1;
-    let end = find_matching_close(slice, first_start, "shreddit-comment").unwrap_or(slice.len());
-    let inner = &slice[inner_start..end];
+    let end =
+        find_matching_close_from(slice, inner_start, "shreddit-comment", 1).unwrap_or(slice.len());
+    let inner = &slice[inner_start..end.max(inner_start)];
     if let Some(child_rel) = find_tag_start_ci(inner, "<shreddit-comment") {
         inner[child_rel..].to_string()
     } else {
@@ -1322,11 +1323,16 @@ fn find_tag_start_ci(haystack: &str, needle_lower: &str) -> Option<usize> {
     None
 }
 
-fn find_matching_close(html: &str, open_pos: usize, tag_name: &str) -> Option<usize> {
+fn find_matching_close_from(
+    html: &str,
+    start_pos: usize,
+    tag_name: &str,
+    initial_depth: usize,
+) -> Option<usize> {
     let open_pat = format!("<{tag_name}");
     let close_pat = format!("</{tag_name}");
-    let mut depth = 0usize;
-    let mut cursor = open_pos;
+    let mut depth = initial_depth;
+    let mut cursor = start_pos;
     while cursor < html.len() {
         let next_open = find_tag_start_ci(&html[cursor..], &open_pat).map(|r| cursor + r);
         let next_close = find_tag_start_ci(&html[cursor..], &close_pat).map(|r| cursor + r);

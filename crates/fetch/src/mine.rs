@@ -241,7 +241,7 @@ impl MinedContract {
                 continue;
             }
             let title = plain(
-                self.string_at(&Value::Object(object.clone()), &self.title_field)
+                self.string_at(element, &self.title_field)
                     .unwrap_or_default()
                     .trim(),
             );
@@ -251,12 +251,12 @@ impl MinedContract {
             let url = self
                 .url_field
                 .as_ref()
-                .and_then(|field| self.string_at(&Value::Object(object.clone()), field))
+                .and_then(|field| self.string_at(element, field))
                 .and_then(|raw| resolve_url(&raw, request_url))
                 .filter(|url| items.iter().all(|item| item.url.as_deref() != Some(url)));
             let mut detail: Vec<String> = Vec::new();
             for field in &self.detail_fields {
-                if let Some(value) = self.string_at(&Value::Object(object.clone()), field) {
+                if let Some(value) = self.string_at(element, field) {
                     let value = plain(value.trim());
                     if !value.is_empty() && value != title {
                         detail.push(value.chars().take(160).collect());
@@ -597,9 +597,10 @@ fn template(document_url: &str, entry: &TranscriptEntry) -> Option<Templated> {
         };
         if candidate && component_substitutes(entry, document_url, body_text.as_deref(), segment) {
             path_shape.push("*".into());
-            if !values.contains(segment) {
-                values.push(segment.clone());
-            }
+            // Keep `values` 1-to-1 positional with `*` wildcards in `shape` so
+            // `MinedContract::fill` maps `{{n}}` indices identically even when
+            // two URL components share the same string value.
+            values.push(segment.clone());
         } else {
             path_shape.push(segment.clone());
         }
@@ -610,9 +611,7 @@ fn template(document_url: &str, entry: &TranscriptEntry) -> Option<Templated> {
             && component_substitutes(entry, document_url, body_text.as_deref(), value)
         {
             query_shape.push((key.clone(), "*".into()));
-            if !values.contains(value) {
-                values.push(value.clone());
-            }
+            values.push(value.clone());
         } else {
             query_shape.push((key.clone(), value.clone()));
         }

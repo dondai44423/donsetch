@@ -1144,10 +1144,18 @@ pub(crate) fn cookie_prefix_valid_parts(
     domain: Option<&str>,
     path: Option<&str>,
 ) -> bool {
-    if name.len() >= 9 && name[..9].eq_ignore_ascii_case("__secure-") && !secure {
+    let bytes = name.as_bytes();
+    if bytes
+        .get(..9)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"__secure-"))
+        && !secure
+    {
         return false;
     }
-    if name.len() >= 7 && name[..7].eq_ignore_ascii_case("__host-") {
+    if bytes
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"__host-"))
+    {
         let has_domain = domain.map(str::trim).is_some_and(|s| !s.is_empty());
         if !secure || has_domain || path != Some("/") {
             return false;
@@ -2378,5 +2386,15 @@ mod tests {
             hdr.contains("sid=sub-shared"),
             "unrelated domain cookie must be preserved: {hdr}"
         );
+    }
+
+    #[test]
+    fn cookie_prefix_check_does_not_panic_on_multibyte_utf8_names() {
+        assert!(cookie_prefix_valid_parts("日本語クッキー名", false, None, Some("/")));
+        assert!(cookie_prefix_valid_parts("abcdef日本語", false, None, Some("/")));
+        assert!(!cookie_prefix_valid_parts("__Secure-tok", false, None, Some("/")));
+        assert!(cookie_prefix_valid_parts("__Secure-tok", true, None, Some("/")));
+        assert!(!cookie_prefix_valid_parts("__Host-tok", true, Some("example.com"), Some("/")));
+        assert!(cookie_prefix_valid_parts("__Host-tok", true, None, Some("/")));
     }
 }

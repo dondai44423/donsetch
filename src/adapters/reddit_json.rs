@@ -260,7 +260,9 @@ fn render_comment(node: &Value, depth: usize, md: &mut String, rendered: &mut us
         }
         _ => return,
     }
-    let d = node.get("data").cloned().unwrap_or_default();
+    let Some(d) = node.get("data") else {
+        return;
+    };
     let author = d
         .get("author")
         .and_then(Value::as_str)

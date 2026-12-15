@@ -394,6 +394,37 @@ async fn is_confined_artifact(path: &std::path::Path, lane_root: &std::path::Pat
     canon_path.starts_with(&canon_root)
 }
 
+/// Locate Bladebro's `see (<digits> chars)` section header (either bare at line
+/// start or after `step <n>: `) so ordinary page prose containing `"see (Figure 1)"`
+/// or `"see (below)"` never hijacks `read_chars` or the pre/post-see boundary.
+fn find_see_header(body: &str) -> Option<usize> {
+    let mut best = None;
+    let mut offset = 0usize;
+    for line in body.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        let lead = line.len() - trimmed.len();
+        let after_step = if let Some(rest) = trimmed.strip_prefix("step ")
+            && let Some((num, tail)) = rest.split_once(": ")
+            && !num.is_empty()
+            && num.bytes().all(|b| b.is_ascii_digit())
+        {
+            Some((lead + "step ".len() + num.len() + ": ".len(), tail))
+        } else {
+            Some((lead, trimmed))
+        };
+        if let Some((col, candidate)) = after_step
+            && let Some(rest) = candidate.strip_prefix("see (")
+            && let Some((count, _)) = rest.split_once(" chars)")
+            && !count.trim().is_empty()
+            && count.trim().bytes().all(|b| b.is_ascii_digit())
+        {
+            best = Some(offset + col);
+        }
+        offset += line.len();
+    }
+    best
+}
+
 async fn read_scoped(text: &str, lane_root: Option<&std::path::Path>) -> Result<Rendered, String> {
     let envelope: Value = serde_json::from_str(text)
         .map_err(|error| format!("bladebro answered something that is not JSON: {error}"))?;
@@ -409,7 +440,7 @@ async fn read_scoped(text: &str, lane_root: Option<&std::path::Path>) -> Result<
 
     // Separate pre-wait (`navigate`) from post-wait (`see`) output so a step-1
     // challenge warning that CLEARED during `wait` never poisons a good render.
-    let see_start = body.rfind("see (");
+    let see_start = find_see_header(body);
     let (pre_see, post_see) = match see_start {
         Some(pos) => (&body[..pos], &body[pos..]),
         None => (body, ""),
@@ -1395,5 +1426,24 @@ mod tests {
             cookie_step_cookies(&spoofed, 4).is_none(),
             "page text before eval must not spoof optional cookie step"
         );
+    }
+
+    #[test]
+    fn see_header_ignores_prose_containing_see_paren() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let text = serde_json::json!({
+                "text": "step 1: navigated → https://docs.example/guide\n\
+                         step 2: see (420 chars):\n\
+                         For details, see (Figure 1) and see (below).\n\
+                         step 3: js → result: \"<html><body>guide</body></html>\""
+            })
+            .to_string();
+            let rendered = read_scoped(&text, None).await.expect("parse ok");
+            assert_eq!(
+                rendered.read_chars, 420,
+                "prose 'see (Figure 1)' must not zero out read_chars"
+            );
+        });
     }
 }

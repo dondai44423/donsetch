@@ -395,17 +395,20 @@ impl Tier2 {
         }
 
         // Reject an obvious mid-render tab mismatch before deciding whether to
-        // reload, so we never reload another process's page.
-        if let Err(mismatch) = render::verify_render_ownership(
+        // reload, so we never reload another process's page. When a CDP sensor
+        // is active, defer rejection to the post-`sensor.finish()` ownership
+        // check below (which has real CDP `nav_events` to prove legitimate
+        // JS/meta-refresh cross-site redirects), but still suppress Pass-2 reload.
+        let pre_ownership_ok = render::verify_render_ownership(
             url,
             rendered.nav_url.as_deref(),
             rendered.final_url.as_deref(),
             &[],
-        ) {
+        );
+        if sensor.is_none()
+            && let Err(mismatch) = pre_ownership_ok
+        {
             self.pool.set_last_url(lease.id(), None);
-            if let Some(sensor) = sensor {
-                let _ = sensor.finish(Vec::new(), true).await;
-            }
             return Err(mismatch);
         }
 
@@ -416,7 +419,8 @@ impl Tier2 {
         let elapsed_after_p1 = started.elapsed();
         let post_pass1_left = budget.saturating_sub(elapsed_after_p1);
         let retry_elapsed_ceiling = Duration::from_secs(if cold { 20 } else { 16 });
-        let wants_reload = render::should_reload_challenge_with_hint(&rendered, url, hint);
+        let wants_reload = pre_ownership_ok.is_ok()
+            && render::should_reload_challenge_with_hint(&rendered, url, hint);
         btrace!(
             "render: pass 1 done in {pass1_ms}ms, read_chars {}, walled {:?}, wants reload {wants_reload}, left {}ms",
             rendered.read_chars,

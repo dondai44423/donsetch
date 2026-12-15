@@ -392,6 +392,23 @@ pub fn confirmed(
             entry.etag = Some(tag);
         }
     }
+    if updated.iter().any(|name| name == "last-modified") {
+        let date = entry
+            .headers
+            .iter()
+            .find(|(name, _)| name == "date")
+            .and_then(|(_, value)| http_date(value.trim()))
+            .unwrap_or(now);
+        entry.last_modified = entry
+            .headers
+            .iter()
+            .find(|(name, _)| name == "last-modified")
+            .map(|(_, value)| value.trim().to_string())
+            .filter(|value| http_date(value).is_some_and(|at| date - at >= WEAK_DATE_SECS));
+    }
+    entry.vary_cookie = policy
+        .vary_cookie
+        .then(|| hash(cookie.unwrap_or_default().as_bytes()));
     entry.confirmed_unix = now;
     entry.fresh_until_unix = if policy.store && policy.fresh_secs > 0 {
         now + policy.fresh_secs
@@ -400,6 +417,12 @@ pub fn confirmed(
     };
     entry.revalidations += 1;
     entry
+}
+
+/// True when the response headers permit keeping the entry in the private cache
+/// (i.e. neither `Cache-Control: no-store` nor `Vary: *`).
+pub fn is_storable(headers: &[(String, String)], now: i64) -> bool {
+    policy(headers, now).store
 }
 
 /// Does a 304 select `entry` (RFC 9111 §4.3.4)? A strong validator in the 304
@@ -571,9 +594,19 @@ impl PageCache {
         }
         let total = {
             let mut bytes = lock(&self.disk_bytes);
-            let current = bytes.get_or_insert_with(|| directory_bytes(dir));
-            *current = current.saturating_sub(previous) + encoded.len() as u64;
-            *current
+            match bytes.as_mut() {
+                Some(current) => {
+                    *current = current.saturating_sub(previous) + encoded.len() as u64;
+                    *current
+                }
+                None => {
+                    // `write_replacing` already landed the new file, so scanning
+                    // the directory now already accounts for `encoded.len() - previous`.
+                    let measured = directory_bytes(dir);
+                    *bytes = Some(measured);
+                    measured
+                }
+            }
         };
         if total > TOTAL_MAX as u64 {
             self.evict(dir);
@@ -622,8 +655,12 @@ impl PageCache {
             .flatten()
             .flatten()
             .filter_map(|file| {
+                let path = file.path();
+                if path.extension().is_none_or(|ext| ext != "page") {
+                    return None;
+                }
                 let meta = file.metadata().ok()?;
-                Some((meta.modified().ok()?, meta.len(), file.path()))
+                Some((meta.modified().ok()?, meta.len(), path))
             })
             .collect();
         files.sort();
@@ -652,6 +689,7 @@ fn directory_bytes(dir: &PathBuf) -> u64 {
         .into_iter()
         .flatten()
         .flatten()
+        .filter(|file| file.path().extension().is_some_and(|ext| ext == "page"))
         .filter_map(|file| file.metadata().ok())
         .map(|meta| meta.len())
         .sum()

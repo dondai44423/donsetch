@@ -718,24 +718,32 @@ pub struct InlineMaterialized {
 /// when an unhydrated shell already carries its full payload in HTML (e.g., Ashby's
 /// `window.__appData`, Inertia `data-page`, custom `window.__INITIAL_DATA__`).
 pub fn materialize_inline_state(html: &str, page_url: &str) -> Option<InlineMaterialized> {
+    static SEL_TITLE: std::sync::LazyLock<Selector> =
+        std::sync::LazyLock::new(|| Selector::parse("title").expect("title selector"));
+    static SEL_DATA_PAGE: std::sync::LazyLock<Selector> =
+        std::sync::LazyLock::new(|| Selector::parse("[data-page]").expect("data-page selector"));
+    static SEL_DATA_PROPS: std::sync::LazyLock<Selector> =
+        std::sync::LazyLock::new(|| Selector::parse("[data-props]").expect("data-props selector"));
+
     let doc = Html::parse_document(html);
-    let page_title = Selector::parse("title")
-        .ok()
-        .and_then(|s| doc.select(&s).next())
+    let page_title = doc
+        .select(&SEL_TITLE)
+        .next()
         .map(|n| n.text().collect::<String>().trim().to_string())
         .unwrap_or_default();
 
     let mut candidates: Vec<(String, Value)> = Vec::new();
 
     // 1. Check `data-page` (Inertia.js) and `data-props` attributes on mount elements.
-    for attr_name in ["data-page", "data-props"] {
-        if let Ok(sel) = Selector::parse(&format!("[{attr_name}]")) {
-            for el in doc.select(&sel) {
-                if let Some(raw) = el.value().attr(attr_name) {
-                    if raw.len() >= 120 && raw.len() <= 8 * 1024 * 1024 {
-                        if let Ok(val) = serde_json::from_str::<Value>(raw) {
-                            candidates.push((attr_name.to_string(), val));
-                        }
+    for (attr_name, sel) in [
+        ("data-page", &*SEL_DATA_PAGE),
+        ("data-props", &*SEL_DATA_PROPS),
+    ] {
+        for el in doc.select(sel) {
+            if let Some(raw) = el.value().attr(attr_name) {
+                if raw.len() >= 120 && raw.len() <= 8 * 1024 * 1024 {
+                    if let Ok(val) = serde_json::from_str::<Value>(raw) {
+                        candidates.push((attr_name.to_string(), val));
                     }
                 }
             }
@@ -743,8 +751,7 @@ pub fn materialize_inline_state(html: &str, page_url: &str) -> Option<InlineMate
     }
 
     // 2. Scan `<script>` elements for JSON blocks and `window.<ident> = {...}` assignments.
-    if let Ok(script_sel) = Selector::parse("script") {
-        for script in doc.select(&script_sel) {
+    for script in doc.select(&SEL_SCRIPT) {
             if script.value().attr("src").is_some() {
                 continue;
             }
@@ -773,8 +780,7 @@ pub fn materialize_inline_state(html: &str, page_url: &str) -> Option<InlineMate
                 }
                 continue;
             }
-            scan_global_json_assignments(trimmed, &mut candidates);
-        }
+        scan_global_json_assignments(trimmed, &mut candidates);
     }
 
     let mut best: Option<(usize, InlineMaterialized)> = None;
@@ -798,13 +804,14 @@ pub fn materialize_inline_state(html: &str, page_url: &str) -> Option<InlineMate
 /// (a period followed by a space) or quoted text is prose; a key/value table of
 /// ids and counters is not.
 fn inline_document_has_substance(html: &str) -> bool {
+    static SEL_LI: std::sync::LazyLock<Selector> =
+        std::sync::LazyLock::new(|| Selector::parse("li").expect("li selector"));
+    static SEL_P: std::sync::LazyLock<Selector> =
+        std::sync::LazyLock::new(|| Selector::parse("p").expect("p selector"));
+    static SEL_TABLE: std::sync::LazyLock<Selector> =
+        std::sync::LazyLock::new(|| Selector::parse("table").expect("table selector"));
+
     let document = Html::parse_document(html);
-    let count = |selector: &str| {
-        Selector::parse(selector)
-            .ok()
-            .map(|selector| document.select(&selector).count())
-            .unwrap_or(0)
-    };
     let text = document
         .root_element()
         .text()
@@ -815,10 +822,10 @@ fn inline_document_has_substance(html: &str) -> bool {
     // A list or a paragraph is a page even when it is short (a few job rows).
     // Without either, a metrics blob materializes as tables of ids and
     // counters: two or more tables and no prose is not the document.
-    if count("li") + count("p") > 0 {
+    if document.select(&SEL_LI).count() + document.select(&SEL_P).count() > 0 {
         return text.chars().count() >= 60;
     }
-    text.chars().count() >= 200 && count("table") < 2
+    text.chars().count() >= 200 && document.select(&SEL_TABLE).count() < 2
 }
 
 /// Scan inline JS for `window.X = {...}`, `globalThis.X = {...}`, `self.X = {...}`,

@@ -200,7 +200,12 @@ impl Sensor {
                     None => {
                         tokio::select! {
                             frame = ws.next() => (frame, None),
-                            res = &mut stopped => (None, Some(res.unwrap_or_default())),
+                            res = &mut stopped => match res {
+                                Ok(msg) => (None, Some(msg)),
+                                // Caller dropped `Sensor` without `finish()` (early error):
+                                // exit immediately without issuing CDP commands or draining.
+                                Err(_) => break,
+                            },
                         }
                     }
                     Some(until) => {

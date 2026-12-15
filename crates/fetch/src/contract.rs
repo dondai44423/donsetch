@@ -127,18 +127,18 @@ pub fn refusal_page(body: &str) -> Option<&'static str> {
         return None;
     }
     let document = Html::parse_document(&strip_noise(body));
-    let text = normalize(&document.root_element().text().collect::<Vec<_>>().join(" "));
+    let text = normalize_iter(document.root_element().text());
     if text.chars().count() > HUMAN_ASK_TEXT_MAX {
         return None;
     }
-    let first = |selector: &str| {
+    let first = |selector: &Selector| {
         document
-            .select(&Selector::parse(selector).expect("static selector"))
+            .select(selector)
             .next()
             .map(|node| node.text().collect::<String>())
             .unwrap_or_default()
     };
-    refusal_title(&first("title"), &first("h1"))
+    refusal_title(&first(&SEL_TITLE), &first(&SEL_H1))
 }
 
 /// Titles of a page an origin serves *instead of* the document: a script
@@ -475,7 +475,8 @@ pub fn verify(body: &str, final_url: &str, contract: &Contract) -> Content {
         .unwrap_or_default()
         .trim()
         .to_string();
-    let text = normalize(&document.root_element().text().collect::<Vec<_>>().join(" "));
+    let text = normalize_iter(document.root_element().text());
+    let text_chars = text.chars().count();
     let mut failures = Vec::new();
 
     if let Some(expected) = &contract.title_contains {
@@ -492,8 +493,8 @@ pub fn verify(body: &str, final_url: &str, contract: &Contract) -> Content {
         }
     }
     if let Some(minimum) = contract.min_text_chars {
-        if text.chars().count() < minimum {
-            failures.push(format!("text {} < {minimum}", text.chars().count()));
+        if text_chars < minimum {
+            failures.push(format!("text {text_chars} < {minimum}"));
         }
     }
     if let Some(minimum) = contract.min_content_chars {
@@ -505,7 +506,7 @@ pub fn verify(body: &str, final_url: &str, contract: &Contract) -> Content {
             failures.push(format!("content text {content} < {minimum}"));
         }
     }
-    if contract.refuse_human_asks && text.chars().count() <= HUMAN_ASK_TEXT_MAX {
+    if contract.refuse_human_asks && text_chars <= HUMAN_ASK_TEXT_MAX {
         let seen = fold_quotes(&format!("{title} {text}").to_lowercase());
         if let Some(phrase) = crate::classify::ASKS_HUMAN
             .iter()
@@ -538,7 +539,7 @@ pub fn verify(body: &str, final_url: &str, contract: &Contract) -> Content {
     // unavailable"): an outage served as a 200 is not the content the caller
     // asked for, and a scripted application that renders it has not succeeded.
     // Short pages only: an article may quote the sentence.
-    if text.chars().count() <= HUMAN_ASK_TEXT_MAX {
+    if text_chars <= HUMAN_ASK_TEXT_MAX {
         let folded = fold_quotes(&text.to_lowercase());
         if let Some(phrase) = OUTAGE_PHRASES
             .iter()
@@ -590,50 +591,99 @@ pub fn verify(body: &str, final_url: &str, contract: &Contract) -> Content {
     Content {
         passed: failures.is_empty() && !text.is_empty(),
         title,
-        text_chars: text.chars().count(),
+        text_chars,
         failures,
     }
 }
 
-/// Remove subtrees whose text is not content, and comments.
-pub(crate) fn strip_noise(body: &str) -> String {
-    let mut out = String::with_capacity(body.len());
-    let lower = body.to_ascii_lowercase();
-    let mut index = 0;
-    while index < body.len() {
-        let rest = &lower[index..];
-        let skip = ["<script", "<style", "<noscript", "<template", "<!--"]
+fn find_ascii_ci(hay: &[u8], needle_lower: &[u8]) -> Option<usize> {
+    let first = needle_lower[0];
+    let first_upper = first.to_ascii_uppercase();
+    let mut pos = 0;
+    while pos + needle_lower.len() <= hay.len() {
+        let rel = hay[pos..]
             .iter()
-            .find_map(|open| {
-                rest.strip_prefix(open).map(|_| {
-                    let close = match *open {
-                        "<!--" => "-->",
-                        "<script" => "</script>",
-                        "<style" => "</style>",
-                        "<noscript" => "</noscript>",
-                        _ => "</template>",
-                    };
-                    let end = rest.find(close).map(|at| index + at + close.len());
-                    (index + open.len(), end)
-                })
-            });
-        match skip {
-            Some((_, Some(end))) => {
+            .position(|&b| b == first || b == first_upper)?;
+        let at = pos + rel;
+        if at + needle_lower.len() > hay.len() {
+            return None;
+        }
+        if hay[at..at + needle_lower.len()].eq_ignore_ascii_case(needle_lower) {
+            return Some(at);
+        }
+        pos = at + 1;
+    }
+    None
+}
+
+/// Remove subtrees whose text is not content, and comments.
+/// Scans directly for ASCII `<` boundaries in slices instead of lowercasing the
+/// entire HTML body and stepping character-by-character.
+pub(crate) fn strip_noise(body: &str) -> String {
+    const TAGS: [(&[u8], &[u8]); 5] = [
+        (b"<script", b"</script>"),
+        (b"<style", b"</style>"),
+        (b"<noscript", b"</noscript>"),
+        (b"<template", b"</template>"),
+        (b"<!--", b"-->"),
+    ];
+    let bytes = body.as_bytes();
+    let mut out = String::with_capacity(body.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let Some(rel) = bytes[index..].iter().position(|&b| b == b'<') else {
+            out.push_str(&body[index..]);
+            break;
+        };
+        let lt = index + rel;
+        if lt > index {
+            out.push_str(&body[index..lt]);
+        }
+        let rest = &bytes[lt..];
+        let matched = TAGS.iter().find(|(open, _)| {
+            rest.len() >= open.len() && rest[..open.len()].eq_ignore_ascii_case(open)
+        });
+        match matched {
+            Some(&(open, close)) => {
                 out.push(' ');
-                index = end;
-            }
-            // An unterminated block (a streamed script, a malformed comment) must
-            // not swallow the rest of the document: skip the opener and go on.
-            Some((after_open, None)) => {
-                out.push(' ');
-                index = after_open;
+                if let Some(end_rel) = find_ascii_ci(&rest[open.len()..], close) {
+                    index = lt + open.len() + end_rel + close.len();
+                } else {
+                    // An unterminated block (a streamed script, a malformed comment) must
+                    // not swallow the rest of the document: skip the opener and go on.
+                    index = lt + open.len();
+                }
             }
             None => {
-                let character = body[index..].chars().next().expect("in bounds");
-                out.push(character);
-                index += character.len_utf8();
+                out.push('<');
+                index = lt + 1;
             }
         }
+    }
+    out
+}
+
+fn normalize_iter<'a>(chunks: impl Iterator<Item = &'a str>) -> String {
+    let mut out = String::new();
+    let mut space = false;
+    for chunk in chunks {
+        for character in chunk.chars() {
+            let mapped = match character {
+                '\u{a0}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}' => ' ',
+                other if other.is_whitespace() => ' ',
+                other => other,
+            };
+            if mapped == ' ' {
+                space = true;
+                continue;
+            }
+            if space && !out.is_empty() {
+                out.push(' ');
+            }
+            space = false;
+            out.push(mapped);
+        }
+        space = true;
     }
     out
 }

@@ -2024,10 +2024,15 @@ impl Worker {
         if let Some(entry) = captured.revalidated {
             // The 304 confirmed the copy its validators came from. It is the
             // answer to this read either way; it is stored only while that copy
-            // is still the stored one (a concurrent fetch may have replaced or
-            // removed it since).
+            // is still the stored one and its updated headers still permit
+            // storage (a 304 carrying `Cache-Control: no-store` or `Vary: *`
+            // evicts the cached entry per RFC 9111).
             if let Some(pending) = &self.pending {
-                self.cache.put_confirmed(&entry, &pending.entry);
+                if cache::is_storable(&entry.headers, now) {
+                    self.cache.put_confirmed(&entry, &pending.entry);
+                } else {
+                    self.cache.remove(&entry.key);
+                }
             }
             outcome.cache = Some("revalidated".into());
             return outcome;

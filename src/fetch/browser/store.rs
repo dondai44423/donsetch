@@ -206,12 +206,14 @@ fn write_private(path: &Path, bytes: &[u8]) {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("{}.{seq}.tmp", std::process::id()));
-    let mut open = match std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&tmp)
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
     {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut open = match opts.open(&tmp) {
         Ok(file) => file,
         Err(_) => return,
     };
@@ -222,11 +224,23 @@ fn write_private(path: &Path, bytes: &[u8]) {
     }
     use std::io::Write as _;
     if open.write_all(bytes).is_err() {
+        drop(open);
         let _ = std::fs::remove_file(&tmp);
         return;
     }
     drop(open);
-    if std::fs::rename(&tmp, path).is_err() {
+    let mut renamed = false;
+    for attempt in 0..4 {
+        if std::fs::rename(&tmp, path).is_ok() {
+            renamed = true;
+            break;
+        }
+        if !cfg!(windows) || attempt == 3 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1)));
+    }
+    if !renamed {
         let _ = std::fs::remove_file(&tmp);
     }
 }
