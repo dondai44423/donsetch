@@ -171,20 +171,31 @@ fn percent_decode(text: &str) -> String {
 /// is inside. A wrapper we cannot decode is not a result.
 fn decode_link(raw: &str) -> Option<String> {
     let link = unescape(raw.trim());
-    if !link.starts_with("http") {
+    let parsed = url::Url::parse(&link).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
         return None;
     }
-    if link.contains("bing.com") {
-        let query = link.split_once('?')?.1;
-        for pair in query.split('&') {
-            if let Some(value) = pair.strip_prefix("url=") {
-                let decoded = percent_decode(value);
-                if decoded.starts_with("http") {
-                    return Some(decoded);
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    if host == "bing.com" || host.ends_with(".bing.com") {
+        if parsed.path().contains("/news/apiclick") {
+            for (k, v) in parsed.query_pairs() {
+                if k == "url" {
+                    let decoded = percent_decode(&v);
+                    if decoded.starts_with("http://") || decoded.starts_with("https://") {
+                        return Some(decoded);
+                    }
                 }
             }
+            return None;
         }
-        return None;
+        if parsed.path().starts_with("/ck/a") {
+            let decoded = super::engines::decode_bing(&link);
+            return if decoded.starts_with("http://") || decoded.starts_with("https://") {
+                Some(decoded)
+            } else {
+                None
+            };
+        }
     }
     Some(link)
 }
@@ -225,31 +236,63 @@ struct Parsed {
 }
 
 fn grab(item: &str, tag: &str) -> String {
-    let open = format!("<{tag}>");
+    let open_prefix = format!("<{tag}");
     let close = format!("</{tag}>");
-    item.split_once(&open)
-        .and_then(|(_, rest)| rest.split_once(&close))
-        .map(|(inner, _)| {
-            inner
-                .trim()
-                .trim_start_matches("<![CDATA[")
-                .trim_end_matches("]]>")
-                .trim()
-                .to_string()
-        })
-        .unwrap_or_default()
+    let mut rest = item;
+    while let Some((_, after)) = rest.split_once(&open_prefix) {
+        let next = after.as_bytes().first().copied();
+        if matches!(next, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n')) {
+            let Some((_, content)) = after.split_once('>') else {
+                return String::new();
+            };
+            return content
+                .split_once(&close)
+                .map(|(inner, _)| {
+                    inner
+                        .trim()
+                        .trim_start_matches("<![CDATA[")
+                        .trim_end_matches("]]>")
+                        .trim()
+                        .to_string()
+                })
+                .unwrap_or_default();
+        }
+        rest = after;
+    }
+    String::new()
+}
+
+fn split_xml_blocks<'a>(body: &'a str, tag: &str) -> Vec<&'a str> {
+    let open_prefix = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let mut blocks = Vec::new();
+    let mut rest = body;
+    while let Some((_, after)) = rest.split_once(&open_prefix) {
+        let next = after.as_bytes().first().copied();
+        if matches!(next, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n')) {
+            let Some((_, after_gt)) = after.split_once('>') else {
+                break;
+            };
+            let (inner, tail) = after_gt.split_once(&close).unwrap_or((after_gt, ""));
+            blocks.push(inner);
+            rest = tail;
+        } else {
+            rest = after;
+        }
+    }
+    blocks
 }
 
 fn parse_rss_items(body: &str, limit: usize) -> Vec<Parsed> {
     let mut out = Vec::new();
-    let atom = !body.contains("<item>") && body.contains("<entry>");
-    let (open, close) = if atom {
-        ("<entry>", "</entry>")
+    let rss_blocks = split_xml_blocks(body, "item");
+    let (atom, blocks) = if rss_blocks.is_empty() {
+        let atom_blocks = split_xml_blocks(body, "entry");
+        (!atom_blocks.is_empty(), atom_blocks)
     } else {
-        ("<item>", "</item>")
+        (false, rss_blocks)
     };
-    for chunk in body.split(open).skip(1) {
-        let item = chunk.split(close).next().unwrap_or("");
+    for item in blocks {
         let title = unescape(&grab(item, "title"));
         let url = if atom {
             item.split_once("<link")
@@ -373,6 +416,14 @@ pub async fn bing_news(
             };
         }
     };
+    if super::verticals::throttle("bing-news", out.status, &out.headers, &out.body).is_some() {
+        return Answer {
+            ms: started.elapsed().as_millis() as u64,
+            status: "rate-limited",
+            requests: 1,
+            ..Default::default()
+        };
+    }
     if out.status != 200 {
         return Answer {
             ms: started.elapsed().as_millis() as u64,
@@ -927,5 +978,29 @@ mod tests {
         assert!(wants_news("anything", Intent::News));
         assert!(!wants_news("rust tokio", Intent::Code));
         assert!(!wants_news("tokio 2026", Intent::Web));
+    }
+
+    #[test]
+    fn decode_link_and_rss_parser_handle_non_apiclick_urls_and_tag_attributes() {
+        // Legitimate article URL containing "bing.com" outside apiclick stays intact.
+        assert_eq!(
+            decode_link("https://blogs.bing.com/search/2026/01/update").as_deref(),
+            Some("https://blogs.bing.com/search/2026/01/update")
+        );
+        // Bing apiclick wrapper unwraps to publisher URL.
+        assert_eq!(
+            decode_link(
+                "https://www.bing.com/news/apiclick.aspx?ref=FexRss&url=https%3A%2F%2Fexample.com%2Fstory"
+            )
+            .as_deref(),
+            Some("https://example.com/story")
+        );
+        // Atom entries and fields with XML attributes parse cleanly.
+        let atom = r#"<feed><entry xml:lang="en"><title type="html">Attributed Title</title><link rel="alternate" href="https://example.com/post"/><summary type="html">Summary body</summary><updated>2026-12-14T10:00:00Z</updated></entry></feed>"#;
+        let items = parse_rss_items(atom, 10);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "Attributed Title");
+        assert_eq!(items[0].url, "https://example.com/post");
+        assert_eq!(items[0].summary, "Summary body");
     }
 }

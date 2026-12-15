@@ -732,10 +732,7 @@ fn save_disk(disk: &Disk) {
     let Ok(json) = serde_json::to_vec(disk) else {
         return;
     };
-    let tmp = path.with_extension("tmp");
-    if crate::config::write_private(&tmp, &json).is_ok() && std::fs::rename(&tmp, &path).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
+    let _ = crate::config::write_private_atomic(&path, &json);
 }
 
 enum Cached {
@@ -1162,11 +1159,11 @@ fn find_item(page: &str, item: &str) -> Option<DocLink> {
         return None;
     }
     let doc = scraper::Html::parse_document(page);
-    let Ok(sel) = scraper::Selector::parse("a[href]") else {
-        return None;
-    };
+    static A_HREF: std::sync::LazyLock<scraper::Selector> = std::sync::LazyLock::new(|| {
+        scraper::Selector::parse("a[href]").expect("static selector")
+    });
     let mut by_href: Option<DocLink> = None;
-    for el in doc.select(&sel) {
+    for el in doc.select(&A_HREF) {
         let Some(href) = el.value().attr("href") else {
             continue;
         };

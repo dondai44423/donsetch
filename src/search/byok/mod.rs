@@ -403,6 +403,51 @@ impl ByokSearcher {
         self.plugins.reload();
     }
 
+    /// Compact, secret-free fingerprint of the active BYOK search target
+    /// configuration (default provider, active search providers, SearXNG URL,
+    /// and configured plugins). Isolates cached BYOK results whenever the
+    /// operator switches providers, changes `searxng_url`, or modifies plugins.
+    pub fn cache_scope(&self, lang: Option<&crate::search::Lang>) -> String {
+        self.reload();
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |s: &str| {
+            for b in s.as_bytes() {
+                h ^= u64::from(*b);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            h ^= 0xff;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        if lang.is_some() {
+            mix("lang-searxng");
+            if let Some(url) = searxng::configured_url() {
+                mix(&url);
+            }
+        } else {
+            mix("default");
+            mix(&self.store.current_default());
+            mix("providers");
+            for p in self.store.search_provider_names() {
+                mix(&p);
+            }
+            mix("searxng");
+            if let Some(url) = searxng::configured_url() {
+                mix(&url);
+            }
+            mix("plugins");
+            let snap = self.plugins.snapshot();
+            let mut plugs: Vec<(&String, &PluginDef)> = snap.plugins.iter().collect();
+            plugs.sort_by(|a, b| a.0.cmp(b.0));
+            for (name, def) in plugs {
+                mix(name);
+                for arg in &def.cmd {
+                    mix(arg);
+                }
+            }
+        }
+        format!("{h:016x}")
+    }
+
     /// Search via the provider chain without an explicit language override.
     #[cfg(all(test, unix))]
     pub(crate) async fn search(

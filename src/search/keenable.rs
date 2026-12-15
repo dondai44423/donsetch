@@ -163,6 +163,9 @@ async fn post_search(
         );
         return Err(format!("rate-limited:{secs}"));
     }
+    if status.is_server_error() {
+        return Err(format!("http:{}", status.as_u16()));
+    }
     if !status.is_success() {
         return Err(format!("blocked:{}", status.as_u16()));
     }

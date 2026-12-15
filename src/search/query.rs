@@ -672,10 +672,27 @@ impl QueryFacts {
                 anchors.push(bare.to_lowercase());
             }
             // A CJK run is one unit: bigrams, never whitespace words.
-            if script_of(bare) != Script::Latin {
+            // Non-Latin alphabetic scripts (Cyrillic, Arabic, Devanagari, Greek,
+            // etc.) and Latin segments inside mixed tokens (e.g. "Rust入門") still
+            // flow into the word tokenizer below.
+            if bare.chars().any(is_cjk) {
                 for run in cjk_runs(bare) {
                     for term in bigrams(&run) {
                         push_term(&mut terms, term, 1.0);
+                    }
+                }
+                for non_cjk in bare.split(is_cjk) {
+                    for word in
+                        non_cjk.split(|c: char| !c.is_alphanumeric() && c != '+' && c != '#')
+                    {
+                        let lower = word.to_lowercase();
+                        if lower.is_empty() || STOP.contains(&lower.as_str()) {
+                            continue;
+                        }
+                        if lower.chars().count() < 2 && !lower.chars().any(|c| c.is_numeric()) {
+                            continue;
+                        }
+                        push_term(&mut terms, lower, if quoted { 2.0 } else { 1.0 });
                     }
                 }
                 first_word = false;
@@ -1279,5 +1296,21 @@ mod tests {
         assert_eq!(normalize("🦀"), "🦀");
         assert_eq!(normalize("C++ std::optional"), "C++ std::optional");
         assert_eq!(normalize("地震速報"), "地震速報");
+    }
+
+    #[test]
+    fn non_latin_alphabetic_and_mixed_cjk_queries_extract_terms() {
+        let cyr = QueryFacts::new("программирование на языке rust");
+        let cyr_terms: Vec<&str> = cyr.terms().collect();
+        assert!(cyr_terms.contains(&"программирование"), "{cyr_terms:?}");
+        assert!(cyr_terms.contains(&"языке"), "{cyr_terms:?}");
+        assert!(cyr_terms.contains(&"rust"), "{cyr_terms:?}");
+        // Negative: unrelated text must not get coverage 1.0.
+        assert_eq!(cyr.coverage("unrelated english text"), 0.0);
+
+        let mixed = QueryFacts::new("Rust入門 ガイド");
+        let mixed_terms: Vec<&str> = mixed.terms().collect();
+        assert!(mixed_terms.contains(&"rust"), "{mixed_terms:?}");
+        assert!(mixed_terms.contains(&"入門"), "{mixed_terms:?}");
     }
 }

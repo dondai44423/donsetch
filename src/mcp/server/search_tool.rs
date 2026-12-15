@@ -784,30 +784,33 @@ async fn byok_search_cached(
     lang: Option<&crate::search::Lang>,
 ) -> Result<crate::search::SearchOutcome, String> {
     let resolved = intent.unwrap_or_else(|| crate::search::intent::detect(query));
+    let scope = daemon.byok.cache_scope(lang);
     if let Some(hit) = daemon
         .searcher
-        .byok_cache_get_with_lang(query, resolved, max, lang)
+        .byok_cache_get_scoped(query, resolved, max, lang, &scope)
     {
         return Ok(hit);
     }
-    // Single-flight on the byok cache key: two concurrent identical
+    // Single-flight on the scoped byok cache key: two concurrent identical
     // queries share one provider round-trip instead of both missing
     // the cache and both billing the metered provider.
     let key = daemon
         .searcher
-        .byok_flight_key_with_lang(query, resolved, lang);
+        .byok_flight_key_scoped(query, resolved, lang, &scope);
     let d2 = Arc::clone(daemon);
     let q2 = query.to_string();
     let lang_owned = lang.cloned();
-    daemon
+    let scope_owned = scope.clone();
+    let mut out = daemon
         .searcher
-        .byok_flight(key, query, resolved, max, lang, async move {
+        .byok_flight(key, query, resolved, max, lang, &scope, async move {
             let daemon = d2;
             let query = q2.as_str();
             let lang_ref = lang_owned.as_ref();
-            // Fetch the provider's FULL top slice (12) regardless of
-            // the caller's ask, cache that, then filter & truncate.
-            let mut out = daemon
+            // Fetch the provider's FULL top slice (12) regardless of the
+            // leader's `max` so both the cache and any waiting follower asking
+            // for a larger `max` receive the full unfiltered slice.
+            let out = daemon
                 .byok
                 .search_with_lang(query, 12, intent, lang_ref)
                 .await?;
@@ -815,17 +818,18 @@ async fn byok_search_cached(
             // filtering, so a later cache hit filters on serve identically.
             daemon
                 .searcher
-                .byok_cache_put_with_lang(query, &out, lang_ref);
-            // Issue #190 + filter parity: apply site:/intitle:/filetype:
-            // BEFORE truncating to `max`, matching the cache-hit path.
-            crate::search::site_filter(query, &mut out.results);
-            crate::search::query::intitle_filter(query, &mut out.results);
-            crate::search::query::filetype_filter(query, &mut out.results);
-            out.results.truncate(max.clamp(1, 12));
+                .byok_cache_put_scoped(query, &out, lang_ref, &scope_owned);
             daemon.searcher.spawn_prewarm(&out.results);
             Ok(out)
         })
-        .await
+        .await?;
+    // Issue #190 + filter parity: apply site:/intitle:/filetype:
+    // BEFORE truncating to `max`, matching the cache-hit path.
+    crate::search::site_filter(query, &mut out.results);
+    crate::search::query::intitle_filter(query, &mut out.results);
+    crate::search::query::filetype_filter(query, &mut out.results);
+    out.results.truncate(max.clamp(1, 12));
+    Ok(out)
 }
 
 #[cfg(test)]

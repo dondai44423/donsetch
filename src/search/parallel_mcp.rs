@@ -337,6 +337,9 @@ async fn post_json(
     if session_id.is_some() && matches!(status, StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND) {
         return Err(WireError::SessionExpired);
     }
+    if status.is_server_error() {
+        return Err(WireError::Other(format!("http:{}", status.as_u16())));
+    }
     if !status.is_success() {
         return Err(WireError::Other(format!("blocked:{}", status.as_u16())));
     }

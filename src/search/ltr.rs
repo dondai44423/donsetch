@@ -172,10 +172,54 @@ fn host_of(url: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Any host matches itself or a subdomain of itself.
+/// Any host matches itself or a subdomain of itself (zero allocation).
 fn host_in(host: &str, list: &[&str]) -> bool {
-    list.iter()
-        .any(|h| host == *h || host.ends_with(&format!(".{h}")))
+    list.iter().any(|h| {
+        host == *h
+            || host
+                .strip_suffix(h)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    })
+}
+
+/// Fixed-size stack key for 3..=5 character n-grams (zero heap allocation).
+type CharGram = (u8, [char; 5]);
+
+fn char_grams(s: &str) -> (std::collections::HashMap<CharGram, f64>, f64) {
+    let lower = s.to_lowercase();
+    let chars: Vec<char> = lower.chars().filter(|c| !c.is_whitespace()).collect();
+    let mut out: std::collections::HashMap<CharGram, f64> = std::collections::HashMap::new();
+    for n in 3..=5usize {
+        if chars.len() < n {
+            continue;
+        }
+        for window in chars.windows(n) {
+            let mut arr = ['\0'; 5];
+            arr[..n].copy_from_slice(window);
+            *out.entry((n as u8, arr)).or_insert(0.0) += 1.0;
+        }
+    }
+    let norm = out.values().map(|v| v * v).sum::<f64>().sqrt();
+    (out, norm)
+}
+
+fn ngram_cosine_precomputed(
+    query_grams: &std::collections::HashMap<CharGram, f64>,
+    query_norm: f64,
+    text: &str,
+) -> f64 {
+    if query_norm == 0.0 || query_grams.is_empty() {
+        return 0.0;
+    }
+    let (b, nb) = char_grams(text);
+    if nb == 0.0 || b.is_empty() {
+        return 0.0;
+    }
+    let dot: f64 = query_grams
+        .iter()
+        .map(|(g, x)| b.get(g).map(|y| x * y).unwrap_or(0.0))
+        .sum();
+    (dot / (query_norm * nb)).clamp(0.0, 1.0)
 }
 
 /// What kind of page this URL is.
@@ -225,36 +269,10 @@ pub fn kind(url: &str) -> Kind {
 
 /// Character 3–5-gram cosine between the query and a text: morphology and typos
 /// without a model.
+#[cfg(test)]
 fn ngram_cosine(query: &str, text: &str) -> f64 {
-    let grams = |s: &str| -> std::collections::HashMap<String, f64> {
-        let lower = s.to_lowercase();
-        let chars: Vec<char> = lower.chars().filter(|c| !c.is_whitespace()).collect();
-        let mut out: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
-        for n in 3..=5 {
-            if chars.len() < n {
-                continue;
-            }
-            for window in chars.windows(n) {
-                *out.entry(window.iter().collect()).or_insert(0.0) += 1.0;
-            }
-        }
-        out
-    };
-    let a = grams(query);
-    let b = grams(text);
-    if a.is_empty() || b.is_empty() {
-        return 0.0;
-    }
-    let dot: f64 = a
-        .iter()
-        .map(|(g, x)| b.get(g).map(|y| x * y).unwrap_or(0.0))
-        .sum();
-    let na: f64 = a.values().map(|v| v * v).sum::<f64>().sqrt();
-    let nb: f64 = b.values().map(|v| v * v).sum::<f64>().sqrt();
-    if na == 0.0 || nb == 0.0 {
-        return 0.0;
-    }
-    (dot / (na * nb)).clamp(0.0, 1.0)
+    let (a, na) = char_grams(query);
+    ngram_cosine_precomputed(&a, na, text)
 }
 
 /// The age of a dated item, in days, `None` when the item carries no date.
@@ -304,11 +322,12 @@ pub fn features(facts: &QueryFacts, items: &[Merged]) -> Vec<[f64; FEATURES]> {
     let rm3 = normalize(&super::fuse::reweight(facts, items));
     let window = super::contract::window_for(facts.raw());
     let ident = facts.identifier_parts().map(|(root, rest)| {
-        let mut tokens = vec![root];
-        tokens.extend(rest);
+        let mut tokens = vec![root.to_lowercase()];
+        tokens.extend(rest.into_iter().map(|t| t.to_lowercase()));
         tokens
     });
     let expected = facts.shape().expected_kinds();
+    let (query_grams, query_norm) = char_grams(facts.raw());
     let mut out = Vec::with_capacity(items.len());
     for (i, item) in items.iter().enumerate() {
         let title_l = item.title.to_lowercase();
@@ -323,8 +342,8 @@ pub fn features(facts: &QueryFacts, items: &[Merged]) -> Vec<[f64; FEATURES]> {
         // `東京の天気予報`. Read as one global bonus, `record` lifted the
         // Wikipedia article over the weather service on every web query.
         let fits = kind.matches(expected);
-        let (any_anchor, all_anchors) =
-            facts.anchor_state(&format!("{} {} {}", item.title, item.snippet, item.url));
+        let full_text = format!("{} {} {}", item.title, item.snippet, item.url);
+        let (any_anchor, all_anchors) = facts.anchor_state(&full_text);
         let anchor = if facts.anchors().is_empty() || all_anchors {
             1.0
         } else if any_anchor {
@@ -362,10 +381,7 @@ pub fn features(facts: &QueryFacts, items: &[Merged]) -> Vec<[f64; FEATURES]> {
             .map(|tokens| {
                 let found = tokens
                     .iter()
-                    .filter(|t| {
-                        let t = t.to_lowercase();
-                        title_l.contains(&t) || url_l.contains(&t)
-                    })
+                    .filter(|t| title_l.contains(t.as_str()) || url_l.contains(t.as_str()))
                     .count();
                 found as f64 / tokens.len() as f64
             })
@@ -387,7 +403,11 @@ pub fn features(facts: &QueryFacts, items: &[Merged]) -> Vec<[f64; FEATURES]> {
             anchor,
             ident_hit,
             rm3[i],
-            ngram_cosine(facts.raw(), &format!("{} {}", item.title, item.snippet)),
+            ngram_cosine_precomputed(
+                &query_grams,
+                query_norm,
+                &format!("{} {}", item.title, item.snippet),
+            ),
             snippet_q,
             1.0 / (1.0 + segments),
             // A record, publisher or community page the shape does not ask for.
@@ -395,7 +415,7 @@ pub fn features(facts: &QueryFacts, items: &[Merged]) -> Vec<[f64; FEATURES]> {
             // How much of the query this candidate says, in absolute terms: the
             // pool-relative BM25 above cannot tell a page that matches one of
             // four parts of the query from one that matches all four.
-            facts.coverage(&format!("{} {} {}", item.title, item.snippet, item.url)),
+            facts.coverage(&full_text),
             // Only a first-party vertical returned it: no general index agreed.
             f64::from(
                 !item.sources.is_empty()

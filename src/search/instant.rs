@@ -42,8 +42,12 @@ impl InstantAnswer {
     }
 }
 
-fn sel(css: &str) -> Selector {
-    Selector::parse(css).expect("static selector")
+macro_rules! static_sel {
+    ($css:literal) => {{
+        static SEL: std::sync::LazyLock<Selector> =
+            std::sync::LazyLock::new(|| Selector::parse($css).expect("static selector"));
+        &*SEL
+    }};
 }
 
 fn text(el: scraper::ElementRef) -> String {
@@ -53,8 +57,8 @@ fn text(el: scraper::ElementRef) -> String {
 }
 
 fn first_http_href(root: scraper::ElementRef) -> Option<String> {
-    let a = sel("a[href]");
-    for el in root.select(&a) {
+    let a = static_sel!("a[href]");
+    for el in root.select(a) {
         let href = el.value().attr("href").unwrap_or("");
         if href.starts_with("http") && !is_serp_url(href) && !href.contains("bing.com/ck/a") {
             return Some(href.to_string());
@@ -113,22 +117,22 @@ pub fn parse_instant_doc(engine: &str, doc: &Html) -> Option<InstantAnswer> {
 fn parse_bing_instant(doc: &Html, engine: &str) -> Option<InstantAnswer> {
     // Featured snippet / answer pole. Layered: b_pole (answers),
     // b_ans (generic answer), focus answer.
-    for css in [
-        "#b_pole .b_ans",
-        "#b_pole",
-        "li.b_ans",
-        ".b_focusAnswer",
-        "#np_featured_snippets",
-        ".b_ans",
-    ] {
-        let Ok(s) = Selector::parse(css) else {
-            continue;
-        };
-        let Some(block) = doc.select(&s).next() else {
+    let blocks: &[(&Selector, &str)] = &[
+        (static_sel!("#b_pole .b_ans"), "answer"),
+        (static_sel!("#b_pole"), "answer"),
+        (static_sel!("li.b_ans"), "answer"),
+        (static_sel!(".b_focusAnswer"), "featured"),
+        (static_sel!("#np_featured_snippets"), "featured"),
+        (static_sel!(".b_ans"), "answer"),
+    ];
+    let body_sel = static_sel!(".b_caption, .b_focusText, .b_snippet, p");
+    let title_sel = static_sel!("h2, .b_title, .b_focusTextSourceTitle");
+    for &(s, kind) in blocks {
+        let Some(block) = doc.select(s).next() else {
             continue;
         };
         let body = block
-            .select(&sel(".b_caption, .b_focusText, .b_snippet, p"))
+            .select(body_sel)
             .map(text)
             .filter(|t| !t.is_empty())
             .collect::<Vec<_>>()
@@ -137,16 +141,11 @@ fn parse_bing_instant(doc: &Html, engine: &str) -> Option<InstantAnswer> {
             continue;
         }
         let title = block
-            .select(&sel("h2, .b_title, .b_focusTextSourceTitle"))
+            .select(title_sel)
             .map(text)
             .find(|t| !t.is_empty())
             .unwrap_or_default();
         let url = first_http_href(block).unwrap_or_default();
-        let kind = if css.contains("pole") || css.contains("b_ans") {
-            "answer"
-        } else {
-            "featured"
-        };
         if let Some(a) = finish(kind, engine, title, body, url) {
             return Some(a);
         }
@@ -155,21 +154,21 @@ fn parse_bing_instant(doc: &Html, engine: &str) -> Option<InstantAnswer> {
 }
 
 fn parse_brave_instant(doc: &Html, engine: &str) -> Option<InstantAnswer> {
-    for css in [
-        ".featured-snippet",
-        "#featured-snippet",
-        "[data-type=\"web\"].answer",
-        ".answer-box",
-        ".infobox",
-    ] {
-        let Ok(s) = Selector::parse(css) else {
-            continue;
-        };
-        let Some(block) = doc.select(&s).next() else {
+    let blocks: &[(&Selector, &str)] = &[
+        (static_sel!(".featured-snippet"), "featured"),
+        (static_sel!("#featured-snippet"), "featured"),
+        (static_sel!(r#"[data-type="web"].answer"#), "featured"),
+        (static_sel!(".answer-box"), "featured"),
+        (static_sel!(".infobox"), "knowledge"),
+    ];
+    let body_sel = static_sel!(".generic-snippet, .snippet-content, p, .description");
+    let title_sel = static_sel!(".title, h2, h3");
+    for &(s, kind) in blocks {
+        let Some(block) = doc.select(s).next() else {
             continue;
         };
         let body = block
-            .select(&sel(".generic-snippet, .snippet-content, p, .description"))
+            .select(body_sel)
             .map(text)
             .filter(|t| !t.is_empty())
             .collect::<Vec<_>>()
@@ -178,16 +177,11 @@ fn parse_brave_instant(doc: &Html, engine: &str) -> Option<InstantAnswer> {
             continue;
         }
         let title = block
-            .select(&sel(".title, h2, h3"))
+            .select(title_sel)
             .map(text)
             .find(|t| !t.is_empty())
             .unwrap_or_default();
         let url = first_http_href(block).unwrap_or_default();
-        let kind = if css.contains("infobox") {
-            "knowledge"
-        } else {
-            "featured"
-        };
         if let Some(a) = finish(kind, engine, title, body, url) {
             return Some(a);
         }
@@ -196,18 +190,18 @@ fn parse_brave_instant(doc: &Html, engine: &str) -> Option<InstantAnswer> {
 }
 
 fn parse_google_instant(doc: &Html, engine: &str) -> Option<InstantAnswer> {
-    for css in [
-        ".IZ6rdc",
-        ".hgKElc",
-        ".LGOjhe",
-        "#kp-wp-tab-overview .wDYxhc",
-        ".kp-blk",
-        ".V3FYCf",
-    ] {
-        let Ok(s) = Selector::parse(css) else {
-            continue;
-        };
-        let Some(block) = doc.select(&s).next() else {
+    let blocks: &[(&Selector, &str)] = &[
+        (static_sel!(".IZ6rdc"), "featured"),
+        (static_sel!(".hgKElc"), "featured"),
+        (static_sel!(".LGOjhe"), "featured"),
+        (static_sel!("#kp-wp-tab-overview .wDYxhc"), "knowledge"),
+        (static_sel!(".kp-blk"), "knowledge"),
+        (static_sel!(".V3FYCf"), "knowledge"),
+    ];
+    let title_sel = static_sel!("[data-attrid='title'], .qrShPb, h2, h3");
+    let link_sel = static_sel!("a[href]");
+    for &(s, kind) in blocks {
+        let Some(block) = doc.select(s).next() else {
             continue;
         };
         let body = text(block);
@@ -217,22 +211,17 @@ fn parse_google_instant(doc: &Html, engine: &str) -> Option<InstantAnswer> {
         // Google featured snippets often have no separate title;
         // knowledge panels do.
         let title = block
-            .select(&sel("[data-attrid='title'], .qrShPb, h2, h3"))
+            .select(title_sel)
             .map(text)
             .find(|t| !t.is_empty())
             .unwrap_or_default();
         // Prefer the C-block source link; fall back to any http.
         let url = block
-            .select(&sel("a[href]"))
+            .select(link_sel)
             .filter_map(|a| a.value().attr("href").map(String::from))
             .find(|h| h.starts_with("http") && !h.contains("google.com"))
             .or_else(|| first_http_href(block))
             .unwrap_or_default();
-        let kind = if css.contains("kp-") || css.contains("V3FYCf") {
-            "knowledge"
-        } else {
-            "featured"
-        };
         if let Some(a) = finish(kind, engine, title, body, url) {
             return Some(a);
         }
@@ -241,18 +230,22 @@ fn parse_google_instant(doc: &Html, engine: &str) -> Option<InstantAnswer> {
 }
 
 fn parse_yahoo_instant(doc: &Html, engine: &str) -> Option<InstantAnswer> {
-    for css in [".algoTop", "#main .algo:first-child", ".compText"] {
-        let Ok(s) = Selector::parse(css) else {
-            continue;
-        };
-        let Some(block) = doc.select(&s).next() else {
+    let blocks: &[&Selector] = &[
+        static_sel!(".algoTop"),
+        static_sel!("#main .algo:first-child"),
+        static_sel!(".compText"),
+    ];
+    let body_sel = static_sel!(".compText, .compText a, p");
+    let title_sel = static_sel!("h3.title, h3");
+    for &s in blocks {
+        let Some(block) = doc.select(s).next() else {
             continue;
         };
         // Only treat the TOP block as instant if it looks like a
         // definition/answer, not a normal result. Heuristic: long
         // snippet + title that is not "More results".
         let body = block
-            .select(&sel(".compText, .compText a, p"))
+            .select(body_sel)
             .map(text)
             .filter(|t| !t.is_empty())
             .collect::<Vec<_>>()
@@ -266,7 +259,7 @@ fn parse_yahoo_instant(doc: &Html, engine: &str) -> Option<InstantAnswer> {
             continue;
         }
         let title = block
-            .select(&sel("h3.title, h3"))
+            .select(title_sel)
             .map(text)
             .find(|t| !t.is_empty() && !t.to_lowercase().contains("more results"))
             .unwrap_or_default();
@@ -281,10 +274,8 @@ fn parse_yahoo_instant(doc: &Html, engine: &str) -> Option<InstantAnswer> {
 fn parse_mojeek_instant(doc: &Html, engine: &str) -> Option<InstantAnswer> {
     // Mojeek rarely ships featured snippets; only accept a clear
     // answer box so we never promote a normal organic hit.
-    let Ok(s) = Selector::parse(".answer, .featured-snippet, #answer") else {
-        return None;
-    };
-    let block = doc.select(&s).next()?;
+    let s = static_sel!(".answer, .featured-snippet, #answer");
+    let block = doc.select(s).next()?;
     let body = text(block);
     let url = first_http_href(block).unwrap_or_default();
     finish("answer", engine, String::new(), body, url)

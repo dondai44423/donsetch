@@ -138,19 +138,26 @@ pub fn decode_redirect(raw: &str) -> Option<String> {
             .query_pairs()
             .find(|(k, _)| k == "uddg")
             .map(|(_, v)| v.into_owned());
-    } else if host.ends_with("bing.com")
-        && (u.path().contains("/news/apiclick") || u.path() == "/ck/a")
-    {
+    } else if host.ends_with("bing.com") && u.path() == "/ck/a" {
+        let decoded = super::engines::decode_bing(raw);
+        if !decoded.is_empty() {
+            target = Some(decoded);
+        }
+    } else if host.ends_with("bing.com") && u.path().contains("/news/apiclick") {
         target = u
             .query_pairs()
             .find(|(k, _)| k == "url" || k == "u")
             .map(|(_, v)| v.into_owned());
     } else if host.contains("search.yahoo.com") {
-        let decoded = percent_decode(u.path());
-        let at = decoded.find("/RU=").map(|i| i + 4)?;
-        let tail = &decoded[at..];
-        let end = tail.find('/').unwrap_or(tail.len());
-        target = Some(percent_decode(&tail[..end]));
+        // Slice the encoded `/RU=` path segment BEFORE percent-decoding:
+        // decoding first turns `%2F` inside `https%3A%2F%2F...` into `/`,
+        // causing `tail.find('/')` to truncate at `"https:"`.
+        let path = u.path();
+        let at = path.find("/RU=").map(|i| i + 4)?;
+        let tail = &path[at..];
+        let end = tail.find(['/', ';']).unwrap_or(tail.len());
+        let decoded = percent_decode(&tail[..end]);
+        target = Some(super::engines::strip_yahoo_tracking(&decoded));
     }
     let target = target?;
     let target = percent_decode(&target);
@@ -368,7 +375,7 @@ pub fn veto(facts: &QueryFacts, hit: &Hit) -> Option<Veto> {
     None
 }
 
-fn excluded(needle: &str, text: &str) -> bool {
+pub(super) fn excluded(needle: &str, text: &str) -> bool {
     let text = text
         .to_lowercase()
         .split_whitespace()
@@ -1244,5 +1251,17 @@ mod tests {
         ));
         assert!(!is_google_goto("https://www.google.com/goto"));
         assert!(!is_google_goto("https://www.google.com/search?q=tokio"));
+    }
+
+    #[test]
+    fn decode_redirect_unwraps_yahoo_ru_and_bing_ck_a() {
+        let yahoo = "https://r.search.yahoo.com/_ylt=abc/RV=2/RE=123/RO=10/RU=https%3A%2F%2Fdocs.rs%2Ftokio%2F/RK=2/RS=xyz-";
+        assert_eq!(
+            decode_redirect(yahoo).as_deref(),
+            Some("https://docs.rs/tokio/")
+        );
+        // base64url("https://tokio.rs/") == "aHR0cHM6Ly90b2tpby5ycy8"
+        let bing = "https://www.bing.com/ck/a?u=a1aHR0cHM6Ly90b2tpby5ycy8&ntb=1";
+        assert_eq!(decode_redirect(bing).as_deref(), Some("https://tokio.rs/"));
     }
 }

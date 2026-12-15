@@ -2,9 +2,9 @@
 //! searxng/searxng: searx/engines/google.py; deedy5/ddgs: ddgs/engines/google.py.
 //! Uses DonShadow's existing TLS/HTTP stack, not a Nokia TLS emulation or browser.
 
-use scraper::{ElementRef, Html};
+use scraper::{ElementRef, Html, Selector};
 
-use super::{Hit, sel, text};
+use super::{Hit, text};
 
 /// Observed working identities, not an availability guarantee. Profile fallback
 /// is bounded by the search retry wave, never an internal request loop.
@@ -246,20 +246,33 @@ fn target(href: &str) -> Option<String> {
 }
 
 pub fn parse(doc: &Html) -> Vec<Hit> {
+    static BLOCK: std::sync::LazyLock<Selector> =
+        std::sync::LazyLock::new(|| Selector::parse("div.zMzFAb").expect("static selector"));
+    static LINK: std::sync::LazyLock<Selector> =
+        std::sync::LazyLock::new(|| Selector::parse("a.fuLhoc[href]").expect("static selector"));
+    static TITLE: std::sync::LazyLock<Selector> =
+        std::sync::LazyLock::new(|| Selector::parse("span.CVA68e").expect("static selector"));
+    static SNIPPET: std::sync::LazyLock<Selector> = std::sync::LazyLock::new(|| {
+        Selector::parse("div.taTFJ span.FrIlee").expect("static selector")
+    });
+    static DIV: std::sync::LazyLock<Selector> =
+        std::sync::LazyLock::new(|| Selector::parse("div").expect("static selector"));
+    static SPAN: std::sync::LazyLock<Selector> =
+        std::sync::LazyLock::new(|| Selector::parse("span").expect("static selector"));
+    static TABLE: std::sync::LazyLock<Selector> =
+        std::sync::LazyLock::new(|| Selector::parse("table").expect("static selector"));
+
     let mut hits = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let link = sel("a.fuLhoc[href]");
-    let title = sel("span.CVA68e");
-    let snippet = sel("div.taTFJ span.FrIlee");
-    for block in doc.select(&sel("div.zMzFAb")) {
-        let Some(a) = block.select(&link).next() else {
+    for block in doc.select(&BLOCK) {
+        let Some(a) = block.select(&LINK).next() else {
             continue;
         };
-        let Some(t) = a.select(&title).next() else {
+        let Some(t) = a.select(&TITLE).next() else {
             continue;
         };
         let body = block
-            .select(&snippet)
+            .select(&SNIPPET)
             .map(text)
             .collect::<Vec<_>>()
             .join(" ");
@@ -267,14 +280,12 @@ pub fn parse(doc: &Html) -> Vec<Hit> {
     }
     // Structural fallback used by DDGS: title div followed by a table-bearing
     // snippet div. Do not fall back to all anchors (navigation is not a result).
-    let span = sel("span");
-    let table = sel("table");
-    for block in doc.select(&sel("div")) {
+    for block in doc.select(&DIV) {
         let children: Vec<_> = block.children().filter_map(ElementRef::wrap).collect();
         if children.len() < 2
             || children[0].value().name() != "div"
             || children[1].value().name() != "div"
-            || children[1].select(&table).next().is_none()
+            || children[1].select(&TABLE).next().is_none()
         {
             continue;
         }
@@ -286,7 +297,7 @@ pub fn parse(doc: &Html) -> Vec<Hit> {
             continue;
         };
         // Keep the title inside the result anchor, not a neighbouring UI label.
-        let Some(t) = a.select(&span).next() else {
+        let Some(t) = a.select(&SPAN).next() else {
             continue;
         };
         push(&mut hits, &mut seen, a, text(t), text(children[1]));

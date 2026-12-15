@@ -573,18 +573,17 @@ pub(crate) fn observe_outcome_miss(map: &mut OutcomeMap, class: &str, host: &str
 /// that chronically misses probes or yields thin pages is a weak
 /// source for the next click too.
 pub(crate) fn apply_outcome_demote(results: &mut [Merged], outcomes: &OutcomeMap) {
-    if !crate::config::cfg().search.outcome_feedback {
+    if !crate::config::cfg().search.outcome_feedback || outcomes.is_empty() {
         return;
     }
     for r in results.iter_mut() {
         let host = super::rank::host_of(&r.url);
         let key = quality_host_key(&host);
+        let suffix = format!("|{key}");
         let worst = outcomes
             .iter()
             .filter(|(k, q)| {
-                k.ends_with(&format!("|{key}"))
-                    && q.samples >= OUTCOME_MIN_SAMPLES
-                    && q.ewma <= 0.40
+                k.ends_with(&suffix) && q.samples >= OUTCOME_MIN_SAMPLES && q.ewma <= 0.40
             })
             .map(|(_, q)| q.ewma)
             .fold(None::<f32>, |acc, e| Some(acc.map_or(e, |a: f32| a.min(e))));

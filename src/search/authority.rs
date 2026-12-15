@@ -214,7 +214,7 @@ const OFFICIAL: &[(&[&str], &[&str])] = &[
 fn query_tokens(query: &str) -> Vec<String> {
     query
         .to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
+        .split(|c: char| !c.is_alphanumeric() && c != '#' && c != '+')
         .filter(|t| t.len() >= 2)
         .map(String::from)
         .collect()
@@ -297,7 +297,9 @@ fn freshness_mult(published: &Option<String>) -> f64 {
 /// Days between an ISO date prefix and today (negative = future,
 /// clamped to fresh).
 fn iso_days_ago(iso: &str) -> Option<i64> {
-    let mut it = iso.split('-');
+    // Strip any ISO-8601 time/zone suffix (`2026-12-15T14:30:00Z` -> `2026-12-15`).
+    let date = iso.trim().split(['T', 't', ' ']).next().unwrap_or(iso);
+    let mut it = date.split('-');
     let y: i64 = it.next()?.parse().ok()?;
     let m: i64 = it.next()?.parse().ok()?;
     let d: i64 = it.next()?.parse().ok()?;
@@ -561,5 +563,20 @@ mod tests {
         )];
         freshen(Intent::Web, &mut web);
         assert_eq!(web[0].score, 1.0);
+    }
+
+    #[test]
+    fn iso_days_ago_accepts_full_iso8601_timestamps_and_csharp_official() {
+        let now = epoch_days_now();
+        let today = civil_from_days(now);
+        assert_eq!(iso_days_ago(&format!("{today}T14:30:00.000Z")), Some(0));
+        assert_eq!(iso_days_ago(&format!("{today} 08:15:00+02:00")), Some(0));
+        assert!(iso_days_ago("not-a-date").is_none());
+
+        let domains = official_domains("dotnet c# async await");
+        assert!(
+            domains.contains(&"learn.microsoft.com"),
+            "expected learn.microsoft.com in {domains:?}"
+        );
     }
 }

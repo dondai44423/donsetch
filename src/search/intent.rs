@@ -499,7 +499,7 @@ fn mdnish(_q: &str, toks: &[&str]) -> bool {
         "http",
         "https",
         "cookie",
-        "localStorage",
+        "localstorage",
         "webpack",
         "vite",
         "react",

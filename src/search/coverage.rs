@@ -68,20 +68,35 @@ struct Entity {
 fn extract_entities(query: &str) -> (Vec<Entity>, Vec<Entity>) {
     let mut anchors = Vec::new();
     let mut specifiers = Vec::new();
+    // Strip search operators (`site:rust-lang.org`, `filetype:`, `intitle:`) so
+    // hyphenated hostnames or operator values never become required anchors.
+    let compiled = super::query::compile(query);
 
-    for token in query.split_whitespace() {
+    for token in compiled.text.split_whitespace() {
+        // Skip negation operators (`-car`, `-"foo bar"`): an excluded word must
+        // never be treated as a required hyphenated compound anchor.
+        if token.starts_with('-') {
+            continue;
+        }
         let lower = token.to_lowercase();
-        // Strip leading/trailing punctuation (keep hyphens and
-        // dots for compound/version detection).
-        let clean = lower.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '.');
+        // Strip leading/trailing punctuation (keep internal hyphens and dots
+        // for compound/version detection, never leading/trailing hyphens).
+        let clean = lower
+            .trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '.')
+            .trim_matches('-');
 
         if clean.is_empty() || clean.len() <= 1 {
             continue;
         }
 
-        // Hyphenated compound → anchor (must have >= 1 alpha char
-        // to avoid treating "1-2" as a compound)
-        if clean.contains('-') && clean.chars().any(|c| c.is_alphabetic()) {
+        // Hyphenated compound → anchor (must have an internal hyphen between
+        // non-empty parts and >= 1 alpha char to avoid treating "1-2" as one).
+        if clean.contains('-')
+            && clean.chars().any(|c| c.is_alphabetic())
+            && clean
+                .split('-')
+                .all(|part| part.chars().any(|c| c.is_alphanumeric()))
+        {
             let variants = vec![
                 clean.to_string(),
                 clean.replace('-', " "),
@@ -282,13 +297,13 @@ pub fn penalize(query: &str, results: &mut [Merged]) {
             }
         }
 
-        // Year specifier: only penalize if NO query year appears
+        // Year specifier: only penalize if NO query year appears (at digit
+        // boundaries, never as a substring of a larger number like `12026999`)
         // and a different year is present.
-        let any_year_matches = query_years.iter().any(|y| text_lower.contains(y));
-        if !any_year_matches && !query_years.is_empty() {
+        if !query_years.is_empty() {
             let found = find_years(&text);
-            let mismatch = found.iter().any(|fy| !query_years.contains(fy));
-            if mismatch {
+            let any_year_matches = found.iter().any(|fy| query_years.contains(fy));
+            if !any_year_matches && !found.is_empty() {
                 penalty *= SPECIFIER_MISMATCH_PENALTY;
             }
         }
@@ -460,16 +475,14 @@ fn homonym_sense_penalty(homonym: TechHomonym, url: &str, text_lower: &str) -> f
 /// Apply negation/redirector veto, coverage & homonym sense penalties, and
 /// gentle official-domain prioritization to BYOK results, then stably re-sort.
 pub(crate) fn postprocess_byok(query: &str, results: &mut Vec<Merged>) {
-    let excludes: Vec<String> = query
-        .split_whitespace()
-        .filter_map(|tok| tok.strip_prefix('-'))
-        .map(|s| s.trim_matches('"').to_ascii_lowercase())
-        .filter(|s| s.len() >= 2 && !s.contains(':'))
-        .collect();
-    if !excludes.is_empty() {
+    let facts = super::query::QueryFacts::new(query);
+    if !facts.negated().is_empty() {
         results.retain(|r| {
-            let hay = format!("{} {} {}", r.title, r.snippet, r.url).to_lowercase();
-            !excludes.iter().any(|ex| hay.contains(ex))
+            let hay = format!("{} {} {}", r.title, r.snippet, r.url);
+            !facts
+                .negated()
+                .iter()
+                .any(|ex| super::contract::excluded(ex, &hay))
         });
     }
     penalize(query, results);
@@ -480,9 +493,19 @@ pub(crate) fn postprocess_byok(query: &str, results: &mut Vec<Merged>) {
                 && let Some(host) = u.host_str()
             {
                 let h = host.to_ascii_lowercase();
-                let is_official = officials
-                    .iter()
-                    .any(|d| h == *d || h.ends_with(&format!(".{d}")));
+                let path = u.path().to_ascii_lowercase();
+                let is_official = officials.iter().any(|d| {
+                    let (dom, prefix) = super::query::site_scope(d);
+                    let host_ok = h == dom || h.ends_with(&format!(".{dom}"));
+                    let path_ok = match prefix {
+                        Some(pre) => {
+                            let pre_l = pre.to_ascii_lowercase();
+                            path == pre_l || path.starts_with(&format!("{pre_l}/"))
+                        }
+                        None => true,
+                    };
+                    host_ok && path_ok
+                });
                 if is_official {
                     r.score *= 1.55;
                 }
@@ -993,6 +1016,52 @@ mod tests {
         assert!(
             domains.is_empty(),
             "gaming query must not map to rust-lang.org: {domains:?}"
+        );
+    }
+
+    #[test]
+    fn negated_terms_and_site_operators_never_become_required_anchors() {
+        let (anchors, _) = extract_entities("jaguar -car site:rust-lang.org");
+        assert!(anchors.is_empty(), "got spurious anchors: {anchors:?}");
+
+        // Positive control: genuine hyphenated compounds still become anchors.
+        let (anchors, _) = extract_entities("B-tree index");
+        assert_eq!(anchors.len(), 1);
+        assert!(anchors[0].variants.contains(&"b-tree".to_string()));
+    }
+
+    #[test]
+    fn postprocess_byok_uses_word_boundary_exclusions_and_digit_bounded_years() {
+        let mut results = vec![
+            merged(
+                "Cargo package manager",
+                "Rust cargo build guide",
+                "https://doc.rust-lang.org/cargo/",
+                1.0,
+            ),
+            merged(
+                "Car review",
+                "Best car of the year",
+                "https://autos.example/car",
+                1.0,
+            ),
+        ];
+        postprocess_byok("rust -car", &mut results);
+        assert_eq!(results.len(), 1, "must keep 'cargo' and drop 'car'");
+        assert_eq!(results[0].url, "https://doc.rust-lang.org/cargo/");
+
+        // Digit-bounded year: 12026999 must not count as matching 2026 when 2023 is present.
+        let mut dated = vec![merged(
+            "Issue 12026999 from 2023",
+            "Old 2023 notes",
+            "https://example.com/12026999",
+            1.0,
+        )];
+        penalize("tokio 2026", &mut dated);
+        assert!(
+            dated[0].score < 1.0,
+            "12026999 must not satisfy year 2026: {}",
+            dated[0].score
         );
     }
 }

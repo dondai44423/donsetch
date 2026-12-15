@@ -276,6 +276,9 @@ pub(super) async fn task(
                 {
                     return Err(format!("rate-limited:{}", rest.as_secs()));
                 }
+                if out.status >= 500 {
+                    return Err(format!("http:{}", out.status));
+                }
                 if out.status != 200 {
                     return Err(format!("blocked:{}", out.status));
                 }
@@ -316,6 +319,9 @@ pub(super) async fn task(
         if let Some(rest) = super::verticals::throttle(SOURCE, out.status, &out.headers, &out.body)
         {
             return Err(format!("rate-limited:{}", rest.as_secs()));
+        }
+        if out.status >= 500 {
+            return Err(format!("http:{}", out.status));
         }
         if out.status != 200 {
             return Err(format!("blocked:{}", out.status));

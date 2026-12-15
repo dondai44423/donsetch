@@ -622,6 +622,22 @@ impl ByokStore {
             .clone()
     }
 
+    /// Sorted list of configured search-side provider names (excluding keys/secrets).
+    pub fn search_provider_names(&self) -> Vec<String> {
+        let cfg = self
+            .config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut names: Vec<String> = cfg
+            .providers
+            .iter()
+            .filter(|p| !is_fetch_side(&p.name) && !p.keys.is_empty())
+            .map(|p| p.name.clone())
+            .collect();
+        names.sort();
+        names
+    }
+
     /// Reload config from disk (picks up CLI key changes).
     pub fn reload(&self) {
         let new_cfg = ByokConfig::load();

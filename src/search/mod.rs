@@ -400,24 +400,45 @@ fn norm_query(q: &str) -> String {
 }
 
 /// Cache key for BYOK provider results (issue #195, #476). The `byok|`
-/// prefix keeps them out of the local path's slot, and `|lang=` isolates
-/// explicit-language answers (e.g. SearXNG) across languages.
-fn byok_cache_key(query: &str, intent: Intent, lang: Option<&Lang>) -> String {
-    format!(
+/// prefix keeps them out of the local path's slot, `|lang=` isolates
+/// explicit-language answers (e.g. SearXNG) across languages, and optional
+/// `|scope=` isolates answers across provider/plugin/SearXNG config switches.
+fn byok_cache_key_scoped(
+    query: &str,
+    intent: Intent,
+    lang: Option<&Lang>,
+    scope: &str,
+) -> String {
+    let base = format!(
         "byok|{}|{}|lang={}",
         norm_query(query),
         intent.code(),
         lang.map(Lang::tag).unwrap_or_default()
-    )
+    );
+    if scope.is_empty() {
+        base
+    } else {
+        format!("{base}|scope={scope}")
+    }
+}
+
+#[cfg(test)]
+fn byok_cache_key(query: &str, intent: Intent, lang: Option<&Lang>) -> String {
+    byok_cache_key_scoped(query, intent, lang, "")
 }
 
 /// Extract `(norm_query, intent)` from any search cache key:
 /// - `{query}|{intent}|lang={tag}|sources={mask}` (current local)
 /// - `{query}|{intent}|lang={tag}` (legacy local)
-/// - `byok|{query}|{intent}|lang={tag}` (current BYOK)
+/// - `byok|{query}|{intent}|lang={tag}|scope={hash}` (current BYOK)
+/// - `byok|{query}|{intent}|lang={tag}` (legacy BYOK)
 /// - `{query}|{intent}` / `byok|{query}|{intent}` (legacy)
 pub(super) fn parse_cache_key(key: &str) -> (&str, Intent) {
     let body = key.strip_prefix("byok|").unwrap_or(key);
+    let body = match body.rsplit_once('|') {
+        Some((head, tail)) if tail.starts_with("scope=") => head,
+        _ => body,
+    };
     let body = match body.rsplit_once('|') {
         Some((head, tail)) if tail.starts_with("sources=") => head,
         _ => body,
@@ -974,8 +995,19 @@ impl Searcher {
         max_results: usize,
         lang: Option<&Lang>,
     ) -> Option<SearchOutcome> {
+        self.byok_cache_get_scoped(query, intent, max_results, lang, "")
+    }
+
+    pub fn byok_cache_get_scoped(
+        &self,
+        query: &str,
+        intent: Intent,
+        max_results: usize,
+        lang: Option<&Lang>,
+        scope: &str,
+    ) -> Option<SearchOutcome> {
         let t0 = Instant::now();
-        let key = byok_cache_key(query, intent, lang);
+        let key = byok_cache_key_scoped(query, intent, lang, scope);
         let cache = self
             .cache
             .lock()
@@ -1016,14 +1048,15 @@ impl Searcher {
         })
     }
 
-    /// The single-flight key for a BYOK query, keyed by query + intent + lang.
-    pub fn byok_flight_key_with_lang(
+    /// The single-flight key for a BYOK query, keyed by query + intent + lang + provider scope.
+    pub fn byok_flight_key_scoped(
         &self,
         query: &str,
         intent: Intent,
         lang: Option<&Lang>,
+        scope: &str,
     ) -> String {
-        byok_cache_key(query, intent, lang)
+        byok_cache_key_scoped(query, intent, lang, scope)
     }
 
     /// BYOK single-flight: a concurrent identical query JOINS the
@@ -1037,6 +1070,7 @@ impl Searcher {
         intent: Intent,
         max: usize,
         lang: Option<&Lang>,
+        scope: &str,
         compute: impl std::future::Future<Output = Result<SearchOutcome, String>>,
     ) -> Result<SearchOutcome, String> {
         let started = Instant::now();
@@ -1062,7 +1096,7 @@ impl Searcher {
                 break flight;
             }
             loop {
-                if let Some(hit) = self.byok_cache_get_with_lang(query, intent, max, lang) {
+                if let Some(hit) = self.byok_cache_get_scoped(query, intent, max, lang, scope) {
                     return Ok(hit);
                 }
                 if let Some(mut answer) = flight
@@ -1105,42 +1139,52 @@ impl Searcher {
 
     #[cfg(test)]
     pub fn byok_cache_put(&self, query: &str, out: &SearchOutcome) {
-        self.byok_cache_put_with_lang(query, out, None);
+        self.byok_cache_put_scoped(query, out, None, "");
     }
 
-    pub fn byok_cache_put_with_lang(&self, query: &str, out: &SearchOutcome, lang: Option<&Lang>) {
+    pub fn byok_cache_put_scoped(
+        &self,
+        query: &str,
+        out: &SearchOutcome,
+        lang: Option<&Lang>,
+        scope: &str,
+    ) {
         if out.results.is_empty()
             || (out.quality.single_provider && out.quality.confidence == quality::Confidence::Low)
         {
             return;
         }
-        let key = byok_cache_key(query, out.intent, lang);
-        let mut cache = self
-            .cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // LRU-ish cap, same rule as the local write path.
-        if cache.len() >= 500
-            && let Some(oldest) = cache
-                .iter()
-                .max_by_key(|(_, (at, _, _, _, _))| at.elapsed())
-                .map(|(k, _)| k.clone())
-        {
-            cache.remove(&oldest);
-        }
-        let results: Vec<Merged> = out.results.iter().take(12).cloned().collect();
-        let total = results.len();
-        cache.insert(
-            key,
-            (
-                Instant::now(),
-                results,
-                total,
-                out.report.clone(),
-                out.quality,
-            ),
-        );
-        save_cache_disk(&cache);
+        let key = byok_cache_key_scoped(query, out.intent, lang, scope);
+        let snapshot = {
+            let mut cache = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // LRU-ish cap, same rule as the local write path.
+            if cache.len() >= 500
+                && let Some(oldest) = cache
+                    .iter()
+                    .max_by_key(|(_, (at, _, _, _, _))| at.elapsed())
+                    .map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest);
+            }
+            let results: Vec<Merged> = out.results.iter().take(12).cloned().collect();
+            let total = results.len();
+            cache.insert(
+                key,
+                (
+                    Instant::now(),
+                    results,
+                    total,
+                    out.report.clone(),
+                    out.quality,
+                ),
+            );
+            // Snapshot and drop the mutex before JSON serialization + disk I/O.
+            cache.clone()
+        };
+        save_cache_disk(&snapshot);
     }
 
     /// Probe configured proxies in the background and seed their RTTs.
@@ -2638,10 +2682,14 @@ impl Searcher {
             save_cache_disk(&snapshot);
         }
 
-        self.lane_cache
+        let lane_snap = self
+            .lane_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .save();
+            .snapshot_for_save();
+        if let Some(snap) = lane_snap {
+            snap.write_snapshot();
+        }
 
         // Persist learned engine health once per search (single
         // small write; failures inside the loop are already
@@ -3947,6 +3995,13 @@ mod tests {
         assert_eq!(normalized, norm_query(query));
         assert_eq!(parsed_intent, intent);
         assert!(!keys.contains(&byok));
+
+        // Scoped BYOK cache keys isolate across provider configurations and parse cleanly.
+        let scoped_a = byok_cache_key_scoped(query, intent, None, "aaaa1111bbbb2222");
+        let scoped_b = byok_cache_key_scoped(query, intent, None, "cccc3333dddd4444");
+        assert_ne!(scoped_a, scoped_b);
+        assert_eq!(parse_cache_key(&scoped_a), (norm_query(query).as_str(), intent));
+        assert_eq!(parse_cache_key(&scoped_b), (norm_query(query).as_str(), intent));
     }
 
     // Uses nextest's process-per-test isolation for the cache root.

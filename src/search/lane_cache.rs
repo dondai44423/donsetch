@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const CAP: usize = 256;
 const MAX_FILE: u64 = 4 << 20;
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Entry {
     written: u64,
     ttl: u64,
@@ -15,7 +15,7 @@ struct Entry {
     hits: Vec<super::engines::Hit>,
 }
 
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct LaneCache {
     entries: HashMap<String, Entry>,
 }
@@ -46,7 +46,9 @@ impl LaneCache {
             .unwrap_or_default()
     }
 
-    pub fn save(&mut self) {
+    /// Prune expired/excess entries and clone a snapshot for disk persistence
+    /// so the caller can release the mutex before JSON serialization & I/O.
+    pub fn snapshot_for_save(&mut self) -> Option<Self> {
         let time = now();
         self.entries.retain(|_, e| valid(e, time));
         while self.entries.len() > CAP {
@@ -61,15 +63,21 @@ impl LaneCache {
             self.entries.remove(&key);
         }
         if crate::config::cfg().state.no_disk_state {
+            return None;
+        }
+        Some(self.clone())
+    }
+
+    /// Persist a previously snapshotted cache to disk atomically (no lock held).
+    pub fn write_snapshot(&self) {
+        if crate::config::cfg().state.no_disk_state {
             return;
         }
         let path = path();
-        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
         if let Ok(bytes) = serde_json::to_vec(self)
             && bytes.len() as u64 <= MAX_FILE
-            && crate::config::write_private(&tmp, &bytes).is_ok()
         {
-            let _ = std::fs::rename(&tmp, path);
+            let _ = crate::config::write_private_atomic(&path, &bytes);
         }
     }
 
