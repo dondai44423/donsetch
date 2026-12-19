@@ -84,6 +84,12 @@ runs:
 
     # One dependency cache per lane. A product edit or version bump can
     # reuse the exact entry. A dependency bump can reuse the native builds.
+    # The Ubuntu 22.04 release image defaults to Python 3.10. dep-hash
+    # reads Cargo manifests with tomllib, available since Python 3.11.
+    - uses: actions/setup-python@v7
+      if: inputs.cache == 'true'
+      with:
+        python-version: '3.12'
     - name: Cache key
       id: key
       if: inputs.cache == 'true'
