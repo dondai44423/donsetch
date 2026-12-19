@@ -1,5 +1,18 @@
 # Changelog
 
+## [5.7.16] - 2026-12-19
+
+### Fixed
+
+- Fetch and search explain how to replace misplaced or obsolete options. A cut-off page suggests the exact offset to continue reading or a smaller view. The [setup guide](https://github.com/dondai44423/donsetch/blob/v5.7.16/docs/setup.md#help-your-agent-choose-donsetch) includes instructions for agents that default to built-in tools (#524).
+- Fetch explains why it refuses HTTP Basic Auth and leaves credentials out of rejected URL results, batch headings and fetch traces. Use a separate authenticated browser for protected pages (#530).
+- The npm installer waits for TLS verification before using an HTTPS proxy tunnel. This avoids an unnecessary retry on the first download.
+
+### Development
+
+- Builds and tests can run on a configured server. Scoped tests compile fewer modules, and CI reuses unchanged native dependencies. Issue forms ask for the running version and redacted examples.
+- Updated serde to 1.0.230 (#525), Tokio to 1.54.2 (#526), Brotli to 9.1.5 (#527), psl to 2.1.279 (#528) and rcgen to 0.14.12 (#529).
+
 ## [5.7.15] - 2026-12-15
 
 ### Added
