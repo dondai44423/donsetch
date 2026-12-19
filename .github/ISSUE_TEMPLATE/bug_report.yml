@@ -1,41 +1,38 @@
----
 name: Bug report
-about: Report a bug in DonSeTch
+description: Report a reproducible problem in DonSeTch
 title: "[bug] "
-labels: bug
-assignees: ""
----
-
-## What happened
-
-<!-- A clear description of what went wrong. -->
-
-## What I expected
-
-<!-- What you expected to happen instead. -->
-
-## How to reproduce
-
-```bash
-# The exact command or MCP call that triggered the bug
-donsetch ...
-```
-
-## Environment
-
-- DonSeTch version: `donsetch --version` →
-- OS:
-- Rust version:
-- MCP client (Claude Code, Cursor, Pi, etc.):
-
-## structuredContent
-
-<!-- If this was a fetch/search/crawl call, paste the structuredContent JSON from the response. This has the diagnostic fields (verdict, status, engines, etc.) that pinpoint the issue. -->
-
-```json
-{}
-```
-
-## Extra context
-
-<!-- Screenshots, logs, or anything else relevant. -->
+labels: ["bug"]
+body:
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How can I reproduce it?
+      description: Include the command or MCP request and any relevant settings. Remove credentials, cookies, private URLs and personal data.
+    validations:
+      required: true
+  - type: textarea
+    id: observed
+    attributes:
+      label: What happened and what did you expect?
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: DonSeTch version
+      description: Run `donsetch --version` where the tool ran.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Where did it run?
+      description: Include the OS, laptop or server, container, MCP client and Rust version if built from source. For network problems, include the region and whether you used a proxy.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Result details
+      description: Paste the redacted [meta] JSON, structuredContent, CLI --json result or error text.
+      render: text

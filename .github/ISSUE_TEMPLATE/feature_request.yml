@@ -1,19 +1,23 @@
----
 name: Feature request
-about: Suggest a feature for DonSeTch
+description: Suggest a feature for DonSeTch
 title: "[feat] "
-labels: enhancement
-assignees: ""
----
-
-## What
-
-<!-- What feature would you like, and what problem does it solve? -->
-
-## Why
-
-<!-- Why is this useful? What can't you do today that this would enable? -->
-
-## How (if you have an idea)
-
-<!-- Suggested approach. Not required. -->
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: Which tool or workflow falls short today?
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What would a successful result look like?
+      description: A small example command or MCP call and the expected output help me test the change. Remove private data.
+    validations:
+      required: true
+  - type: textarea
+    id: approach
+    attributes:
+      label: Suggested approach or workaround

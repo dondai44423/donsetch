@@ -1,5 +1,5 @@
 blank_issues_enabled: true
 contact_links:
   - name: Security report
-    url: https://github.com/dondai44423/donsetch/blob/main/SECURITY.md
+    url: https://github.com/dondai44423/donsetch/blob/master/SECURITY.md
     about: Report security vulnerabilities privately — do not open a public issue.
