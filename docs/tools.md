@@ -6,6 +6,10 @@ Run `donsetch tools` for live MCP JSON schemas or `donsetch <command> --help` fo
 
 ## Fetch
 
+Use a public URL without a username or password. Since 3.2.4, fetch rejects credentials in the URL before it contacts the site. HTTP Basic Auth is unsupported, including with `tier2="force"`. Use a separate authenticated browser such as Bladebro for protected sites. Keep credentials out of prompts, shell history and shared logs.
+
+The old `tier` argument is rejected. Omit it for automatic browser fallback. Use `mode` on crawl only. If a full page is cut off, `next_action` shows how to continue at `next_offset` or request a smaller view. For links, pass `links="handles"` and reuse the returned handles in the same MCP session.
+
 ```bash
 donsetch fetch https://example.com
 donsetch fetch https://docs.python.org/3/library/asyncio-task.html --focus "cancel a task"
@@ -63,6 +67,8 @@ Returns clean Markdown (or a requested slice) across HTML, PDFs, feeds, JSON, pl
 - **Two transports, one contract:** the local engine answers by default. When it can only read a wall or an empty shell, tier 2 renders that one page in an owned Bladebro browser and judges the DOM exactly like a served document — a rendered challenge page is still a wall, and a rendered short page is content. `meta.transport` is how the content was obtained (`local`, `replay` for a saved API request sent without loading the page, `browser:laneN`, `browser:cache`), `meta.rendered`/`meta.rendered_age_ms` mark a rendered snapshot and its age, and `_meta` carries every escalation step (`tier2 skip|first|render|judge|harvest`). What a render proves is kept only where a local read proves it again — the browser's cookie jar (proven by a request that comes back as anything but a challenge) and the page's own request contract (proven by the replay that, on every use, re-checks its shape and that it is not a menu with the page itself among its entries); `donsetch browser status` shows each host's rung and how often it held, and `donsetch browser harvest off` (`[browser] harvest = "off"`) disables that capture for fastest single-page renders at the cost of repeating browser renders on sibling pages. `donsetch browser off` (or `[browser] tier = "off"`) keeps the local engine as the whole system; native Bladebro ships bundled with DonSeTch releases and auto-installs with SHA-256 verification when missing (or on demand via `donsetch browser install`).
 
 ## Search
+
+Search accepts neither `tier` nor `tier2`. Send related queries together with `query_variants` and pass the selected search handles to `web_fetch` in the same MCP session. In shell scripts use URLs and `--json` so a line limit such as `head` cannot cut off the result or its metadata.
 
 ```bash
 donsetch search "rust async cancellation" --intent code --max-results 5

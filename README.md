@@ -196,7 +196,9 @@ The CLI and MCP tools use the same engine. No account setup sits between install
 | `web_crawl` | A site model, a plan, or a bounded crawl with a digest and resumable job | `mode`, `focus`, `max_pages`, `job`, `handle` |
 | `web_screenshot` | A rendered PNG through an installed Chromium-family browser | `full_page`, `wait_ms`, `deadline_ms` |
 
-Your agent chooses what to read next. DonSeTch supplies the tools.
+If your agent keeps choosing built-in tools, add the [short routing instructions](docs/setup.md#help-your-agent-choose-donsetch) to its project instructions. Restart the session after an upgrade so the agent sees the current tools.
+
+Fetch accepts public URLs only. URLs with a username or password are rejected before any request. For HTTP Basic Auth or a signed-in page, use a separate browser such as Bladebro.
 
 > [!NOTE]
 > **What to expect from keyless local search:** Public search engines rate-limit aggressively, so some engines will go into cooldown or fail temporarily after use and need time to recover. Don't expect every engine to work without issues on every run—that's normal. Because DonSeTch spreads queries across multiple engines and routes around cooled-down ones, local search still produces usable results most of the time, which is enough for nearly all day-to-day work. If you run heavy, continuous research sessions, every local engine can end up rate-limited or in cooldown at once; for that workload, configure an [optional search provider / self-hosted SearXNG](#optional-keys) or a [proxy pool](#proxies-without-the-guesswork) (both available in `donsetch settings`).

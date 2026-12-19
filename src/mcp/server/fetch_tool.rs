@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use super::*;
 use crate::egress::request_route::RequestRoute;
 use crate::fetch::browser::trace::btrace;
+use crate::fetch::guards::display_fetch_url;
 
 /// State selected once for the whole call.
 struct FetchCall {
@@ -32,7 +33,8 @@ async fn fetch_with_budget(
         crate::fetch::browser::trace::write_as(
             &format!("f{fetch_id}"),
             format_args!(
-                "fetch: start {url} (tier2 {:?}, deadline {:?})",
+                "fetch: start {} (tier2 {:?}, deadline {:?})",
+                display_fetch_url(url),
                 args.get("tier2"),
                 deadline
             ),
@@ -56,7 +58,7 @@ async fn fetch_with_budget(
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .clone();
-                    let mut result = deadline_error(url);
+                    let mut result = deadline_error(display_fetch_url(url));
                     fold_trace_into_result(&mut result, prior);
                     result
                 },
@@ -67,6 +69,24 @@ async fn fetch_with_budget(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     drop(trace);
+    // Only the final reply knows whether a page window survived projection
+    // and history processing. Never replace an existing recovery instruction.
+    if let Some(state) = result.get_mut("structuredContent")
+        && let Some(next) = state["next_offset"].as_u64()
+        && state.get("next_action").is_none()
+        && state["ok"] != false
+        && !["focus", "section", "must_contain"]
+            .iter()
+            .any(|k| !args[*k].is_null())
+        && args["toc"] != true
+        && args["since_last"] != true
+    {
+        state["next_action"] = json!(if daemon.cli {
+            format!("continue with --offset {next}, or start a new read with --focus or --toc")
+        } else {
+            format!("continue with offset={next}, or start a new read with focus or toc=true")
+        });
+    }
     if link_mode(args) != LinkMode::Off {
         result["structuredContent"]["budget_scope"] =
             json!("rendered markdown, including link markup");
@@ -300,6 +320,7 @@ pub(super) async fn resolve_fetch_url(daemon: &Arc<Daemon>, raw: &str) -> Result
             })),
         ));
     }
+    let raw = display_fetch_url(raw);
     Err(tool_error_structured(
         format!("fetch: url must be http(s), got: {raw}"),
         "permanent",
@@ -374,6 +395,7 @@ pub(super) async fn fetch_multi(
     let (urls, results): (Vec<_>, Vec<_>) = futures_util::future::join_all(futs)
         .await
         .into_iter()
+        .map(|(url, result)| (display_fetch_url(&url).to_owned(), result))
         .unzip();
 
     let is_err = is_failure;
@@ -499,7 +521,7 @@ pub(super) fn render_fetch_batch(
                 if state.get("content_ok").and_then(Value::as_bool) == Some(false) {
                     o["content_ok"] = json!(false);
                 }
-                for field in ["next_offset", "read_status", "content_complete", "partial", "partial_reason", "items_found", "items_total", "must_contain", "focus", "section", "next_page", "next_page_kind", "lang", "rendered", "transport", "replay_contract", "transcript", "transcript_available"] {
+                for field in ["next_offset", "next_action", "read_status", "content_complete", "partial", "partial_reason", "items_found", "items_total", "must_contain", "focus", "section", "next_page", "next_page_kind", "lang", "rendered", "transport", "replay_contract", "transcript", "transcript_available"] {
                     if let Some(value) = state.get(field)
                         && !value.is_null()
                     {
@@ -800,6 +822,16 @@ fn fetch_input(url: &str) -> Result<url::Url, Value> {
         // would outrank the classifier and hide the operator's message.
         if matches!(error, FetchError::Denied { .. }) {
             return Err(policy_error_value(&error, url, None));
+        }
+        if !parsed_url.username().is_empty() || parsed_url.password().is_some() {
+            return Err(tool_error_structured(
+                "fetch: URL contains credentials. Basic Auth is unsupported",
+                "permanent",
+                Some(json!({
+                    "code": "guard.ssrf",
+                    "next_action": "remove the credentials for a public page or use a separate authenticated browser such as Bladebro",
+                })),
+            ));
         }
         return Err(tool_error_structured(
             error.to_string(),

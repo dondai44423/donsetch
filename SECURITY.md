@@ -60,9 +60,11 @@ Outbound requests include the requested research, version/update checks, and
 optional model downloads. DonSeTch has no telemetry collection.
 PDFium libraries are downloaded at build time; OCR models are
 retrieved when needed. Search downloads no model and never loads ONNX.
-Page reads launch no browser: when a challenge or application shell needs the
-page's own program, its scripts run in an embedded V8 inside the DonSeTch
-process. `web_screenshot` and `donsetch doctor --stealth --parity`
+Fetch rejects URLs containing a username or password and does not perform
+HTTP Basic Auth. The local reader runs page scripts in embedded V8. Fetch
+and crawl can also render pages in Bladebro unless you disable browser
+fallback with `donsetch browser off`. `web_screenshot` and
+`donsetch doctor --stealth --parity`
 (which loads tls.peet.ws) run page
 JavaScript inside the installed Chromium-family browser, so that browser and
 the operating system should be kept current.

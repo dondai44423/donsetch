@@ -118,9 +118,9 @@ const FETCH_PARAMS: &[ParamSpec] = &[
         kind: ParamKind::StrOrListMax(12),
         cli: CliKind::PositionalBulk,
         required: true,
-        help: "The page to read: an http(s) URL, or a handle from earlier output (S-handles from search, L-handles from links). Several URLs read in parallel as one batch (up to 12); each page gets the same view, and max_chars is the batch total.",
+        help: "Use a public http(s) URL without credentials (Basic Auth is unsupported), or a handle from earlier output (S-handles from search, L-handles from links). Several URLs read in parallel as one batch (up to 12); each page gets the same view, and max_chars is the batch total.",
         mcp_help: Some(
-            "http(s) URL or an S/L handle from earlier output; an array of up to 12 reads them in parallel, each with the same view, max_chars shared across them.",
+            "Public http(s) URL without credentials or S/L handle. Batch up to 12 in one array for parallel reads with one view and shared max_chars.",
         ),
     },
     ParamSpec {
@@ -284,7 +284,7 @@ const REMOVED_FETCH_PARAMS: &[(&str, &str)] = &[
     ),
     (
         "tier",
-        "tier was removed: escalation is automatic — a page the local engine can only read as a wall or a shell is rendered once in the owned browser, then judged like any other page (`donsetch browser off` turns it off)",
+        "tier was removed. Omit it for automatic fallback (tier2=\"auto\"). Use tier2=\"off\" for a browserless read or `donsetch browser off` to disable fallback globally.",
     ),
     (
         "actions",
@@ -297,7 +297,7 @@ const REMOVED_FETCH_PARAMS: &[(&str, &str)] = &[
     ),
     (
         "mode",
-        "mode was removed: set max_chars (about 4 characters per token)",
+        "mode was removed from web_fetch. Use web_crawl for site modes, or set max_chars to limit a page.",
     ),
     (
         "stitch",
@@ -683,7 +683,7 @@ pub static TOOLS: &[ToolSpec] = &[
         cli_cmd: "fetch",
         summary: "Read a URL as markdown, or only the part you need (in-process JS, PDF, honest failures)",
         description: "Read one URL, or up to 12 in parallel, as clean markdown: a web page (its scripts run in-process when it needs them), a PDF (scanned pages OCRed), a feed, or a JSON endpoint. Sites with a structured source (GitHub, Reddit, Stack Overflow, Wikipedia, npm/PyPI/crates.io and other registries, docs sites) come back from that source. Direct single-URL reads do not fetch or enforce robots.txt (use web_crawl, which enforces robots.txt by default, or configure [rules.url] for operator URL policy). Use web_search to find URLs and web_crawl for many pages of one site.\n\nViews, cheapest first. Every view reads the whole document and projects it, the same way for every kind of source:\n- must_contain: is it there? A phrase or /regex/, or up to 8 of them. Per term: found ×count, the sections it is in and excerpts; or not found, with a hint when a phrase's words are on the page apart. Verdict match, partial, no_match, or unverified when part of the page could not be read (a listing that loaded only some items, a document past the read limit), because then absence proves nothing. About 60 tokens instead of the page.\n- focus: where is it? Only the passages that answer the question, best first, grouped under their section path, each table row with its header. The header line names query words the page lacks. A miss returns the outline, never the page.\n- toc, then section: what is here, then one part. The outline numbers headings s1, s2, ... with sizes; section takes an id or heading text, subsections included; a miss returns the outline.\n- No view: the page.\nmax_chars caps the response (default 16000 characters); a cut-off response ends with next_offset, and the same call with offset continues it. For a url array max_chars is the batch total (default 48000). A paginated article names its next part in next_page.\n\nlinks keeps link targets: real URLs, or with \"handles\" short handles fetch accepts. since_last compares with your previous read of the URL and returns only what changed. image_text OCRs the first 4 content images into the document, so every view searches them. transcript appends a video's timestamped captions (off by default to save tokens). tier2 controls per-call browser rendering (auto|force|off). replay_contract=\"off\" loads the page instead of replaying a saved API request, and removes that request once the page is read. lang sets explicit Accept-Language / locale emulation. deadline_ms bounds the call.\n\nResponse: a leading [meta] JSON line, then the evidence. [meta] holds url (cite it), ok, content_ok, read_status (content, partial, thin, probe, focus, section, outline), content_complete, next_offset, next_page, the view's state (must_contain verdict and counts, focus passages kept of total, section id or not_found), changed, transport (replay: a saved API request was replayed, the page was not loaded, and content_complete is omitted), replay_contract (used, or after \"off\" saved, dropped, kept or none), and on failure code, errorKind and next_action. Login walls, paywalls, bot walls and missing pages fail fast and name what stopped them. Transport and timing diagnostics live in _meta.",
-        mcp_description: "Read a page, PDF or feed as markdown, or only the part needed. Starts with [meta] JSON, then evidence; cite [meta].url. ok:false, content_ok:false or thin:true is unresolved: follow next_action.\nCheapest view first:\n1. must_contain: per-term found ×count, sections, excerpts (unverified = unread part).\n2. focus: matching passages under §sN path; miss returns outline.\n3. Long page: toc (sN ids), then section=\"sN\".\n4. No view: page; use next_offset with offset. next_page + next_page_kind.\nWalls fail fast. Structured sources (GitHub, Reddit, SO, Wiki, registries) auto-used.",
+        mcp_description: "Read a page, PDF or feed as markdown, or only the part needed. Starts with [meta] JSON, then evidence; cite [meta].url. ok:false, content_ok:false or thin:true is unresolved: follow next_action.\nCheapest view first:\n1. must_contain: per-term found ×count, sections, excerpts (unverified = unread part).\n2. focus: matching passages under §sN path; miss returns outline.\n3. Long page: toc (sN ids), then section=\"sN\".\n4. No view: page; use next_offset with offset. next_page + next_page_kind.\nUse original GitHub, Reddit, Stack Overflow, wiki and registry URLs for structured reads. Browser fallback is automatic.",
         params: FETCH_PARAMS,
         examples: &[
             "donsetch fetch https://example.com/article",
@@ -700,7 +700,7 @@ pub static TOOLS: &[ToolSpec] = &[
         cli_cmd: "search",
         summary: "Web search : keyless aggregation or optional configured providers",
         description: "Web search: returns ranked URLs, titles and bounded evidence excerpts. Use it to choose sources; web_fetch reads their full content. read=1..3 reads excerpts from the leading pages inside the same call budget; unreadable pages keep their source snippets.\n\nOne query is the normal path. For an ambiguous, multilingual, exploratory, or hard-to-recall information need, add up to two query_variants: all searches run in parallel and come back as clearly separated result sets, with no automatic rewriting or guessed answers.\n\nLanguage is explicit: `lang` (en, uk, ne, pt-BR) selects the answer language; a region subtag is the only way to select a market. No language or country is inferred from the query's script. Omit it for the English default on Latin-script queries; a non-Latin query sends no language unless you set one.\n\nEach result is one compact evidence row: fetch handle (or raw URL), title, host, focused snippet, and a browser-cost warning only when relevant. Rank already represents DonSeTch's scoring decision, so per-engine scores and timing are not repeated in model context. A source census line names who answered and what every other source said (403, timeout, off-query): retrieval state, not a verdict on the list. Multi-query mode keeps one clearly labeled ranked section per formulation.\n\nDefault: keyless sources fused by cross-source consensus. Configured BYOK providers are preferred; keyless search remains the fallback. First-party interfaces join by answer shape: GitHub, Wikipedia, HN, OpenAlex, arXiv, Europe PMC, crates.io, npm, news, StackExchange, MDN. BYOK: providers configured via `donsetch keys` (Tavily/Exa/Serper/TinyFish/Parallel/BrightData) take over automatically (one provider; intent maps to its filters, and the keyless verticals do not join).\n\ndeadline_ms caps the whole call (honest deadline error, never a hang).\n\nResponse: content contains leading [meta] JSON and the ranked evidence list. State includes provider, a per-source census (id, items, status), plus rank, URL and optional fetch handle for each result; multi-query mode keeps those lists separate. Score, cache, provider, reranker and timing diagnostics live in _meta.\n\nAfter search: fetch the best result via its S-handle.",
-        mcp_description: "Discover ranked URLs, titles and snippets; fetch a candidate for its full text. A snippet supports only what it states. A sources census names who answered and what every other source said, so an incomplete set reads as incomplete. Fetch handles resolve directly in web_fetch; citation URLs accompany the evidence in the leading [meta] JSON.",
+        mcp_description: "Find ranked sources. Use query_variants for related searches and read=1..3 for page excerpts when snippets are thin. Pass result handles together to web_fetch for full text. Check [meta] for source failures and citation URLs. A snippet supports only what it states.",
         params: SEARCH_PARAMS,
         examples: &[
             "donsetch search rust async trait objects",
@@ -769,6 +769,11 @@ pub fn check_args(tool: &ToolSpec, args: &Value) -> Result<(), String> {
                 && let Some((_, note)) = REMOVED_FETCH_PARAMS.iter().find(|(n, _)| n == name)
             {
                 return Err((*note).into());
+            }
+            if tool.name == "web_search" && matches!(name.as_str(), "tier" | "tier2") {
+                return Err(format!(
+                    "remove {name} from web_search. Browser fallback applies to web_fetch only."
+                ));
             }
             return Err(format!(
                 "unknown parameter {name:?}; use the current tools/list schema"

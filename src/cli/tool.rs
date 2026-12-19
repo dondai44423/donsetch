@@ -5,6 +5,7 @@
 //! Zero logic duplication : all behavior lives in the core.
 
 use crate::DISPLAY_NAME;
+use crate::fetch::guards::display_fetch_url;
 use crate::mcp::server::{self, Daemon};
 use crate::spec;
 use base64::Engine as _;
@@ -109,7 +110,33 @@ pub async fn run(cmd: &str, args: &[String]) -> u8 {
                 return EXIT_OK;
             }
             _ => {
-                crate::diag!("{e}");
+                // Only advise on the flag clap actually rejected. A query can
+                // legitimately contain a flag name after the -- separator.
+                use clap::error::{ContextKind, ContextValue};
+                let hint = match e.get(ContextKind::InvalidArg) {
+                    Some(ContextValue::String(arg))
+                        if e.kind() == ClapErrorKind::UnknownArgument =>
+                    {
+                        match (cmd, arg.as_str()) {
+                            ("fetch", "--tier") => Some(
+                                "remove --tier for automatic browser fallback, or use --tier2 auto. Use --tier2 off for a browserless read.",
+                            ),
+                            ("fetch", "--mode") => Some(
+                                "use donsetch crawl --mode for a site, or fetch --max-chars to limit a page.",
+                            ),
+                            ("search", "--tier" | "--tier2") => Some(
+                                "remove --tier or --tier2. Browser fallback applies to fetch only.",
+                            ),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(hint) = hint {
+                    crate::diag!("[{cmd}] error: {hint}");
+                } else {
+                    crate::diag!("{e}");
+                }
                 return EXIT_PERMANENT;
             }
         },
@@ -285,6 +312,8 @@ async fn run_bulk_fetch(
             *worst = code;
         }
     };
+    // These labels are also printed when the server refused a URL.
+    let urls: Vec<_> = urls.iter().map(|url| display_fetch_url(url)).collect();
     if json_mode {
         let mut out = Vec::new();
         let mut worst = EXIT_OK;
@@ -293,7 +322,7 @@ async fn run_bulk_fetch(
                 Ok(v) => {
                     let exit = exit_code_of(v);
                     rank_exit(exit, &mut worst);
-                    out.push(render_json_envelope(v, &urls[i]));
+                    out.push(render_json_envelope(v, urls[i]));
                 }
                 Err((code, msg)) => {
                     rank_exit(EXIT_PERMANENT, &mut worst);
@@ -433,7 +462,10 @@ fn tool_activity_label(cmd: &str, args: &Value) -> String {
                         .or_else(|| v.as_array().and_then(|a| a.first()).and_then(Value::as_str))
                 })
                 .unwrap_or("target");
-            format!("Fetching {}\u{2026}", short_host_or_text(target, 42))
+            format!(
+                "Fetching {}\u{2026}",
+                short_host_or_text(display_fetch_url(target), 42)
+            )
         }
         "search" => {
             let q = args.get("query").and_then(Value::as_str).unwrap_or("");
@@ -545,6 +577,9 @@ fn stats_line(cmd: &str, result: &Value, content_len: usize) -> String {
                 && off > 0
             {
                 parts.push(format!("next_offset {off}"));
+                if let Some(action) = sc.get("next_action").and_then(Value::as_str) {
+                    parts.push(action.to_owned());
+                }
             }
             // The outcome for the saved contract after `--replay-contract off`.
             // "used" marks a replay, for which the line has `fetch: replay`.

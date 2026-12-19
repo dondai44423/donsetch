@@ -82,6 +82,18 @@ Safety guarantees across every harness:
 
 The same interactive wizard is also available inside `donsetch settings` → **Server** → **Connect AI Agents** (`donsetch settings server`).
 
+### Help your agent choose DonSeTch
+
+Connecting the server makes the tools available. To give them priority, put this in the instructions your client reads, such as `AGENTS.md`, `CLAUDE.md` or `GEMINI.md`.
+
+> Prefer DonSeTch MCP for public web research. It returns source passages and links I can check.
+> - Search with `web_search`. Use `query_variants` for alternatives and `read=1` to include evidence from the first page when snippets are thin.
+> - Pass up to 12 URLs or result handles together to `web_fetch`. Use the original Reddit URL for structured threads. For long pages, use `focus`, check a phrase with `must_contain`, or start with `toc` and read a `section`.
+> - For one site, use `web_crawl` to map, plan or read multiple pages. Use `web_screenshot` when the layout matters.
+> - Keep the first `[meta]` line. Follow `next_action` on failure. Continue a cut-off read with `offset=next_offset` and the same view. Use `deadline_ms` on fetch and search instead of killing the command.
+
+Restart the session after upgrading. Check the version in the MCP initialize response if it differs from `donsetch --version`. Remove old `tier` examples from saved prompts. Fetch uses `tier2="auto"` by default. Only the Hermes plugin manages the client's built-in web tools.
+
 ### Manual setup (any MCP client)
 
 Standard MCP JSON (Claude Code, Claude Desktop, Oh My Pi, Cursor, VS Code, Windsurf, `.mcp.json`):
