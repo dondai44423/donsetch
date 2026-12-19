@@ -3,8 +3,11 @@
 import re
 import subprocess
 import sys
+import tempfile
 import tomllib
 from pathlib import Path
+
+from build_runner import build_runner
 
 MANIFESTS = {
     "Cargo.toml": 'version = "{}"',
@@ -64,15 +67,33 @@ def bump(version):
     expected = tomllib.loads(before[lock].decode())
     product = next(p for p in expected["package"] if p["name"] == "donsetch")
     product["version"] = version
+    runner = build_runner()
     try:
         for path, contents in after.items():
             path.write_bytes(contents)
-        subprocess.run(["cargo", "update", "--offline", "-p", "donsetch", "--precise", version], check=True)
-        if tomllib.loads(lock.read_text(encoding="utf-8")) != expected:
+        command = ["cargo", "update", "--offline", "-p", "donsetch", "--precise", version]
+        if runner:
+            # Only the build host is guaranteed to have the current registry.
+            # Read back the lock from the same job before another sync can run.
+            updated = subprocess.check_output(
+                [runner, "sh", "-ec", '"$@" >&2; cat Cargo.lock', "release", *command]
+            )
+        else:
+            subprocess.run(command, check=True)
+            updated = lock.read_bytes()
+        if tomllib.loads(updated.decode()) != expected:
             sys.exit("ship: unexpected lockfile changes, resolve dependencies separately")
+        if runner:
+            if lock.read_bytes() != before[lock]:
+                sys.exit("ship: Cargo.lock changed during release preparation")
+            # Replace only after a complete write. Leave any concurrent edit alone.
+            with tempfile.TemporaryDirectory(dir=lock.parent) as temp:
+                candidate = Path(temp) / lock.name
+                candidate.write_bytes(updated)
+                candidate.replace(lock)
     except BaseException:
         for path, contents in before.items():
-            if path == lock or path.read_bytes() == after[path]:
+            if (path == lock and not runner) or (path != lock and path.read_bytes() == after[path]):
                 path.write_bytes(contents)
         raise
     git("add", "--", *MANIFESTS, "Cargo.lock")

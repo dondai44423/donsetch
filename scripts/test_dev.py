@@ -125,5 +125,21 @@ class TestShip(unittest.TestCase):
                         with self.assertRaises(error):
                             ship.bump("1.0.1")
                     self.assertEqual(before, {p: p.read_bytes() for p in before})
+                # A remote job returns bytes. A failed or dirty response must
+                # leave the original files intact and never create a commit.
+                valid = before[lock].replace(b"1.0.0", b"1.0.1")
+                with mock.patch.object(ship, "build_runner", return_value="/runner"), \
+                     mock.patch.object(ship, "git") as git, \
+                     mock.patch.object(subprocess, "check_output") as remote:
+                    remote.return_value = valid + b"unexpected = true\n"
+                    with self.assertRaises(SystemExit):
+                        ship.bump("1.0.1")
+                    self.assertEqual(before, {p: p.read_bytes() for p in before})
+                    git.assert_not_called()
+                    remote.return_value = valid
+                    ship.bump("1.0.1")
+                    self.assertEqual(lock.read_bytes(), valid)
+                    self.assertEqual(remote.call_args.args[0][0], "/runner")
+                    git.assert_called_with("commit", "-qm", "chore(release): 1.0.1")
             finally:
                 os.chdir(old)
