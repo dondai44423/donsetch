@@ -467,13 +467,26 @@ function requestThroughProxy(target, proxy, extraHeaders = {}) {
           'User-Agent': 'donsetch-npm-installer',
           ...extraHeaders,
         },
-        // No `agent` key: Node uses createConnection only when no agent
-        // is in use, and closes the tunnel socket once the response ends.
-        createConnection: () => tls.connect({
-          socket,
-          host: target.hostname,
-          servername: net.isIP(target.hostname) ? undefined : target.hostname,
-        }),
+        // An established CONNECT socket can already have handshake bytes
+        // waiting. Hand it to HTTP only after TLS verifies the peer so Node
+        // doesn't reject those bytes as a stale response from an idle socket.
+        createConnection: (_options, ready) => {
+          const secure = tls.connect({
+            socket,
+            host: target.hostname,
+            servername: net.isIP(target.hostname) ? undefined : target.hostname,
+          });
+          const timeout = () => secure.destroy(new Error('proxy TLS handshake timeout'));
+          function finish(err) {
+            secure.removeListener('timeout', timeout);
+            secure.removeListener('error', finish);
+            secure.removeListener('secureConnect', finish);
+            ready(err, secure);
+          }
+          secure.setTimeout(REQUEST_TIMEOUT_MS, timeout);
+          secure.once('error', finish);
+          secure.once('secureConnect', finish);
+        },
       }, resolve);
       req.setTimeout(REQUEST_TIMEOUT_MS, () => req.destroy(new Error('request timeout')));
       req.on('error', (err) => reject(tagTransportError(err)));
