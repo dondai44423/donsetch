@@ -2,7 +2,7 @@
   "tools": [
     {
       "name": "web_fetch",
-      "description": "Read a page, PDF or feed as markdown, or only the part needed. Starts with [meta] JSON, then evidence; cite [meta].url. ok:false, content_ok:false or thin:true is unresolved: follow next_action.\nCheapest view first:\n1. must_contain: per-term found ×count, sections, excerpts (unverified = unread part).\n2. focus: matching passages under §sN path; miss returns outline.\n3. Long page: toc (sN ids), then section=\"sN\".\n4. No view: page; use next_offset with offset. next_page + next_page_kind.\nWalls fail fast. Structured sources (GitHub, Reddit, SO, Wiki, registries) auto-used.",
+      "description": "Read a page, PDF or feed as Markdown. Cite [meta].url. For ok:false, content_ok:false or thin:true follow next_action.\nCheapest view first:\n1. must_contain: per-term found ×count, sections, excerpts (unverified = unread part).\n2. focus: matching passages under §sN path; miss returns outline.\n3. Long page: toc (sN ids), then section=\"sN\".\n4. No view: page; use next_offset with offset. next_page + next_page_kind.\nUse original Reddit, GitHub, SO, wiki and registry URLs. Browser fallback is automatic.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -19,7 +19,7 @@
                 "maxItems": 12
               }
             ],
-            "description": "http(s) URL or an S/L handle from earlier output; an array of up to 12 reads them in parallel, each with the same view, max_chars shared across them."
+            "description": "Public http(s) URL without credentials or S/L handle. Batch up to 12 in one array for parallel reads with one view and shared max_chars."
           },
           "must_contain": {
             "anyOf": [
@@ -124,7 +124,7 @@
     },
     {
       "name": "web_search",
-      "description": "Discover ranked URLs, titles and snippets; fetch a candidate for its full text. A snippet supports only what it states. A sources census names who answered and what every other source said, so an incomplete set reads as incomplete. Fetch handles resolve directly in web_fetch; citation URLs accompany the evidence in the leading [meta] JSON.",
+      "description": "Find ranked sources. Use query_variants for related searches and read=1..3 for page excerpts when snippets are thin. Pass result handles together to web_fetch for full text. Check [meta] for source failures and citation URLs. A snippet supports only what it states.",
       "inputSchema": {
         "type": "object",
         "properties": {
