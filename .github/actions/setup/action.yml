@@ -38,8 +38,10 @@ runs:
         args=(--profile minimal --no-self-update)
         for c in $COMPONENTS; do args+=(--component "$c"); done
         rustup toolchain install "$ch" "${args[@]}"
-        rustup default "$ch"
-        rustc -vV
+        # Avoid a second install of rust-toolchain.toml's developer tools.
+        # Only the lint job requested clippy and rustfmt.
+        echo "RUSTUP_TOOLCHAIN=$ch" >> "$GITHUB_ENV"
+        RUSTUP_TOOLCHAIN="$ch" rustc -vV
 
     - uses: actions/setup-go@v7
       if: runner.os != 'Windows'
@@ -75,17 +77,13 @@ runs:
 
     # GitHub's releases/download path 504s now and then (2026-11-08: every
     # platform, for hours). build.rs retries the PDFium and ONNX prebuilts
-    # through the API asset URL on its own, and every job retries its first
-    # compile once after a pause. A longer outage needs a local mirror of the v8
+    # through the API asset URL on its own, and the compile wrapper retries
+    # download failures once. A longer outage needs a local mirror of the v8
     # archive (scripts/release-mirror.py, RUSTY_V8_MIRROR): not run here, because
     # v8's build script treats the mirror as its ONLY source, not a fallback.
 
-    # The cache is dependencies only: one entry per lane, keyed by the
-    # dependency hash (this crate's own version and sources excluded, so a
-    # release commit and every source edit hit it exactly) and the compiler. A
-    # dependency bump falls back to the lane's previous entry and recompiles only
-    # what changed; save-cache then replaces the old entry, so a lane never holds
-    # more than one. See .github/workflows/ci.yml for the size budget.
+    # One dependency cache per lane. A product edit or version bump can
+    # reuse the exact entry. A dependency bump can reuse the native builds.
     - name: Cache key
       id: key
       if: inputs.cache == 'true'
@@ -93,7 +91,19 @@ runs:
       run: |
         dep=$(python3 scripts/dep-hash.py)
         rc=$(rustc -vV | sed -n 's/^commit-hash: \(.\{8\}\).*/\1/p')
-        echo "key=v1-${{ inputs.lane }}-$dep-$rc" >> "$GITHUB_OUTPUT"
+        # Cargo checks source mtimes for path dependencies. A fresh checkout
+        # otherwise rebuilds BoringSSL and wreq even on an exact cache hit.
+        # Both exact and fallback keys must match the entire vendor tree.
+        vendor=$(git rev-parse HEAD:crates/fetch/vendor)
+        prefix="v1-${{ inputs.lane }}-$vendor-$rc-"
+        echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
+        # Keep a compiled fetch library only in binary builds. A fetch edit
+        # falls back to the common dependencies and gets a new exact key.
+        key="$prefix$dep"
+        if [[ "${{ inputs.lane }}" == build-* ]]; then
+          key="$key-$(git rev-parse HEAD:crates/fetch)"
+        fi
+        echo "key=$key" >> "$GITHUB_OUTPUT"
     - name: Restore dependency cache
       id: restore
       if: inputs.cache == 'true'
@@ -105,4 +115,12 @@ runs:
           ~/.cargo/registry/cache
           ~/.cargo/git/db
         key: ${{ steps.key.outputs.key }}
-        restore-keys: v1-${{ inputs.lane }}-
+        restore-keys: ${{ steps.key.outputs.prefix }}
+    - name: Reuse unchanged dependencies
+      if: inputs.cache == 'true' && steps.restore.outputs.cache-matched-key != ''
+      shell: bash
+      env:
+        RESTORED_KEY: ${{ steps.restore.outputs.cache-matched-key }}
+        EXPECTED_KEY: ${{ steps.key.outputs.key }}
+        LANE: ${{ inputs.lane }}
+      run: bash scripts/ci-restore.sh

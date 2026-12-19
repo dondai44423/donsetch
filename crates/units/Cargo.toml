@@ -1,0 +1,23 @@
+[package]
+name = "donsetch-units"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "AGPL-3.0-only"
+
+# Only an explicit -p donsetch-units --lib runs this harness. The workspace
+# suite runs the same tests in their original product modules.
+[lib]
+path = "modules.rs"
+test = false
+doctest = false
+
+[dev-dependencies]
+config = { version = "0.15", default-features = false, features = ["toml"] }
+dirs = "6"
+encoding_rs = "0.8.35"
+regex = "1"
+scraper = "0.29.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+url = "2"

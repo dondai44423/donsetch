@@ -4,33 +4,47 @@ DonSeTch is licensed under AGPL-3.0-only; all contributions are accepted under t
 
 ## Prerequisites & build shapes
 
-Requires **Rust 1.98+** (pinned in `rust-toolchain.toml`), **Go 1.22+**, **NASM**, **LLVM/Clang (`libclang`)**, and **CMake** — see [setup.md](docs/setup.md#build-from-source) for per-OS install commands.
-
-```bash
-just bin              # edit-loop binary: target/fast/donsetch (seconds warm)
-just bin-dist         # shipped binary shape: target/dist-thin/donsetch (opt-level 3, panic=abort)
-cargo build --release # local thin-LTO release build
-```
-
-Two Cargo profiles power the workflow: `fast` (workspace opt-level 0, deps opt-level 1, no debuginfo, 16 codegen units — shared by local loops and CI test lanes) and `dist-thin` (what CI ships and nightly heavy tests run against). Avoid bare `cargo test` or repeated `cargo build --release` during iteration: they compile separate target graphs and break process-per-test isolation.
+The build host needs the Rust toolchain pinned in `rust-toolchain.toml`, Go 1.22+, NASM, LLVM/Clang and CMake. See [setup](docs/setup.md#build-from-source) for native prerequisites. The edit loop uses `just`, `cargo-nextest`, Python 3.11+ and a POSIX shell.
 
 ## Development workflow
 
-Climb only as far up the ladder as your change needs:
+**Run `just` first, from the repository root.** It prints the selected runner. In a checkout configured for remote work, the following split applies to people and agents, including when reproducing an issue.
 
-```bash
-just check              # type-check workspace, no optional features (~1 s warm)
-just t crawl::frontier  # scoped nextest run, no optional features (~2 s warm)
-just check-all          # type-check all targets with ocr,http
-just tf crawl::frontier # scoped nextest run with ocr,http
-just test               # full default suite with ocr,http (~35 s warm)
-just all                # pre-push gate: guard + fmt-check + check + lockgate + lint + budget-static
-```
+| Where | Work |
+|---|---|
+| Editing machine | Read and edit files, use `just fmt` to format, review diffs and handle Git and GitHub. |
+| Build server | Compile, lint, test, build packages, run binaries, reproduce issues, benchmark and run browser probes. |
 
-- **Feature split:** `just check` and `just t` omit `ocr,http` (386 vs 572 crates) for fast fetch/search/crawl iteration; `just all` compiles and lints both feature sets before push.
-- **Scoped fetch-crate tests:** `sh scripts/budget.sh cargo nextest run --cargo-profile fast --locked -p donsetch-fetch`.
-- **Resource wrapper & caching:** `Justfile` routes builds through `scripts/budget.sh` (sizing parallel jobs to `MemAvailable`, forwarding job caps to CMake/Make/NASM, and auto-enabling `sccache` / `rust-sccache` when installed) and `scripts/guard.sh` (keeping `target/` under 55 GB). Override with `BG_JOBS=<n>` or `BG_CORES=<set>`.
-- **Test budgets (`tests/budget.json`):** `.config/nextest.toml` excludes heavy PDF, soak, and clock tests from `just test` (run them via `just th <name>` or `just heavy`; test release-opt behavior via `just tdist <expr>`). `tests/budget.json` caps single-test duration, total CPU, and fixture size — keep new tests specific and under ~2 s, or place corpus/clock tests in the heavy set. Inspect with `just budget`; tighten ceilings with `just ratchet`.
+Use the recipes below from the editing machine. For any other check use `just on <command> [args...]`. For example, run `just bin` and then `just on target/fast/donsetch --version`. To run a pipeline or expand variables on the server, quote the whole script as one argument to `just on sh -ec '…'`.
+
+The runner copies current sources, including uncommitted edits, when a queued job starts. The server copy is disposable. Keep code changes in the editing checkout. Inspect build outputs with `just on` and disk use with `just space`. Keep credentials, browser profiles and private captures out of test inputs. Record which machine ran each reproduction.
+
+**If the runner is missing, unexpected or unreachable, stop and report the failure.** Never bypass the runner, retry locally or use an old laptop binary. `git config --local --get build.runner` shows the selected executable. A machine can require its absolute path in `~/.config/build-runners/donsetch`. The workflow checks this file even in a new clone. Independent contributors and CI without either setting run on their own machine.
+
+Run `just dev <module-or-file>` while editing. It compiles the selected test target, runs matching tests in separate processes and fails on zero matches. No preliminary check or build is needed. Run one Cargo command at a time per checkout because concurrent builds wait on the same target directory.
+
+| Change | Command |
+|---|---|
+| Product unit | `just dev search::coverage` or `just dev src/crawl/frontier.rs` |
+| OCR or HTTP | `just dev-full src/mcp/http.rs` |
+| Fetch crate | `just dev crates/fetch/src/cache_tests.rs` |
+| CLI entry point | `just dev src/main.rs` |
+| Integration test | `just dev tests/it/fetch_views.rs` |
+| Name across product targets | `just t <filter>` or `just tf <filter>` with OCR and HTTP |
+| Installer or Hermes | `just npm-test` or `just hermes-test` |
+| Type checking only | `just check` for core or `just check-all` for all targets with OCR and HTTP |
+| Live CLI smoke | `just bin` builds `target/fast/donsetch` on the build machine |
+| Release behavior | `just bin-dist` builds the shipped profile or `just tdist <filter>` runs an optimized test |
+| Handoff | `just ready` for a handoff. For a push the enabled hook chooses checks automatically. |
+
+**A scope matches test names.** A file selects its conventional Rust module. Use the test module when the tests live elsewhere. A library root or integration entry point selects that entire target. If a change affects callers, run their scope too. `just dev` uses [a test-only crate](crates/units/modules.rs) for independent modules. It compiles the original source and tests without linking the network, V8 or PDF stack. Wider scopes and `dev-full` use the product. The workspace suite always exercises the production modules. `just loop-report <scope>` times two runs and stops on failure.
+
+**Finish once.** `just ready` checks local commits since the common ancestor with `origin/master` and uncommitted changes, including new files. The push hook uses the outgoing commit range and checks for private files, debug probes, JavaScript syntax and matching versions. Docs need no build. Installer and plugin edits run their own tests in parallel with any Rust checks. Other edits run `just all` for storage, fixtures, routing, formatting, locked core compilation and full-feature Clippy. CI also lints the core build.
+
+- Use `just test` for the full default workspace suite. Bare `cargo test` shares process state and builds another profile.
+- Measure test execution separately from queue and transfer time. Run a heavy case with `just th <filter>` or the nightly set with `just heavy`. [Test budgets](tests/budget.json) cover duration, CPU and fixture size. `just budget` measures them and `just ratchet` tightens them.
+- On Linux x64, `just seed-v8` after a product build copies the verified V8 library into Cargo’s shared download cache for fresh targets and worktrees. It leaves existing entries alone.
+- The [resource wrapper](scripts/budget.sh) limits parallel jobs, supports `BG_JOBS` and `BG_CORES` and uses sccache when installed. `just space` reports disk usage. The [storage guard](scripts/guard.sh) keeps incremental work for two weeks between edits. At the storage limit it retires stale binaries first and shortens retention to three days.
 
 ### CI & releases (`.github/workflows/ci.yml`)
 
@@ -39,14 +53,16 @@ Branch protection requires one check: **`gate`**.
 | Trigger | Pipeline work |
 |---|---|
 | Docs-only push or PR | Skips compile/test; `gate` passes immediately |
-| Code push or PR | `lint` (fmt, cargo-deny, static budget, clippy with and without `ocr,http`) + Linux x86_64 test suite (~5 min warm) |
+| npm or Hermes changes alone | Installer and plugin tests without a Rust build |
+| Other code push or PR | `lint` (fmt, cargo-deny, static budget, clippy with and without `ocr,http`) + Linux x86_64 test suite |
 | Platform-touching push or PR (`mcp`, `profile`, `pdf`, `browser`, `cli`, `paths`, `onnx`, `crates/fetch/`, `build.rs`, `Cargo.*`, `npm/`, `.github/`) | Above + macOS arm64 and Windows x86_64 platform suites |
 | Release commit or nightly | All three OS suites + all five release binaries built and checked by `scripts/gates.sh` |
 
-Newer `master` pushes cancel unfinished non-release runs. Trigger platform/binary checks manually on a branch with `gh workflow run ci.yml --ref <branch> -f platforms=true -f build=true`. Keep GitHub Actions cache usage within the 10 GB pool (`gh cache list`).
+Newer `master` pushes cancel unfinished non-release runs. Trigger platform/binary checks manually on a branch with `gh workflow run ci.yml --ref <branch> -f platforms=true -f build=true`. The shared cache prioritizes lint, tests and four release builds. Nightly heavy tests read the Linux x64 release cache. Linux ARM64 builds cold. Restores require matching vendored sources and compiler. Binary builds can also reuse the fetch library when its full source tree and dependencies match. The product always rebuilds with the current commit.
 
 - **Windows & cross-checking:** native Windows CI (`msvc`) is authoritative because embedded V8 prevents a full Linux→Windows cross-check; `Justfile` retains `just win-check-core` / `just win-check` (`mingw-w64`) for partial `#[cfg(windows)]` checks. On Windows, run `just` inside Git Bash or wrap `just` in PowerShell `$PROFILE` (`function just { just.exe --shell "C:\Program Files\Git\bin\sh.exe" @args }`) — never add Git's `usr\bin` to global `PATH`.
-- **Shipping (maintainer):** `just ship <version>` verifies `CHANGELOG.md`, bumps `Cargo.toml`, `Cargo.lock`, and `npm/package.json`, and pushes `chore(release): <version>`. CI gates all platforms and binaries before tagging, publishing the GitHub Release, and dispatching `npm-publish.yml` (`just runs` checks status; `gh run rerun <id> --failed` or `gh workflow run npm-publish.yml -f tag=v<version>` retries).
+- **Shipping (maintainer)** — On `master`, commit the fixes and the matching changelog section locally. Run `just ship <version>` once. It checks the remote branch and tag, updates all three manifests and the lockfile offline, and pushes the commits together. All platforms must pass before the GitHub release. npm and Docker publish independently.
+- **Recovery** — If the push was rejected, fix the cause and retry the same version. `just runs` shows the current commit’s push and publication jobs, failed steps and published versions. Retry transient CI failures with `gh run rerun <id> --failed`. A code failure needs a fix and another push. No new version is needed before the tag exists.
 
 ## What belongs in DonSeTch
 
@@ -64,9 +80,9 @@ Newer `master` pushes cancel unfinished non-release runs. Trigger platform/binar
 
 1. Branch from `master` (`feat/…`, `fix/…`, `docs/…`) and use Conventional Commits (`feat(search): …`, `fix: …`, `docs: …`, `!` for breaking changes).
 2. Place unit tests in inline `#[cfg(test)]` modules and integration tests under `tests/it/` (registered in `tests/it/main.rs` so they share one test binary — never add new top-level `tests/*.rs` binaries).
-3. Run scoped tests + `just all` for code changes (docs-only PRs need no build/test run) and ensure CI `gate` is green.
+3. Follow the [development workflow](#development-workflow) and ensure CI `gate` is green.
 
-When filing issues, include `donsetch --version`, the target URL or query, and the `[meta]` JSON receipt (`verdict` for walls; `engines` and `weak` for search).
+When filing issues, identify where the command ran, redact secrets and include `donsetch --version`, the target URL or query, and the `[meta]` JSON receipt (`verdict` for walls; `engines` and `weak` for search).
 
 ## Maintainers & CODEOWNERS
 

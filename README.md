@@ -373,6 +373,10 @@ Settings live in `donsetch.toml`. Precedence: defaults â†’ legacy environment â†
 
 [Config paths, browser setup, Docker, HTTP transport, and troubleshooting â†’](docs/setup.md)
 
+## Development
+
+**Run `just` first.** It shows where the checkout sends builds and tests. In a server-backed checkout, edit and review files here. Use the [development workflow](CONTRIBUTING.md#development-workflow) for all builds, tests, benchmarks and browser checks. [Coding agents](AGENTS.md) follow the same workflow.
+
 ## Documentation
 
 | Guide | What's inside |
@@ -386,7 +390,7 @@ Settings live in `donsetch.toml`. Precedence: defaults â†’ legacy environment â†
 | [Firecrawl Cloud comparison](docs/firecrawl-comparison.md) | Fetch, crawl and search results, examples, environment, and methodology. |
 | [Local rules](docs/rules.md) | Refuse a host before fetching and give the agent your instructions. |
 | [Bright Data](docs/brightdata.md) | Optional SERP and Web Unlocker setup. |
-| [Contributing](CONTRIBUTING.md) | Development loop, tests, PRs, and releases. |
+| [Development workflow](CONTRIBUTING.md#development-workflow) | Build host, tests, issue reproduction, PRs and releases. |
 
 ## Support the project
 

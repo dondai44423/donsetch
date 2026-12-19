@@ -16,15 +16,19 @@ Same binary, same 30 hosts, same cadence.
 
 ## Run
 
+Follow the [development workflow](../../CONTRIBUTING.md#development-workflow).
+These historical commands assume a compatible v4 binary already exists on
+the build host. Each full arm occupies the shared builder for 24 hours.
+
 ```bash
 # smoke (harness only)
-DONSETCH_BIN=target/release/donsetch \
+just on env DONSETCH_BIN=target/release/donsetch \
   python3 bench/improve/soak.py --cycles 3 --interval 120 --limit 5
 
 # real 24h (both arms, sequential)
-DONSETCH_BIN=target/release/donsetch \
+just on env DONSETCH_BIN=target/release/donsetch \
   python3 bench/improve/soak.py --hours 24 --interval 1800
-DONSETCH_BIN=target/release/donsetch \
+just on env DONSETCH_BIN=target/release/donsetch \
   python3 bench/improve/soak.py --mode off --hours 24 --interval 1800
 ```
 

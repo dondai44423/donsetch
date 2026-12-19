@@ -42,5 +42,5 @@ flowchart TD
 
 ## Testing & fixed decisions
 
-- Pure `RuleSet` compile/match/`validate_url_basic_with_policy` tests run anywhere; tests reading process-wide `rules()` require `cargo nextest` isolation and state so in comments.
+- Use the [development workflow](../CONTRIBUTING.md#development-workflow) for rule tests. Tests reading process-wide `rules()` require nextest isolation and state so in comments.
 - **Do not reopen:** rules ship empty; pattern-keyed TOML map with `enabled = false` tombstones; broken rules fail startup; no catch-all pattern; `--ignore-rules` is CLI-only; search hits are never dropped or reordered; `kind` is restricted to `walled` or `permanent` (never `transient`).

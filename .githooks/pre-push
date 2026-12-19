@@ -1,31 +1,10 @@
 #!/usr/bin/env bash
-# Pre-push net: the cheap checks that catch the expensive sins.
-# Runs in seconds. If any check fails the push is refused.
-#   - formatted code (the #1 CI-kill: hand-formatted hunks)
-#   - no debug probes left in the tree (the [xprobe] class)
-#   - compiles on BOTH feature sets (the cfg-twin class: a binding
-#     gated behind a feature and consumed unconditionally only
-#     breaks the no-features build, exactly what killed two CI runs)
-#   - no internal docs staged (design/ status.md project.md never
-#     go public)
-#   - no version drift between the manifests (Cargo.toml vs
-#     npm/package.json must always agree)
-#   - target/ stays under its storage ceiling (scripts/guard.sh:
-#     incremental caches, retired profiles, clean review worktrees)
+# Reject cheap packaging errors before running the same gate as local edits.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
-# CPU citizenship (status.md mechanic 5): the checks below are cargo
-# commands, so they ride the SAME budget wrapper as the Justfile
-# recipes. The wrapper exports the job caps into build scripts and leaves
-# the whole machine to the build inside `nice`/`ionice`, so the live
-# session still wins every contention. A bare `nice cargo ...` here was the
-# old "looks capped" form that still let rustc codegen threads and
-# boring-sys's make -j$(nproc) take every core.
-net() { sh scripts/budget.sh "$@"; }
-
 staged=$(git diff --cached --name-only; git diff --name-only origin/master..HEAD 2>/dev/null || true)
-if echo "$staged" | rg -q '^(design/|status\.md|project\.md)'; then
+if echo "$staged" | rg -q '^(design/|(docs/)?(status|project)\.md$|docs/(search|crawl)\.md$)'; then
   echo "pre-push: internal docs staged (design/ status.md project.md are gitignored and private)"
   exit 1
 fi
@@ -33,17 +12,6 @@ if rg -n '\[[a-z]probe\]' src/ --glob '!tests/**' -q; then
   echo "pre-push: debug probes left in src/: $(rg -n '\[[a-z]probe\]' src/ -l)"
   exit 1
 fi
-# --profile fast, not ci: the net has to cost seconds or it gets
-# bypassed, and the fast profile is the warm one every local recipe
-# uses. Both feature sets stay checked (the cfg-twin class is real and
-# cheap to keep): only this crate recompiles between them.
-# Storage ceiling (scripts/guard.sh): reclaims incremental caches,
-# retired profiles and CLEAN review worktrees when target/ is over; a
-# dirty worktree is kept and named. Still over after reclaim fails.
-sh scripts/guard.sh
-net cargo fmt --check >/dev/null
-net cargo check --locked -q --profile fast --features ocr,http >/dev/null
-net cargo check --locked -q --profile fast --no-default-features >/dev/null
 node --check npm/install.js >/dev/null
 node --check npm/bin/donsetch.js >/dev/null
 
@@ -55,4 +23,5 @@ if [ "$crate" != "$npmpkg" ] || [ "$crate" != "$hermespkg" ]; then
   echo "run: just ship <version> to keep all three in step"
   exit 1
 fi
-echo "pre-push net ok (fmt, probes, dual-feature fast check, manifests in step, storage guard)"
+
+exec python3 scripts/changes.py push

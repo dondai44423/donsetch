@@ -1322,6 +1322,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "donsetch-units"
+version = "0.0.0"
+dependencies = [
+ "config",
+ "dirs",
+ "encoding_rs",
+ "regex",
+ "scraper",
+ "serde",
+ "serde_json",
+ "url",
+]
+
+[[package]]
 name = "dtoa"
 version = "1.0.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -143,7 +143,7 @@ donsetch crawl forget docs.python.org
 
 | Mode / CLI verb | Work |
 |---|---|
-| `full` (default) / `run` | Plan over the site model, execute one page at a time per host, persist job `<id>`, and return the evidence digest + `pN` handles |
+| `full` (default) / `run` | Plan over the site model, start serially and allow bounded parallel reads on healthy hosts without a crawl delay, persist job `<id>`, and return the evidence digest + `pN` handles |
 | `map` | Build/read the site model (`llms.txt`, sitemaps, feeds, seed/hub links): site kind, sections, families, URL counts, freshness — zero content-page fetches |
 | `plan` / `explain` | Preview planned pages (topics → breadth → family members + reserves) with per-row reasons and cost; `explain` (`explain=true`) adds the scored candidate table |
 | `get` | Read stored page `pN` from a job (`--job <id>`, defaults to newest) with zero network I/O; supports `--section` and `--offset` |

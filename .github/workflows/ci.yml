@@ -3,7 +3,7 @@
 #
 #   plan      what this event needs (seconds). Docs-only pushes run nothing.
 #   lint      fmt, cargo-deny, the test budget, clippy on both feature sets.
-#   test      the default suite on the `fast` profile. Linux on every push;
+#   test      the default suite on the `fast` profile. Linux for Rust changes;
 #             Windows and macOS when the push touches platform code, and on
 #             every release and nightly run.
 #   build     the five shipped binaries (`dist-thin`), each gated by
@@ -21,27 +21,10 @@
 # alone (`gh run rerun <id> --failed`); the npm run retries on its own
 # (`gh workflow run npm-publish.yml -f tag=v<version>`).
 #
-# WHY IT IS SHAPED THIS WAY (the numbers are from the runs of 2026-11-08):
-#   * Tests ran on release opts and the product crate compiled three times per
-#     leg (clippy, a "binary starts" build, the test build): 16 min on Linux,
-#     34 on Windows. Tests now share the `fast` profile with the local loop, and
-#     the binary the integration tests start is the one nextest already built.
-#   * Every master push ran all three operating systems and queued behind its
-#     predecessors. A newer push now cancels an older, unfinished master run,
-#     and Windows/macOS run when platform code changed (plus nightly, plus every
-#     release, which is when a platform regression would reach a user).
-#   * The cache pool is 10 GB per repository and was full, so entries evicted
-#     each other and builds ran cold. Each lane keeps ONE dependency-only entry
-#     (see .github/actions/save-cache), about 7 GB across all lanes.
-#   * A release was CI, then a wait, then a second workflow rebuilding the same
-#     code from a tag, then a third for npm. Now: one run.
-#
-# Caches. Lanes and what they hold (compressed, approximate):
-#   lint-linux 0.8 GB, test-linux 1.3, test-macos 1.2, test-windows 0.9,
-#   build-windows 1.0, build-macos-arm64 1.4, build-macos-x64 1.4.
-#   The Linux release builds are cold on purpose (5-8 min). To reset every
-#   cache, bump `v1` in .github/actions/setup/action.yml and delete the old ones
-#   (`gh cache delete --all`).
+# Cache the three test lanes, lint and the four slow release targets.
+# Nightly tests read the Linux x64 release cache. Linux ARM builds cold.
+# Exact and partial restores match the compiler and both vendored forks.
+# Release builds also reuse an unchanged fetch library.
 #
 # Branch protection requires exactly one check: `gate`.
 
@@ -96,6 +79,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       code: ${{ steps.p.outputs.code }}
+      rust: ${{ steps.p.outputs.rust }}
       release: ${{ steps.p.outputs.release }}
       build: ${{ steps.p.outputs.build }}
       version: ${{ steps.p.outputs.version }}
@@ -115,7 +99,7 @@ jobs:
           IN_BUILD: ${{ inputs.build }}
         run: |
           ver=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          code=true platforms=false build=false release=false
+          code=true rust=true platforms=false build=false release=false
 
           case "$EVENT" in
             schedule)
@@ -124,28 +108,21 @@ jobs:
               platforms=${IN_PLATFORMS:-false} build=${IN_BUILD:-false} ;;
             push|pull_request)
               base="${PR_BASE:-$BEFORE}"
-              if [ -n "$base" ] && ! echo "$base" | grep -qE '^0+$' && git cat-file -e "$base^{commit}" 2>/dev/null; then
-                changed=$(git diff --name-only "$base" "$GITHUB_SHA")
-                # Docs, assets and community files cannot break a build or a test.
-                if ! echo "$changed" | grep -qvE '^(docs/|assets/|README\.md|CHANGELOG\.md|SECURITY\.md|CONTRIBUTING\.md|AGENTS\.md|CLAUDE\.md|LICENSE|npm/README\.md|\.github/(ISSUE_TEMPLATE/|FUNDING\.yml|CODEOWNERS|PULL_REQUEST_TEMPLATE\.md|dependabot\.yml))'; then
-                  code=false
-                fi
-                # Code whose behaviour differs by operating system: processes
-                # and restarts, paths, profile detection, PDF and ONNX natives,
-                # the updater, the build itself and this workflow.
-                if echo "$changed" | grep -qE '^(src/(mcp|profile|pdf|browser|cli)/|src/(paths|onnx|handles|cpu|persona|state_probe|egress/proxy)\.|crates/|build\.rs|Cargo\.(toml|lock)|npm/|scripts/|\.github/)'; then
-                  platforms=true
-                fi
-              else
-                platforms=true   # no usable base (new branch, force push): be thorough
-              fi ;;
+              scope=$(python3 scripts/changes.py ci "$base" "$GITHUB_SHA")
+              case "$scope" in
+                docs) code=false rust=false ;;
+                packages) rust=false ;;
+                rust) ;;
+                platform) platforms=true ;;
+                *) echo "::error::unexpected CI scope"; exit 1 ;;
+              esac ;;
           esac
 
           # A release is a master push whose version has no tag yet.
           if [ "$EVENT" = push ] && [ "$GITHUB_REF" = refs/heads/master ] \
-             && ! git ls-remote --exit-code --tags origin "refs/tags/v$ver" >/dev/null 2>&1; then
+             && ! git show-ref --verify --quiet "refs/tags/v$ver"; then
             grep -q "^## \[$ver\] - " CHANGELOG.md || { echo "::error::CHANGELOG.md has no [$ver] section"; exit 1; }
-            release=true platforms=true build=true code=true
+            release=true platforms=true build=true code=true rust=true
           fi
 
           # The test matrix: Linux always; the other two when asked for.
@@ -157,7 +134,7 @@ jobs:
           tests="$tests]"
 
           {
-            echo "code=$code"; echo "release=$release"; echo "build=$build"
+            echo "code=$code"; echo "rust=$rust"; echo "release=$release"; echo "build=$build"
             echo "version=$ver"; echo "tests=$tests"
           } >> "$GITHUB_OUTPUT"
           echo "event=$EVENT code=$code platforms=$platforms build=$build release=$release version=$ver"
@@ -165,7 +142,7 @@ jobs:
   # ── Cheap gates and clippy ─────────────────────────────────────────────────
   lint:
     needs: plan
-    if: needs.plan.outputs.code == 'true'
+    if: needs.plan.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -178,6 +155,7 @@ jobs:
         with:
           lane: lint-linux-x86_64
           components: clippy rustfmt
+      - run: python3 -m unittest discover -s scripts -p test_dev.py
       - run: cargo fmt --all -- --check
       - name: Test budget (fixtures and ceilings, no build)
         run: python3 scripts/test_budget.py --static
@@ -189,8 +167,7 @@ jobs:
       # unconditionally only breaks the other build (the cfg-twin class).
       - name: Clippy (full features)
         run: |
-          clippy() { cargo clippy --profile fast --locked --workspace --all-targets --features ocr,http -- -Dwarnings; }
-          clippy || { echo "::warning::first compile failed; retrying once (download outage?)"; sleep 45; clippy; }
+          bash scripts/ci-compile.sh cargo clippy --profile fast --locked --workspace --all-targets --features ocr,http -- -Dwarnings
       - name: Clippy (no features)
         run: cargo clippy --profile fast --locked --workspace --all-targets --no-default-features -- -Dwarnings
       - uses: ./.github/actions/save-cache
@@ -200,7 +177,7 @@ jobs:
           key: ${{ steps.setup.outputs.cache-key }}
           profile: fast
 
-  # Installation has its own cheap gate; no Rust dependency cache or build.
+  # Package-only edits need the wrapper and plugin suites alone.
   npm:
     needs: plan
     if: needs.plan.outputs.code == 'true'
@@ -219,7 +196,7 @@ jobs:
   test:
     name: test (${{ matrix.name }})
     needs: plan
-    if: needs.plan.outputs.code == 'true'
+    if: needs.plan.outputs.rust == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     permissions:
@@ -239,12 +216,16 @@ jobs:
         with:
           tool: nextest
 
+      # The platform filter selects product library units only. Selecting
+      # the target before compilation also avoids building the CLI, examples
+      # and integration executables on those runners.
       # Compile once, with one retry for a transient download outage (the v8,
       # PDFium and ONNX prebuilts come from GitHub release assets), then run.
       - name: Compile the tests
         run: |
-          compile() { cargo nextest run --cargo-profile fast --locked ${{ matrix.features }} --workspace --no-run; }
-          compile || { echo "::warning::first compile failed; retrying once (download outage?)"; sleep 45; compile; }
+          targets=(--workspace --tests)
+          if [[ "${{ matrix.suite }}" == platform ]]; then targets=(-p donsetch --lib); fi
+          bash scripts/ci-compile.sh cargo nextest run --cargo-profile fast --locked ${{ matrix.features }} "${targets[@]}" --no-run
 
       # Linux runs the whole default suite and the budget guard. The other two
       # run what differs by operating system: process spawn and restart policy,
@@ -256,7 +237,7 @@ jobs:
         env:
           NEXTEST_EXPERIMENTAL_LIBTEST_JSON: '1'
         run: |
-          cargo nextest run --profile ci --cargo-profile fast --locked ${{ matrix.features }} --workspace \
+          cargo nextest run --profile ci --cargo-profile fast --locked ${{ matrix.features }} --workspace --tests \
             --message-format libtest-json-plus > nextest.json
       - name: Test budget
         if: matrix.suite == 'full'
@@ -264,7 +245,7 @@ jobs:
       - name: Test (platform suite)
         if: matrix.suite == 'platform'
         run: |
-          cargo nextest run --profile ci --cargo-profile fast --locked ${{ matrix.features }} --workspace \
+          cargo nextest run --profile ci --cargo-profile fast --locked ${{ matrix.features }} -p donsetch --lib \
             -E 'test(mcp::supervisor) | test(profile::) | test(pdf::) | test(extract::) | test(onnx::) | test(ghost::) | test(cli::update) | test(paths::)'
 
       - uses: ./.github/actions/save-cache
@@ -295,7 +276,7 @@ jobs:
             os: ubuntu-22.04
             features: --features ocr,http
             rustflags: -C target-cpu=x86-64
-            cache: 'false'      # cold is 5-8 minutes; not worth 1.3 GB of the pool
+            cache: 'true'
           - name: linux-arm64
             os: ubuntu-22.04-arm
             # PDF is in; OCR is off: the official ONNX aarch64
@@ -335,8 +316,7 @@ jobs:
           # and older CPUs. ONNX Runtime's AVX is handled by dynamic loading.
           RUSTFLAGS: ${{ matrix.rustflags }}
         run: |
-          build() { cargo build --profile dist-thin --locked ${{ matrix.features }}; }
-          build || { echo "::warning::first build failed; retrying once (download outage?)"; sleep 45; build; }
+          bash scripts/ci-compile.sh cargo build --profile dist-thin --locked ${{ matrix.features }}
 
       - name: QEMU (non-AVX gate)
         if: matrix.name == 'linux-x64'
@@ -397,8 +377,8 @@ jobs:
           name: donsetch-${{ matrix.name }}
           path: donsetch-${{ matrix.name }}.*
           retention-days: 7
+          compression-level: 0  # Already compressed tarballs.
 
-      # The identity stack against a real Chrome on the same runner.
       # The identity stack against a real Chrome on the same runner. LIVE
       # measurement: the runner's Chrome version and network decide the answer,
       # so a red here is a re-capture task, not a code defect — the same rule
@@ -515,31 +495,25 @@ jobs:
   # memory. Excluded from the default suite by .config/nextest.toml.
   heavy:
     if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.build)
-    runs-on: ubuntu-latest
+    # Use the release runner, flags and dependencies. Only the build job
+    # writes this cache, so the extra test dependencies stay out of it.
+    runs-on: ubuntu-22.04
     timeout-minutes: 60
-    permissions:
-      contents: read
-      actions: write
+    env:
+      RUSTFLAGS: -C target-cpu=x86-64
     steps:
       - uses: actions/checkout@v7
-      - id: setup
-        uses: ./.github/actions/setup
+      - uses: ./.github/actions/setup
         with:
-          lane: heavy-linux-x86_64
+          lane: build-linux-x64
       - uses: taiki-e/install-action@v2
         with:
           tool: nextest
       - name: Heavy set
         run: >-
-          cargo nextest run --profile ci --cargo-profile dist-thin --locked --features ocr,http --workspace
+          cargo nextest run --profile ci --cargo-profile dist-thin --locked --features ocr,http --workspace --tests
           --ignore-default-filter --no-fail-fast
           -E 'test(soak) | test(corpus) | test(landmark) | test(pdf::tests::progit_book) | test(pdf::tests::smoke_scanned_detection) | test(pdf::tests::pdf_spec_loads) | test(search::tests::stealth_v3_preflight_batch_obeys_a_global_ceiling)'
-      - uses: ./.github/actions/save-cache
-        if: success() && github.event_name != 'pull_request' && steps.setup.outputs.cache-hit != 'true'
-        with:
-          lane: heavy-linux-x86_64
-          key: ${{ steps.setup.outputs.cache-key }}
-          profile: dist-thin
 
   # All five fuzz targets, nightly: a long-running search, not a per-commit verdict.
   fuzz:

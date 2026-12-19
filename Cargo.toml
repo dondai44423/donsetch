@@ -1,8 +1,7 @@
-# One workspace: the product (this crate, at the root) and its fetch layer
-# (crates/fetch). They compile in parallel, and share one profile, one lockfile
-# and one artifact cache.
+# The product, fetch layer and test-only units share profiles, a lockfile
+# and a build directory.
 [workspace]
-members = ["crates/fetch"]
+members = ["crates/fetch", "crates/units"]
 # fuzz/ is a standalone crate with its own lock and nightly toolchain; it must
 # not be captured by the workspace manifest above.
 exclude = ["fuzz"]
@@ -193,6 +192,10 @@ inherits = "dev"
 debug = 0
 incremental = true
 codegen-units = 16
+
+# Finer partitions keep small edits from invalidating large parts of the product.
+[profile.fast.package.donsetch]
+codegen-units = 256
 
 [profile.fast.package."*"]
 opt-level = 1

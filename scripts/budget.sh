@@ -1,50 +1,17 @@
 #!/bin/sh
-# The resource budget wrapper. Every build/test/fuzz command in this repo
-# goes through it (Justfile recipes, .githooks/pre-push, scripts/gates.sh).
-#
-# status.md mechanic 5: this box is Dondai's live desktop (8 threads /
-# 31 GB), not a build farm. The ceiling is all the cores AND a bounded
-# share of RAM, because a `-j` flag bounds neither:
-#
-#   * rustc runs its own codegen threads (the ci profile asks for 256
-#     codegen units), so one rustc process can use every core;
-#   * build scripts spawn their own trees: boring-sys drives cmake ->
-#     make -j$(nproc) -> 16 cc1plus at once, cargo-fuzz adds another whole
-#     target graph, onnxruntime does the same;
-#   * nextest runs N test processes, each of which can fork more.
-#
-# So the cap is MECHANICAL, not aspirational: the whole command tree is
-# pinned to a core subset with taskset (however many threads the tools
-# spawn, they share that set), niced and ionice-idle so the live session
-# wins every contention, and the job-count variables are exported so nested
-# build systems stay in the same budget.
-#
-# MEMORY is the half that actually lags a desktop. Measured 2026-09-19:
-# three concurrent rustc held ~2.4 GB and pushed the box to 3.6 GB of
-# swap with the browser running at 10 fps. A memory-shaped box does not
-# stall, it swaps. So the job count is also bounded by what RAM is
-# available RIGHT NOW: one job per ~700 MB, after reserving 1 GB for
-# the session and the OS.
-#
-#   BG_JOBS=<n>    job count for cargo/cmake/make (default: the min of
-#                  all cores and the RAM budget)
-#   BG_CORES=<set> cores to pin to, taskset syntax (default: every core)
-#                  (give it 0-5 when you want the desktop kept quiet)
-#
-# Both are escapes for a known-idle box, not the default.
+# Shared local build budget. Keep the desktop responsive and propagate
+# job limits into nested CMake and make invocations. Override with BG_JOBS
+# or restrict CPUs with BG_CORES (taskset syntax).
 set -eu
 
-# DISK citizenship, same choke point as the CPU cap below: every build, test
-# and fuzz command in this repo comes through this script, so this is where
-# the tree's disk growth is bounded. Cargo never garbage-collects target/:
-# incremental variants accrete one per dep-graph hash change and the dead
-# ones stay forever (measured 2026-10-30: 499 variants, 42G, 370 of them >3
-# days old). guard.sh owns the policy and is age-gated, so it can never
-# delete the variant a build is using right now; ~20ms, and a failure here
-# never fails the build.
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-if [ -f "$root/scripts/guard.sh" ]; then
-    sh "$root/scripts/guard.sh" --prune-stale || true
+runner=$(cd "$root" && python3 scripts/build_runner.py)
+if [ -n "$runner" ]; then
+    cd "$root"
+    exec "$runner" sh scripts/budget.sh "$@"
+fi
+if [ -f "$root/scripts/guard.sh" ] && git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    sh "$root/scripts/guard.sh" --prune-stale >&2
 fi
 
 nproc_now=$(nproc 2>/dev/null || echo 4)
@@ -62,7 +29,7 @@ case "$avail_mb" in
     ''|*[!0-9]*) avail_mb=0 ;;
 esac
 default_jobs=$core_jobs
-# ~700 MB per rustc with codegen-units=16 and opt-level 1 deps (measured on
+# ~700 MB per dependency compile with opt-level 1 (measured on
 # this tree). Only cap by RAM when /proc/meminfo reported MemAvailable (Linux);
 # on macOS and Windows Git Bash keep the core count instead of throttling to 1.
 if [ "$avail_mb" -gt 0 ]; then
@@ -74,7 +41,7 @@ if [ "$avail_mb" -gt 0 ]; then
     [ "$mem_jobs" -lt "$default_jobs" ] && default_jobs=$mem_jobs
 fi
 
-cores="${BG_CORES:-0-$(( core_jobs - 1 ))}"
+cores="${BG_CORES:-}"
 jobs="${BG_JOBS:-$default_jobs}"
 
 export CARGO_BUILD_JOBS="$jobs"
@@ -121,7 +88,7 @@ if command -v sccache >/dev/null 2>&1; then
     fi
 fi
 
-if command -v taskset >/dev/null 2>&1; then
+if [ -n "$cores" ]; then
     set -- taskset -c "$cores" "$@"
 fi
 if command -v ionice >/dev/null 2>&1; then

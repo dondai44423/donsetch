@@ -4,7 +4,7 @@ How DonSeTch's four tools share one local Rust process. [Back to the README](../
 
 ## Workspace & components
 
-The workspace has two crates: the product at the root (`src/`) and its fetching foundation in `crates/fetch/`. CLI commands and MCP tools run the same engine; [src/spec.rs](../src/spec.rs) generates both MCP schemas and CLI flags.
+The product at the root (`src/`) uses the fetch engine in `crates/fetch/`. A [test-only crate](../crates/units/modules.rs) compiles independent modules for the [edit loop](../CONTRIBUTING.md#development-workflow). CLI commands and MCP tools run the same engine; [src/spec.rs](../src/spec.rs) generates both MCP schemas and CLI flags.
 
 | Component | Owns | Source |
 |---|---|---|
@@ -73,7 +73,7 @@ Google's default adapter (`google-cse`) uses the public search-element bootstrap
 
 1. **Model (`map`):** builds a deterministic site model (`llms.txt` APIs/links → sitemaps → feeds → seed/hub links) with structural templates, hub-depth sections, `(section, template)` families, site-supplied link labels, and a cached host dossier (`<cache>/crawl/dossier/<host>.json`, v4) — without fetching content pages.
 2. **Plan (`plan`):** allocates `max_pages` across named `focus` topics first, then section/family breadth, then family members plus reserves, recording each row's reason and token estimate.
-3. **Execute (`run` / `full`):** fetches one page at a time per host through the shared v5 `Fetcher` and `Governor`, persisting every completed page to `<cache>/crawl/jobs/<id>.json` for idempotent `resume`. On a direct lane, a classified bot wall (`challenge` or `blocked`, never `auth`/`paywall`) receives at most one capped tier-2 Bladebro escalation per host (recovering seed links or rendering + harvesting state for tier-1 follow-ups); if the browser also hits a wall or a later page still walls, the host circuit breaker halts immediately instead of rendering page by page.
+3. **Execute (`run` / `full`):** starts with one request per unproven host and allows bounded parallel reads on healthy hosts without a crawl delay through the shared v5 `Fetcher` and `Governor`, persisting every completed page to `<cache>/crawl/jobs/<id>.json` for idempotent `resume`. On a direct lane, a classified bot wall (`challenge` or `blocked`, never `auth`/`paywall`) receives at most one capped tier-2 Bladebro escalation per host (recovering seed links or rendering + harvesting state for tier-1 follow-ups); if the browser also hits a wall or a later page still walls, the host circuit breaker halts immediately instead of rendering page by page.
 4. **Digest & delta (`get`, `diff`):** returns a site brief, boilerplate-stripped cards, and `pN` handles expandable offline via `crawl get pN` (or JSONL `donsetch.crawl.page` v3 via `--dataset`). `crawl diff` combines the dossier's `ChangeContract` and per-URL fingerprints to fetch only changed/new pages and report removed URLs.
 
 ## Extraction, PDF & screenshots

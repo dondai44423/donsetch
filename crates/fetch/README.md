@@ -4,27 +4,31 @@ Workspace crate (`crates/fetch/`) owning wire identity, per-origin state, strict
 
 ## CLI & verification
 
-Build and test from the repository root so artifacts share `./target` and `Cargo.lock`:
+Follow the [development workflow](../../CONTRIBUTING.md#development-workflow) from the repository root. Use `just on` for the standalone CLI so the command runs beside its build. Supply a public manifest at `tests/targets.json` for the matrix examples. Keep generated reports in the build host’s `target/` directory.
 
 ```sh
-cargo build -p donsetch-fetch --release
+# Edit loop from the workspace root
+just dev crates/fetch/src/cache_tests.rs
+
+# Build the standalone CLI only when needed
+just on sh scripts/budget.sh cargo build --profile fast --locked -p donsetch-fetch
 
 # Single fetch (optional --revalidate, --no-cache, --render, --identity <name>)
-./target/release/donsetch-fetch fetch https://example.com/
-V5_ENGINE_LOG=1 ./target/release/donsetch-fetch fetch https://www.imdb.com/ --identity chrome-local
+just on target/fast/donsetch-fetch fetch https://example.com/
+just on env V5_ENGINE_LOG=1 target/fast/donsetch-fetch fetch https://www.imdb.com/ --identity chrome-local
 
 # Identity × target probe matrix & cold benchmark paired with curl
-./target/release/donsetch-fetch probe --targets targets.json --out matrix.json
-./target/release/donsetch-fetch bench --targets targets.json --runs 2 --curl --out bench.json
+just on target/fast/donsetch-fetch probe --targets tests/targets.json --out target/matrix.json
+just on target/fast/donsetch-fetch bench --targets tests/targets.json --runs 2 --curl --out target/bench.json
 
 # Portfolio inspection, wire scorecard, learned state & page cache
-./target/release/donsetch-fetch identities [--headers]
-./target/release/donsetch-fetch scorecard [--record] [--json]
-./target/release/donsetch-fetch state [show|reset]
-./target/release/donsetch-fetch cache clear
+just on target/fast/donsetch-fetch identities --headers
+just on target/fast/donsetch-fetch scorecard --json
+just on target/fast/donsetch-fetch state show
+just on target/fast/donsetch-fetch cache clear
 
 # Offline unit & contract suite (CI runs this on Linux x86_64)
-sh scripts/budget.sh cargo nextest run --cargo-profile fast --locked -p donsetch-fetch --offline
+just on sh scripts/budget.sh cargo nextest run --cargo-profile fast --locked -p donsetch-fetch --offline
 ```
 
 ## Module map

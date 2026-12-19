@@ -248,7 +248,7 @@ docker run -d -p 127.0.0.1:8765:8765 \
   ghcr.io/dondai44423/donsetch:latest
 ```
 
-To build locally from a checkout instead:
+For a standalone Docker installation on a build machine, use the commands below. For repository work, follow the [development workflow](../CONTRIBUTING.md#development-workflow).
 
 ```bash
 docker build -t donsetch-mcp .
@@ -263,6 +263,8 @@ docker compose --profile http up -d donsetch-http
 The [compose file](../docker-compose.yml) binds HTTP to `127.0.0.1:8765`, persists the cache in a volume, and gives in-flight work a 45-second shutdown grace period. The image runs as a non-root user, includes a transport-aware healthcheck (`DONSETCH_TRANSPORT=http` probes the local HTTP port), and accepts `DONSETCH_SEARCH__SEARXNG_URL` (for an existing SearXNG/Degoog container) and `DONSETCH_BROWSER__CDP_URL` (for an external Chromium CDP container). Set the `INSTALL_CHROME=true` build argument if screenshots need Chrome inside the container.
 
 ## Build from source
+
+**Working on the repository?** Start with the [development workflow](../CONTRIBUTING.md#development-workflow). In a server-backed checkout, run `just bin` and `just on target/fast/donsetch --version`. The release commands below are for a standalone installation on a machine that permits local builds.
 
 Use Rust 1.98+ (the repo pins its toolchain), Go 1.22+, NASM, CMake, and Clang/libclang.
 
@@ -283,8 +285,6 @@ cargo build --release --features ocr,http
 Default Cargo features are empty: fetch, search, crawl, PDF, and the screenshot command. `ocr` adds ONNX and `http` adds HTTP MCP transport. OCR downloads its model, about 37 MB, on first use. Search downloads nothing.
 
 The first build compiles BoringSSL and downloads a prebuilt V8 archive. `RUSTY_V8_ARCHIVE` can point to a local archive for an offline build. Linux PDFium archives require CREL-capable linking; `build.rs` uses the Rust toolchain's `rust-lld` or a system LLD ≥ 20. Do not force an older linker.
-
-For development, use the [contributor build ladder](../CONTRIBUTING.md#development-workflow), not repeated release builds.
 
 ## Troubleshooting
 

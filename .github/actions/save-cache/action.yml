@@ -18,14 +18,16 @@ inputs:
 runs:
   using: composite
   steps:
-    # What is stored is dependencies. This workspace's own crates are rebuilt on
-    # every commit anyway, and they are the largest, fastest-changing part of the
-    # tree; leaving them out keeps the entry small enough that four or five lanes
-    # fit in the repository's 10 GB cache pool without evicting each other.
+    # The product always embeds the current commit. Only release jobs
+    # retain the fetch library, keyed by the complete fetch source tree.
     - name: Drop this workspace's own artifacts
       shell: bash
       run: |
-        cargo clean -p donsetch -p donsetch-fetch --profile "${{ inputs.profile }}" || true
+        packages=(-p donsetch -p donsetch-units)
+        if [[ "${{ inputs.lane }}" != build-* ]]; then
+          packages+=(-p donsetch-fetch)
+        fi
+        cargo clean "${packages[@]}" --profile "${{ inputs.profile }}"
         rm -rf target/*/incremental
         du -sm target | awk '{print "cache payload: " $1 " MB uncompressed"}'
     - name: Save dependency cache
