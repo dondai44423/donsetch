@@ -50,7 +50,7 @@ Run `just dev <module-or-file>` while editing. It compiles the selected test tar
 
 For a [release verification](SECURITY.md#verify-a-release), fetch the signed tag and run `just verify-release <tag>`. To compare a rebuild, check out the tag on the matching OS and architecture, use the pinned Rust toolchain, and follow the `build` matrix’s runner, feature flags, `RUSTFLAGS`, `dist-thin` profile and companion staging. Run `just compare-release <tag> <platform>` with that payload in `target/dist-thin`. Packaging fixes the order, permissions, timestamps and ownership. Compiler, SDK and linker differences can still change binary bytes.
 
-Contributor pull requests need [code owner](.github/CODEOWNERS) approval after the latest changes, resolved review threads and a passing **`gate`** check against current `master`. The [release policy](SECURITY.md#who-publishes-what) describes the maintainer exception.
+Contributor pull requests need [code owner](.github/CODEOWNERS) approval after the latest changes, resolved review threads and a passing **`gate`** check against current `master`. Only skips selected by the CI plan are valid. A runner that never starts a required job blocks the check. The [release policy](SECURITY.md#who-publishes-what) describes the maintainer exception.
 
 | Trigger | Pipeline work |
 |---|---|

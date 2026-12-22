@@ -9,7 +9,7 @@
 #   build     the five shipped binaries (`dist-thin`), each gated by
 #             scripts/gates.sh and packaged. Release commits and nightly only.
 #   publish   tag + GitHub release; then dispatches npm and GHCR.
-#   gate      the one required status check: green when nothing failed.
+#   gate      the required check. Every job must match the plan.
 #
 # A RELEASE is a push to master whose Cargo.toml version has no tag yet. That is
 # all `just ship <version>` does: it pushes such a commit. This workflow tests
@@ -466,19 +466,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
-      - name: Nothing failed
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+      - name: Require every planned job to succeed
         env:
           NEEDS: ${{ toJSON(needs) }}
-        run: |
-          python3 - <<'EOF'
-          import json, os, sys
-          bad = []
-          for job, v in json.loads(os.environ["NEEDS"]).items():
-              print(f"{job}: {v['result']}")
-              if v["result"] in ("failure", "cancelled"):
-                  bad.append(job)
-          sys.exit(1 if bad else 0)
-          EOF
+        run: python3 scripts/changes.py gate
 
   # ── Nightly only ───────────────────────────────────────────────────────────
   # Real but too expensive for a push: soak, corpus PDFs, landmark runs, timing

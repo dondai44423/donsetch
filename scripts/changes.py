@@ -1,5 +1,6 @@
 """Choose development checks and CI jobs from the same change set."""
 
+import json
 import os
 import re
 import subprocess
@@ -66,7 +67,26 @@ def known(base):
     ).returncode == 0
 
 
+def check_gate(needs):
+    # A hosted runner can abandon a job before a single step starts.
+    # Accept only the exact results requested by the plan.
+    if needs.get("plan", {}).get("result") != "success":
+        raise SystemExit("CI plan did not succeed")
+    plan = needs["plan"]["outputs"]
+    expected = {"plan": "success"}
+    for job, flag in (("lint", "rust"), ("test", "rust"), ("npm", "code"), ("build", "build")):
+        if plan.get(flag) not in ("true", "false"):
+            raise SystemExit(f"Missing or invalid CI plan output {flag}")
+        expected[job] = "success" if plan[flag] == "true" else "skipped"
+    actual = {job: data.get("result") for job, data in needs.items()}
+    if actual != expected:
+        raise SystemExit(f"CI results {actual} do not match the plan {expected}")
+
+
 def main(args):
+    if args == ["gate"]:
+        check_gate(json.loads(os.environ["NEEDS"]))
+        return
     if args[0] == "run":
         return run_checks(args[1:])
     if args[0] == "ci":
@@ -85,7 +105,7 @@ def main(args):
             base = git("merge-base", "origin/master", "HEAD").decode().strip()
             paths = changed(base)
     else:
-        raise SystemExit("expected ready, push or ci BASE COMMIT")
+        raise SystemExit("expected ready, push, gate or ci BASE COMMIT")
 
     checks = classify(paths) if paths is not None else {"all"}
     if not checks:

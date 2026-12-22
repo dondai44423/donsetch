@@ -101,6 +101,32 @@ class TestWorkflow(unittest.TestCase):
                 self.assertEqual(classify([path]), {"all", "platform"})
 
 
+class TestGate(unittest.TestCase):
+    def test_only_planned_skips_can_pass(self):
+        flags = {"code": "true", "rust": "true", "build": "false"}
+        jobs = {
+            "plan": {"result": "success", "outputs": flags},
+            "npm": {"result": "success"}, "lint": {"result": "success"},
+            "test": {"result": "success"}, "build": {"result": "skipped"},
+        }
+        changes.check_gate(jobs)
+        for result in ("abandoned", "cancelled", "failure", "skipped", "unknown", None):
+            with self.subTest(result=result), self.assertRaises(SystemExit):
+                changes.check_gate({**jobs, "test": {"result": result}})
+        with self.assertRaises(SystemExit):
+            changes.check_gate({k: v for k, v in jobs.items() if k != "lint"})
+        flags["build"] = "true"
+        with self.assertRaises(SystemExit):
+            changes.check_gate(jobs)
+        jobs["build"]["result"] = "success"
+        changes.check_gate(jobs)
+        for key in flags:
+            flags[key] = "false"
+        for job in ("npm", "lint", "test", "build"):
+            jobs[job]["result"] = "skipped"
+        changes.check_gate(jobs)
+
+
 class TestShip(unittest.TestCase):
     def test_failed_resolution_and_dependency_drift_restore_inputs(self):
         with tempfile.TemporaryDirectory() as tmp:

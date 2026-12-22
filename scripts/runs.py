@@ -34,9 +34,9 @@ def report(commit):
             job_id = str(run["databaseId"])
             jobs = json.loads(output("gh", "run", "view", job_id, "--json", "jobs"))["jobs"]
             for job in jobs:
-                if job["conclusion"] in ("success", "skipped", "cancelled"):
+                if job["conclusion"] in ("success", "skipped"):
                     continue
-                step = next((s["name"] for s in job["steps"]
+                step = next((s["name"] for s in (job.get("steps") or [])
                              if s["conclusion"] == "failure" or s["status"] == "in_progress"), "")
                 lines.append(f"  {job['name']}  {job['conclusion'] or job['status']}  {step}".rstrip())
             if state == "failure":
