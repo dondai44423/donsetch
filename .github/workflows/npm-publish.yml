@@ -1,28 +1,28 @@
 name: npm publish
 
-permissions:
-  contents: read
-  attestations: read
+permissions: {}
 
 on:
-  release:
-    # `released` is a normal release; publishing a beta or rc draft fires
-    # `prereleased` instead, so without this line no prerelease ever reached
-    # npm (the `beta` dist-tag still pointed at 0.5.0-beta.1).
-    types: [released, prereleased]
-  # Manual run: proves the trusted-publisher setup and the guards without minting a
-  # release. Publishes the newest published release - prereleases included,
-  # which `releases/latest` skips - or the tag given.
+  # CI dispatches after the signed tag and assets are public.
   workflow_dispatch:
     inputs:
       tag:
         description: 'Release tag to publish (default: the newest published release)'
         required: false
         type: string
+      verify_only:
+        description: 'Check the published package and GitHub identity without publishing'
+        type: boolean
+        default: false
 
 jobs:
   publish:
     name: npm publish
+    if: github.ref == 'refs/heads/master'
+    timeout-minutes: 20
+    outputs:
+      published: ${{ steps.upload.outputs.published }}
+      tag: ${{ steps.release.outputs.tag }}
     permissions:
       contents: read
       attestations: read
@@ -31,62 +31,78 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          # The tag under test, so npm/package.json is the one being published.
           fetch-depth: 0
           persist-credentials: false
-          ref: ${{ inputs.tag || github.event.release.tag_name || github.ref }}
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '22'
-          registry-url: https://registry.npmjs.org/
 
       # Trusted publishing needs npm 11.5.1+; Node 22 ships npm 10.
       - name: Upgrade npm
         run: npm install -g npm@11.21.3 --ignore-scripts
 
-      - name: Assert npm version matches the release tag
+      - name: Verify the release with the verifier from master
+        id: release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG_VERSION: ${{ inputs.tag || github.event.release.tag_name }}
+          TAG: ${{ inputs.tag }}
         run: |
-          # Manual runs carry no release context: the newest published release,
-          # prereleases included, or the tag given.
-          if [ -z "$TAG_VERSION" ]; then
-            TAG_VERSION=$(gh api repos/${{ github.repository }}/releases \
+          if [ -z "$TAG" ]; then
+            TAG=$(gh api "repos/$GITHUB_REPOSITORY/releases" \
               --jq '[.[] | select(.draft == false)][0].tag_name')
-            echo "manual run: testing against the newest published release $TAG_VERSION"
           fi
-          TAGVER="${TAG_VERSION#v}"
-          PKGVER=$(node -p "require('./npm/package.json').version")
-          echo "release tag: $TAGVER / npm/package.json: $PKGVER"
-          if [ "$TAGVER" != "$PKGVER" ]; then
-            echo "ERROR: npm/package.json ($PKGVER) does not match the published release ($TAGVER)"
-            echo "Bump npm/package.json and tag releases only after both agree."
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]]; then
+            echo "::error::Expected a release tag"
             exit 1
           fi
-          echo "RELEASE_TAG=$TAG_VERSION" >> "$GITHUB_ENV"
-
-      - name: Verify attested artifacts and embed archive and file hashes
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/release_assets.py npm "$RELEASE_TAG" "$RUNNER_TEMP/verified"
+          cp scripts/release_assets.py "$RUNNER_TEMP/"
+          git switch --detach "refs/tags/$TAG"
+          python3 -I "$RUNNER_TEMP/release_assets.py" npm "$TAG" "$RUNNER_TEMP/verified"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Copy LICENSE into npm package
         run: cp LICENSE npm/LICENSE
 
-      # Proves the credential on every run, including a manual one for a
-      # version already published (which skips the publish itself).
-      - name: Publish (skip if already on the registry)
+      - name: Check whether npm already has this version
+        id: registry
         working-directory: npm
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          node <<'JS' >> "$GITHUB_OUTPUT"
+          const { version } = require('./package.json');
+          (async () => {
+            const res = await fetch('https://registry.npmjs.org/donsetch/' + version);
+            if (res.status !== 200 && res.status !== 404) throw Error('npm lookup failed: ' + res.status);
+            console.log('exists=' + res.ok);
+          })();
+          JS
+
+      # A retry exercises the real exchange without uploading the package.
+      # npm treats missing credentials as a warning during dry runs.
+      - name: Verify GitHub trusted publishing without uploading again
+        if: inputs.verify_only || steps.registry.outputs.exists == 'true'
+        working-directory: npm
+        run: |
+          node <<'JS'
+          const { spawnSync } = require('node:child_process');
+          const check = spawnSync('npm', [
+            'publish', '--dry-run', '--force', '--ignore-scripts', '--loglevel=verbose',
+            '--logs-max=0', '--registry=https://registry.npmjs.org/'
+          ], { encoding: 'utf8' });
+          if (check.error) throw check.error;
+          if (check.status !== 0 || !check.stderr.includes('oidc Successfully retrieved and set token')) {
+            const status = check.stderr.match(/POST (\d+) https:\/\/registry\.npmjs\.org\/-\/npm\/v1\/oidc\//);
+            throw Error('npm trusted publisher check failed, exchange status ' + (status?.[1] ?? 'unknown'));
+          }
+          console.log('npm accepted the GitHub workflow identity. No package uploaded.');
+          JS
+
+      - name: Publish with GitHub trusted publishing
+        if: ${{ !inputs.verify_only && steps.registry.outputs.exists == 'false' }}
+        id: upload
+        working-directory: npm
         run: |
           VERSION=$(node -p "require('./package.json').version")
-          if npm view "donsetch@$VERSION" version >/dev/null 2>&1; then
-            echo "donsetch@$VERSION already published, skipping"
-            exit 0
-          fi
           # A prerelease must never take the `latest` dist-tag: 5.0.0-beta.1
           # would become what every `npm i donsetch` installs. `-beta.1`
           # publishes under `beta`, `-rc.2` under `rc`.
@@ -95,51 +111,55 @@ jobs:
             *-*) DIST_TAG=$(printf '%s' "${VERSION#*-}" | cut -d. -f1) ;;
           esac
           echo "publishing donsetch@$VERSION under dist-tag $DIST_TAG"
-          npm publish --ignore-scripts --provenance --access public --tag "$DIST_TAG"
+          npm publish --registry https://registry.npmjs.org/ --ignore-scripts --provenance --access public --tag "$DIST_TAG"
+          echo "published=true" >> "$GITHUB_OUTPUT"
 
-      - name: Require registry provenance and matching pins
+      - name: Verify registry provenance and release hashes
         working-directory: npm
+        env:
+          PUBLISHED: ${{ steps.upload.outputs.published }}
         run: |
           node <<'JS'
           const assert = require('node:assert/strict');
+          const { setTimeout: delay } = require('node:timers/promises');
           const pkg = require('./package.json');
           (async () => {
-            for (let i = 0; i < 12; ++i) {
+            // npm accepts uploads before processing and registry replication finish.
+            const deadline = Date.now() + 10 * 60_000;
+            while (Date.now() < deadline) {
               const res = await fetch('https://registry.npmjs.org/donsetch/' + pkg.version);
               if (res.ok) {
                 const meta = await res.json();
                 assert.deepStrictEqual(meta.donsetchRelease, pkg.donsetchRelease);
-                if (meta.dist?.attestations?.provenance?.predicateType) return;
+                if (meta.dist?.attestations?.provenance?.predicateType) {
+                  if (process.env.PUBLISHED === 'true') {
+                    assert.equal(meta._npmUser?.trustedPublisher?.id, 'github');
+                  }
+                  return;
+                }
+              } else if (res.status !== 404 && res.status !== 429 && res.status < 500) {
+                throw Error('npm metadata lookup failed: ' + res.status);
               }
-              await new Promise(resolve => setTimeout(resolve, 5000));
+              await delay(10_000);
             }
-            throw Error('npm provenance missing');
+            throw Error('npm package or provenance missing after ten minutes');
           })();
           JS
 
   notify-downstream:
     name: notify downstream repositories
     needs: publish
+    if: needs.publish.outputs.published == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Dispatch release notifications
         env:
           DOWNSTREAM_TOKEN: ${{ secrets.DOWNSTREAM_DISPATCH_TOKEN }}
-          RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
-          # Token for the latest-release lookup on manual runs (the
-          # dispatch PAT below only holds the two downstream repos and
-          # cannot read this one). The dispatches re-export the PAT
-          # right before they run.
-          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.publish.outputs.tag }}
         run: |
           if [ -z "$DOWNSTREAM_TOKEN" ]; then
-            echo "DOWNSTREAM_DISPATCH_TOKEN not set; downstream repos will pick the release up via their scheduled workflows"
+            echo "Downstream repos will pick up the release on their scheduled runs."
             exit 0
-          fi
-          TAG="$RELEASE_TAG"
-          if [ -z "$TAG" ]; then
-            TAG=$(gh api repos/${{ github.repository }}/releases \
-              --jq '[.[] | select(.draft == false)][0].tag_name')
           fi
           export GH_TOKEN="$DOWNSTREAM_TOKEN"
           gh api repos/dondai44423/homebrew-donsetch/dispatches \

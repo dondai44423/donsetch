@@ -6,7 +6,7 @@
   "author": "Bishesh Bhandari",
   "repository": {
     "type": "git",
-    "url": "https://github.com/dondai44423/donsetch"
+    "url": "git+https://github.com/dondai44423/donsetch.git"
   },
   "homepage": "https://github.com/dondai44423/donsetch#readme",
   "funding": {

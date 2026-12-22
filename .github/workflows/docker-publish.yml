@@ -16,8 +16,6 @@ permissions:
   attestations: write
 
 on:
-  release:
-    types: [released, prereleased]
   workflow_dispatch:
     inputs:
       tag:
@@ -32,6 +30,7 @@ env:
 jobs:
   publish:
     name: publish ghcr.io
+    if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -39,25 +38,24 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-          ref: ${{ inputs.tag || github.event.release.tag_name || github.ref }}
 
       - name: Resolve release tag
         id: meta
         env:
           GH_TOKEN: ${{ github.token }}
-          RAW_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+          RAW_TAG: ${{ inputs.tag }}
         run: |
           TAG="$RAW_TAG"
           if [ -z "$TAG" ]; then
             TAG=$(gh api "repos/${{ github.repository }}/releases" \
               --jq '[.[] | select(.draft == false)][0].tag_name')
           fi
-          if [ -z "$TAG" ]; then
-            echo "::error::could not resolve a release tag"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]]; then
+            echo "::error::Expected a release tag"
             exit 1
           fi
           VER="${TAG#v}"
-          CARGO_VER=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          CARGO_VER=$(git show "refs/tags/$TAG:Cargo.toml" | sed -n 's/^version = "\(.*\)"/\1/p' | head -1)
           if [ "$VER" != "$CARGO_VER" ]; then
             echo "::error::Cargo.toml ($CARGO_VER) does not match release tag ($VER)"
             exit 1

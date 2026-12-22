@@ -39,6 +39,8 @@ DonSeTch is a local MCP server that fetches web pages, searches the web, and cra
 - **MCP daemon** covers JSON-RPC input, authentication, HTTP and stdio resource limits.
 - **Releases and installation** include build workflows, package provenance, downloaded executables and updates.
 
+I run [OpenSSF Scorecard](https://github.com/dondai44423/donsetch/actions/workflows/scorecard.yml) weekly. The workflow keeps the JSON assessment for 30 days.
+
 ## Verify a release
 
 From a trusted checkout with the release tag fetched, run `just verify-release v5.7.17`. This uses Python 3.11+, Git with SSH signing support, and an authenticated GitHub CLI. It checks the GitHub attestations against this repository, the CI workflow on `master` and the tag’s commit. The attested manifest binds a one-use SSH public key to that commit. The verifier checks the signed tag with that key, then verifies all five archives, the individual file hashes and the CycloneDX inventory of locked Rust packages and shipped files.
@@ -47,9 +49,9 @@ For a single download, use `gh attestation verify donsetch-linux-x64.tar.gz -R d
 
 ### Who publishes what
 
-The `dondai44423` repository publishes from `master` after the [release gates](CONTRIBUTING.md#ci--releases-githubworkflowsciyml) pass. [Code owners](.github/CODEOWNERS) identify reviewers. A release signature identifies the build workflow, not a second human approval. Published assets are never replaced in place. Fixes get another version.
+I publish from `master` as `dondai44423` after the [release gates](CONTRIBUTING.md#ci--releases-githubworkflowsciyml) pass. The [public rulesets](https://github.com/dondai44423/donsetch/rules) require a current [code owner](.github/CODEOWNERS) review and a passing `gate` check for other contributors. My account can push a release directly. The history rules apply to everyone, including me. They prevent force pushes and deletion of `master`, and prevent moving or deleting `v*` tags. The build workflow signs the tag. Published fixes get a new version.
 
-- The npm maintainer is `dondai1234`. The publish job verifies the tag and manifest before embedding the hashes in `package.json` under `donsetchRelease`. Check `npm view donsetch@5.7.17 dist.attestations` for the registry record. The launcher checks both the downloaded archive and files reused from the package or cache. An explicit absolute `DONSETCH_BINARY` or an existing installation found on PATH is operator-managed.
+- The npm maintainer is `dondai1234`. The publish job verifies the tag and manifest before embedding the hashes in `package.json` under `donsetchRelease`. Check `npm view donsetch@5.7.17 dist.attestations` for registry provenance. The publishing workflow uses a short-lived GitHub identity without a stored npm token. The launcher checks both the downloaded archive and files reused from the package or cache. An explicit absolute `DONSETCH_BINARY` or an existing installation found on PATH is operator-managed.
 - The CLI updater and Hermes read the versioned pins from `registry.npmjs.org`. A missing or mismatched pin stops installation. A mirror changes where bytes come from, never which bytes qualify. Installations managed by npm should upgrade with npm so the package pin advances with the binary.
 - The image workflow verifies the same two Linux archives and attaches BuildKit provenance and an SBOM. Check `gh attestation verify oci://ghcr.io/dondai44423/donsetch:5.7.17 -R dondai44423/donsetch --signer-workflow dondai44423/donsetch/.github/workflows/docker-publish.yml`.
 
