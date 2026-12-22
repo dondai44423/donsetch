@@ -1,20 +1,13 @@
 * @dondai44423
 
-# Auto-request review from co-maintainers.
-/src/search/ @Mart-Bogdan @mnaza
-/src/ghost/ @Mart-Bogdan
-/src/fetch/ @Mart-Bogdan
+# More specific paths replace the default owner. Keep an eligible reviewer
+# available when a co-maintainer opens the pull request.
+/src/search/ @Mart-Bogdan @mnaza @dondai44423
+/src/ghost/ @Mart-Bogdan @dondai44423
+/src/fetch/ @Mart-Bogdan @dondai44423
+/src/pdf/ @mnaza @dondai44423
+/src/transport/h2/ @mnaza @dondai44423
+/src/fetch/cookies.rs @mnaza @dondai44423
 /.github/ @Mart-Bogdan @dondai44423
 /scripts/ship.py @Mart-Bogdan @dondai44423
 /scripts/release_assets.py @Mart-Bogdan @dondai44423
-
-# Subsystem owners (triage): structural review signal, no merge power.
-/src/pdf/ @mnaza
-/src/transport/h2/ @mnaza
-/src/fetch/cookies.rs @mnaza
-/src/mcp/ @adaaaaaaaaaaaaaaaaaaaaaa
-/src/spec.rs @adaaaaaaaaaaaaaaaaaaaaaa
-/tests/ @adaaaaaaaaaaaaaaaaaaaaaa
-Dockerfile @imonlinux
-docker-compose.yml @imonlinux
-/src/mcp/http.rs @imonlinux

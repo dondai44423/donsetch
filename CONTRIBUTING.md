@@ -88,10 +88,12 @@ When filing issues, identify where the command ran, redact secrets and include `
 
 ## Maintainers & CODEOWNERS
 
+I welcome feedback from subsystem reviewers. Only the maintainers listed in [CODEOWNERS](.github/CODEOWNERS) can give the required approval.
+
 | Role | GitHub | Scope |
 |---|---|---|
 | Maintainer | `@dondai44423` | Repository-wide |
-| Co-maintainer | `@Mart-Bogdan` | Search, fetch, GitHub workflows |
+| Co-maintainer | `@Mart-Bogdan` | Search, fetch, ghost, release scripts and GitHub workflows |
 | Co-maintainer | `@mnaza` | Search/BYOK, PDF, transport, cookies |
 | Subsystem reviewer | `@adaaaaaaaaaaaaaaaaaaaaaa` | MCP surface, `src/spec.rs`, `tests/` |
 | Subsystem reviewer | `@imonlinux` | `Dockerfile`, `docker-compose.yml`, HTTP MCP |
