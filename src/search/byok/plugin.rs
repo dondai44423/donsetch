@@ -666,17 +666,22 @@ pub(crate) async fn run_plugin(
         Ok(c) => c,
         Err(e) => return Err(super::ProviderFailure::of(KeyError::UnknownError(e))),
     };
+    // Bound both pipes by the same deadline. A shell may have left a
+    // descendant holding stderr open even after exiting itself.
     let stderr_pipe = child.stderr.take();
     // Drain stderr from the moment of spawn: a full pipe must
     // never deadlock the adapter while it writes stdout.
-    let stderr_task = tokio::spawn(async move {
+    let stderr_task = async move {
         let mut buf = Vec::new();
         if let Some(s) = stderr_pipe {
             use tokio::io::AsyncReadExt;
-            let _ = s.take(MAX_STDERR_BYTES + 1).read_to_end(&mut buf).await;
+            s.take(MAX_STDERR_BYTES + 1)
+                .read_to_end(&mut buf)
+                .await
+                .map_err(|e| format!("stderr: {e}"))?;
         }
-        String::from_utf8_lossy(&buf).into_owned()
-    });
+        Ok::<_, String>(String::from_utf8_lossy(&buf).into_owned())
+    };
 
     let body_all = async {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -688,39 +693,52 @@ pub(crate) async fn run_plugin(
         // Read stdout with the hard cap.
         let mut body = Vec::new();
         if let Some(so) = child.stdout.take() {
-            let _ = so.take(MAX_STDOUT_BYTES + 1).read_to_end(&mut body).await;
+            so.take(MAX_STDOUT_BYTES + 1)
+                .read_to_end(&mut body)
+                .await
+                .map_err(|e| format!("stdout: {e}"))?;
         }
         // Past the cap nobody reads the pipe any more: a plugin still
         // writing blocks on it and `wait` would sit until timeout_ms.
         // The contract says SIGKILL, so kill before waiting.
         if body.len() as u64 > MAX_STDOUT_BYTES {
-            let _ = child.start_kill();
+            return Err(format!(
+                "stdout exceeded the {MAX_STDOUT_BYTES}-byte cap (process killed)"
+            ));
         }
-        let status = child.wait().await;
-        (body, status)
+        Ok((body, child.wait().await))
     };
 
-    let timed = tokio::time::timeout(Duration::from_millis(def.timeout_ms), body_all).await;
-
-    let (body, status, stderr) = match timed {
-        Ok((body, status)) => {
-            let stderr = stderr_task.await.unwrap_or_default();
-            (body, status, stderr)
-        }
-        Err(_) => {
-            // Dropping the child (kill_on_drop) SIGKILLs it.
-            let ms = started.elapsed().as_millis();
+    let timed = tokio::time::timeout(Duration::from_millis(def.timeout_ms), async {
+        tokio::try_join!(body_all, stderr_task)
+    })
+    .await;
+    let ((body, status), stderr) = match timed {
+        Ok(Ok(result)) => result,
+        failure => {
+            // The handle still owns this PID until wait reaps it. A shell
+            // pipeline must not keep a pipe alive after the cap fires.
+            #[cfg(unix)]
+            if let Some(pid) = child.id() {
+                // SAFETY: spawn_plugin puts only this command in a fresh group.
+                unsafe {
+                    libc::kill(-(pid as i32), libc::SIGKILL);
+                }
+            }
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            let reason = match failure {
+                Ok(Err(reason)) => reason,
+                _ => format!(
+                    "timed out after {}ms (process killed)",
+                    started.elapsed().as_millis()
+                ),
+            };
             return Err(super::ProviderFailure::of(KeyError::UnknownError(format!(
-                "plugin {name}: timed out after {ms}ms (process killed)"
+                "plugin {name}: {reason}"
             ))));
         }
     };
-
-    if body.len() as u64 > MAX_STDOUT_BYTES {
-        return Err(super::ProviderFailure::of(KeyError::UnknownError(format!(
-            "plugin {name}: stdout exceeded the {MAX_STDOUT_BYTES}-byte cap (process killed)"
-        ))));
-    }
 
     let stderr_trimmed: String = stderr
         .chars()
@@ -778,6 +796,8 @@ fn spawn_plugin(name: &str, def: &PluginDef) -> Result<tokio::process::Child, St
         ));
     };
     let mut cmd = tokio::process::Command::new(program);
+    #[cfg(unix)]
+    cmd.process_group(0);
     cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
