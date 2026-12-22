@@ -4,18 +4,22 @@
 
 ### Security
 
-- I tightened browser isolation, destination checks and proxy redirects. External screenshot browsers must share DonSeTch’s loopback network. A redirect that changes the configured proxy stops before the next request.
-- I restricted script access to cookies and made concurrent page downloads share one byte limit. Fetch state uses owner-only permissions on Unix.
-- I moved PDF extraction into bounded child processes that stop on cancellation. MCP limits simultaneous work and checks HTTP authentication before reading request bodies.
-- I added signed tags, build attestations and package-pinned checksums. [Verify a release](https://github.com/dondai44423/donsetch/blob/master/SECURITY.md#verify-a-release) or inspect its software inventory. The installer checks cached files before reuse and leaves macOS quarantine intact.
+- Screenshots use isolated browser sessions. External browsers must share DonSeTch’s loopback network.
+- Browser requests check the destination at connection time. Redirects stop if they would change the configured proxy.
+- Page scripts can no longer read HttpOnly cookies. Concurrent downloads share one byte limit.
+- Saved cookies and credentials are accessible only to the file owner on Unix.
+- PDF extraction runs in separate processes that stop when a request is cancelled.
+- MCP limits concurrent work. The HTTP server checks authentication before reading request bodies.
+- Releases include signed tags, build attestations and a software inventory. The installer checks downloads and cached files against hashes in the npm package and preserves macOS quarantine flags. [Verify a release](https://github.com/dondai44423/donsetch/blob/master/SECURITY.md#verify-a-release).
 
 ### Fixed
 
-- I fixed a search plugin timeout that could leave a shell pipeline holding the error stream open after it exceeded the output limit.
+- Search plugins that exceed the output limit no longer leave a shell pipeline holding the error stream open.
 
 ### Installation
 
-- I bundled a fixed Bladebro build. If a source install lacks it, use `donsetch browser install` or set `DONSETCH_AUTO_BLADEBRO=1`. Use your package manager to update npm installations.
+- Release packages include Bladebro 4.9.1. For source builds, run `donsetch browser install` or set `DONSETCH_AUTO_BLADEBRO=1` to install it on first use.
+- Update npm installations through the package manager.
 
 ## [5.7.16] - 2026-12-19
 

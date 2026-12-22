@@ -39,7 +39,7 @@ DonSeTch is a local MCP server that fetches web pages, searches the web, and cra
 - **MCP daemon** covers JSON-RPC input, authentication, HTTP and stdio resource limits.
 - **Releases and installation** include build workflows, package provenance, downloaded executables and updates.
 
-I run [OpenSSF Scorecard](https://github.com/dondai44423/donsetch/actions/workflows/scorecard.yml) weekly. The workflow keeps the JSON assessment for 30 days.
+[OpenSSF Scorecard](https://github.com/dondai44423/donsetch/actions/workflows/scorecard.yml) runs weekly. Each JSON assessment is available for 30 days.
 
 ## Verify a release
 
@@ -49,7 +49,7 @@ For a single download, use `gh attestation verify donsetch-linux-x64.tar.gz -R d
 
 ### Who publishes what
 
-I publish from `master` as `dondai44423` after the [release gates](CONTRIBUTING.md#ci--releases-githubworkflowsciyml) pass. The [public rulesets](https://github.com/dondai44423/donsetch/rules) require a current [code owner](.github/CODEOWNERS) review and a passing `gate` check for other contributors. My account can push a release directly. The history rules apply to everyone, including me. They prevent force pushes and deletion of `master`, and prevent moving or deleting `v*` tags. The build workflow signs the tag. Published fixes get a new version.
+The release workflow signs the tag and publishes from `master` after the [release gates](CONTRIBUTING.md#ci--releases-githubworkflowsciyml) pass. Only `dondai44423` can push directly to `master`. The [public rulesets](https://github.com/dondai44423/donsetch/rules) require a current [code owner](.github/CODEOWNERS) review and a passing `gate` check for other contributors. Nobody can force-push or delete `master`, move a `v*` tag or delete one. Published fixes get a new version.
 
 - The npm maintainer is `dondai1234`. The publish job verifies the tag and manifest before embedding the hashes in `package.json` under `donsetchRelease`. Check `npm view donsetch@5.7.17 dist.attestations` for registry provenance. The publishing workflow requires a short-lived GitHub identity. If npm rejects it, the job fails and retains a signed package for [manual recovery](CONTRIBUTING.md#ci--releases-githubworkflowsciyml). The workflow has no npm token fallback. The launcher checks both the downloaded archive and files reused from the package or cache. An explicit absolute `DONSETCH_BINARY` or an existing installation found on PATH is operator-managed.
 - The CLI updater and Hermes read the versioned pins from `registry.npmjs.org`. A missing or mismatched pin stops installation. A mirror changes where bytes come from, never which bytes qualify. Installations managed by npm should upgrade with npm so the package pin advances with the binary.
