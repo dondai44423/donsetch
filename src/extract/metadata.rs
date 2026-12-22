@@ -17,6 +17,7 @@ static SEL_JSON_LD: LazyLock<Selector> = LazyLock::new(|| {
     Selector::parse("script[type='application/ld+json']").expect("static selector")
 });
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Meta {
     pub title: Option<String>,
     pub byline: Option<String>,

@@ -335,21 +335,10 @@ fn classify(blocks: &[&blocks::Block]) -> ContentKind {
     ContentKind::Page
 }
 
-/// Extract agent-ready markdown from a fetched body.
-///
-/// `content_type` is the raw Content-Type header value (may be
-/// empty). Non-HTML bodies pass through (truncated by max_chars).
-/// Budget for one PDF parse off the async runtime.
+/// Maximum lifetime of a PDF worker.
 pub const PDF_EXTRACT_BUDGET: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// `extract`, with a PDF body parsed on the blocking pool under
-/// `PDF_EXTRACT_BUDGET`. pdfium rasterizes and lays out every page
-/// synchronously; run inline on a tokio worker that pinned the
-/// worker for the whole parse, the caller's deadline could not fire
-/// (the future never yields inside it), and every other tool call
-/// scheduled there waited. The crawl already did this; the fetch
-/// tool called `extract` inline at every site. HTML goes straight
-/// through: it is fast and already bounded by the walk caps.
+/// Native PDF processing runs in a killable child. HTML needs no IPC.
 pub async fn extract_off_worker(
     body: &[u8],
     ct: &str,
@@ -359,23 +348,72 @@ pub async fn extract_off_worker(
     if !is_pdf_body(body, ct) {
         return extract(body, ct, url, opts);
     }
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        return extract(body, ct, url, opts);
-    };
-    let body = body.to_vec();
-    let ct = ct.to_string();
-    let url = url.to_string();
-    let opts = opts.clone();
-    let task = handle.spawn_blocking(move || extract(&body, &ct, &url, &opts));
-    match tokio::time::timeout(PDF_EXTRACT_BUDGET, task).await {
-        Ok(Ok(r)) => r,
-        Ok(Err(join_err)) => Err(ExtractError::Failed(format!(
-            "extract task failed: {join_err}"
-        ))),
-        Err(_) => Err(ExtractError::Failed(format!(
-            "PDF extraction timed out after {}s",
-            PDF_EXTRACT_BUDGET.as_secs()
-        ))),
+    let parsed = crate::pdf::worker::run(body, PDF_EXTRACT_BUDGET)
+        .await
+        .map_err(ExtractError::Failed)?;
+    finish_pdf(parsed, body.len(), url, opts)
+}
+
+#[allow(clippy::needless_return)]
+fn finish_pdf(
+    parsed: Result<crate::pdf::ParsedPdf, crate::pdf::PdfFailure>,
+    body_len: usize,
+    url: &str,
+    opts: &ExtractOptions,
+) -> Result<Extracted, ExtractError> {
+    let max_chars = opts.max_chars.unwrap_or(16_000).max(200);
+    match parsed {
+        Ok(parsed) => {
+            let pages_read = parsed.pages_meta.len();
+            let page_count = parsed.page_count;
+            let mut extracted = downstream(
+                &parsed.meta,
+                parsed.blocks,
+                body_len,
+                false,
+                false,
+                parsed.notes,
+                parsed.lang_info,
+                Some(parsed.pages_meta),
+                url,
+                opts,
+                max_chars,
+                None,
+                None,
+            )?;
+            if pages_read < page_count {
+                extracted.partial = Some(PartialContent {
+                    reason: "PDF page limit".into(),
+                    items_found: pages_read,
+                    items_total: Some(page_count),
+                });
+            }
+            return Ok(extracted);
+        }
+        Err(crate::pdf::PdfFailure::Encrypted) => {
+            return Ok(empty_pdf(
+                url,
+                "encrypted document : a password is required; could not extract text",
+            ));
+        }
+        Err(crate::pdf::PdfFailure::Corrupt(msg)) => {
+            return Ok(empty_pdf(url, &format!("{msg}; could not extract text")));
+        }
+        Err(crate::pdf::PdfFailure::TooLarge(n)) => {
+            return Ok(empty_pdf(
+                url,
+                &format!(
+                    "document too large ({:.0} MB > limit); could not extract text",
+                    n as f64 / 1_048_576.0
+                ),
+            ));
+        }
+        Err(crate::pdf::PdfFailure::NotPdf) => {
+            return Ok(empty_pdf(
+                url,
+                "bytes do not decode as a PDF; could not extract text",
+            ));
+        }
     }
 }
 
@@ -501,59 +539,7 @@ pub fn extract(
 
     // --- PDF: DonSheet parses bytes into the same block model. ---
     if is_pdf {
-        match crate::pdf::parse(body) {
-            Ok(parsed) => {
-                let pages_read = parsed.pages_meta.len();
-                let page_count = parsed.page_count;
-                let mut extracted = downstream(
-                    &parsed.meta,
-                    parsed.blocks,
-                    body.len(),
-                    false,
-                    false,
-                    parsed.notes,
-                    parsed.lang_info,
-                    Some(parsed.pages_meta),
-                    url,
-                    opts,
-                    max_chars,
-                    None,
-                    None,
-                )?;
-                if pages_read < page_count {
-                    extracted.partial = Some(PartialContent {
-                        reason: "PDF page limit".into(),
-                        items_found: pages_read,
-                        items_total: Some(page_count),
-                    });
-                }
-                return Ok(extracted);
-            }
-            Err(crate::pdf::PdfFailure::Encrypted) => {
-                return Ok(empty_pdf(
-                    url,
-                    "encrypted document : a password is required; could not extract text",
-                ));
-            }
-            Err(crate::pdf::PdfFailure::Corrupt(msg)) => {
-                return Ok(empty_pdf(url, &format!("{msg}; could not extract text")));
-            }
-            Err(crate::pdf::PdfFailure::TooLarge(n)) => {
-                return Ok(empty_pdf(
-                    url,
-                    &format!(
-                        "document too large ({:.0} MB > limit); could not extract text",
-                        n as f64 / 1_048_576.0
-                    ),
-                ));
-            }
-            Err(crate::pdf::PdfFailure::NotPdf) => {
-                return Ok(empty_pdf(
-                    url,
-                    "bytes do not decode as a PDF; could not extract text",
-                ));
-            }
-        }
+        return finish_pdf(crate::pdf::parse(body), body.len(), url, opts);
     }
 
     // --- HTML upstream ---

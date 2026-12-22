@@ -257,7 +257,12 @@ impl Tier2 {
     ) -> Result<Rendered, String> {
         let started = Instant::now();
         btrace!("render: start {url} (budget {}ms)", budget.as_millis());
+        crate::fetch::guards::validate_url_basic(url).map_err(|e| e.to_string())?;
         let lease = self.pool.lease_within(budget).await?;
+        let left = budget.saturating_sub(started.elapsed());
+        tokio::time::timeout(left, self.pool.guard(&lease, left))
+            .await
+            .map_err(|_| "browser proxy check timed out")??;
         let cold = render_is_cold(ONE_COMMAND_RENDER, self.launch_ms(lease.id()));
         btrace!(
             "render: lane{} warmth {:?}, leased after {}ms",
@@ -610,6 +615,7 @@ impl Tier2 {
     /// is warm. Used by `donsetch browser warm`.
     pub async fn warm(&self) -> Result<(), String> {
         let lease = self.pool.lease_within(Duration::from_secs(60)).await?;
+        self.pool.guard(&lease, Duration::from_secs(60)).await?;
         self.pool
             .run(
                 &lease,
@@ -674,7 +680,7 @@ pub fn refresh_tier() -> Option<Arc<Tier2>> {
     discovered
 }
 
-/// Return the active tier-2 pool, automatically installing native Bladebro on
+/// Return the active tier-2 pool, installing Bladebro with explicit opt-in on
 /// first need when tier 2 is enabled and no binary is present yet.
 pub async fn ensure_tier() -> Option<Arc<Tier2>> {
     if let Some(existing) = tier() {

@@ -896,7 +896,7 @@ async fn stealth_v3_cache_tracks_exact_proxy_credentials_and_direct_route() {
 }
 
 #[tokio::test]
-async fn env_proxy_stays_selected_for_the_whole_fetch() {
+async fn env_proxy_refuses_a_redirect_across_no_proxy() {
     crate::sandbox();
     // Atomic test-order gate (cargo test runs both tests on one
     // runtime; nextest would isolate anyway).
@@ -948,22 +948,19 @@ async fn env_proxy_stays_selected_for_the_whole_fetch() {
 
     let profile = BrowserProfile::chrome_150(Platform::Linux);
     let fetcher = Fetcher::new(profile).expect("fetcher");
-    // The egress route is selected once for the whole fetch (the engine
-    // owns multi-hop documents): hop 1 and the redirect hop both ride the
-    // env proxy. Per-hop NO_PROXY re-checking ended with the v4 tier
-    // (status.md §V5 SWAP fidelity).
-    let out = fetcher
+    // No second hop may be sent through the stale proxy or silently
+    // switch to direct egress.
+    let err = fetcher
         .fetch("http://test-host.invalid/a")
         .await
-        .expect("chained fetch");
-    assert_eq!(out.status, 200, "redirect hop status");
-    assert!(out.body.starts_with(b"b-body"), "redirect hop body");
-
+        .err()
+        .expect("route changed");
+    assert!(err.to_string().contains("proxy route changed"), "{err}");
     let plog = proxy_log.lock().unwrap().clone();
     assert_eq!(
         plog.len(),
-        2,
-        "both hops must traverse the env proxy: {plog:?}"
+        1,
+        "only the initial hop should reach the proxy: {plog:?}"
     );
     assert!(
         plog.iter().all(|l| l.starts_with("GET http://")),
@@ -972,7 +969,7 @@ async fn env_proxy_stays_selected_for_the_whole_fetch() {
     let dlog = direct_log.lock().unwrap().clone();
     assert!(
         dlog.is_empty(),
-        "the route is sticky: the redirect hop must not dial direct: {dlog:?}"
+        "the refused redirect must not dial direct: {dlog:?}"
     );
 
     unsafe { std::env::remove_var("HTTP_PROXY") };

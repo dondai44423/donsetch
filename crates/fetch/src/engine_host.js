@@ -722,86 +722,8 @@
     }
   }
 
-  function jarFor(host) {
-    if (!M.jar.has(host)) M.jar.set(host, new Map());
-    return M.jar.get(host);
-  }
-  const hostMatches = (host, key) => {
-    const domain = String(key).replace(/^\./, "").toLowerCase();
-    const target = String(host).toLowerCase();
-    return target === domain || target.endsWith("." + domain);
-  };
-  const nowSeconds = () => Math.floor(Date.now() / 1000);
-  // A cookie the page stored: its value and the lifetime the site declared for it.
-  const live = (entry) => entry.expires === null || entry.expires > nowSeconds();
-  const cookieHeader = (host) => {
-    const parts = [];
-    for (const [key, jar] of M.jar) {
-      if (!hostMatches(host, key)) continue;
-      for (const [name, entry] of jar) if (live(entry)) parts.push(`${name}=${entry.value}`);
-    }
-    return parts.join("; ");
-  };
-  // One Set-Cookie / document.cookie string, with the lifetime it declares.
-  function parseSetCookie(raw) {
-    const parts = String(raw).split(";");
-    const pair = parts[0];
-    const i = pair.indexOf("=");
-    if (i <= 0) return null;
-    const cookie = { name: pair.slice(0, i).trim(), value: pair.slice(i + 1).trim(), maxAge: null, expires: null, path: "/", secure: false, httpOnly: false, attrs: parts.slice(1) };
-    for (const attribute of cookie.attrs) {
-      const j = attribute.indexOf("=");
-      const key = (j < 0 ? attribute : attribute.slice(0, j)).trim().toLowerCase();
-      const value = j < 0 ? "" : attribute.slice(j + 1).trim();
-      if (key === "max-age") { const n = parseInt(value, 10); if (!isNaN(n)) cookie.maxAge = n; }
-      else if (key === "expires") { const t = Date.parse(value); if (!isNaN(t)) cookie.expires = Math.floor(t / 1000); }
-      else if (key === "path" && value) cookie.path = value;
-      else if (key === "secure") cookie.secure = true;
-      else if (key === "httponly") cookie.httpOnly = true;
-    }
-    return cookie;
-  }
-  // Store or delete one parsed cookie the way a browser's jar does. Max-Age wins
-  // over Expires; a non-positive lifetime deletes.
-  function storeCookie(key, cookie) {
-    const expires = cookie.maxAge !== null ? nowSeconds() + cookie.maxAge : cookie.expires;
-    if (cookie.value === "" || (expires !== null && expires <= nowSeconds())) {
-      jarFor(key).delete(cookie.name);
-      note("log", "cookie delete " + cookie.name + " @" + key);
-      return;
-    }
-    jarFor(key).set(cookie.name, { value: cookie.value, expires, path: cookie.path, secure: cookie.secure, httpOnly: cookie.httpOnly });
-    note("log", "cookie " + cookie.name + " len " + cookie.value.length + " @" + key + " " + (expires === null ? "session" : "ttl " + (expires - nowSeconds()) + "s") + (cookie.secure ? " secure" : "") + (cookie.httpOnly ? " httponly" : ""));
-  }
-  const cookieKey = (host, attributes) => {
-    // A Domain attribute decides which host the cookie belongs to; without it,
-    // the cookie is host-only, exactly as a browser treats it.
-    let key = host;
-    for (const attribute of attributes) {
-      const [name, value] = String(attribute).split("=");
-      if (name.trim().toLowerCase() === "domain" && value) {
-        key = value.trim().toLowerCase();
-        if (!key.startsWith(".")) key = "." + key;
-      }
-    }
-    // RFC 6265 5.3 steps 5-6: a Domain must cover the host and not be a public
-    // suffix (unless it is the host itself); otherwise the browser drops it.
-    if (key !== host) {
-      const bare = key.replace(/^\./, "");
-      if (!hostMatches(host, key)) return null;
-      if (bare !== host && (!bare.includes(".") || TWO_LABEL_SUFFIXES.has(bare))) return null;
-    }
-    return key;
-  };
-  function absorb(host, headers) {
-    for (const [name, value] of headers) {
-      if (String(name).toLowerCase() !== "set-cookie") continue;
-      const cookie = parseSetCookie(value);
-      const key = cookie ? cookieKey(host, cookie.attrs) : null;
-      if (key) storeCookie(key, cookie);
-      else if (cookie) note("log", "cookie rejected " + cookie.name + " for " + host);
-    }
-  }
+  // Rust owns both the network jar and the page's script-visible view.
+  const documentCookie = (assignment = "") => ops.op_document_cookie(String(assignment));
 
   // ---------- network: the fetcher's own client, through one op ----------
   // eTLD+1, mirrored from the Rust side (`http::registrable`).
@@ -892,9 +814,7 @@
     let targetHost = "";
     try { targetHost = new URL(absolute).hostname; } catch (e) {}
     // Cookies follow the request's credentials mode; "-" tells the op to send none.
-    const sendCookies = credentials === "include" || (credentials === "same-origin" && sameOrigin) || mode === "no-cors" || mode === "navigate";
-    const jarCookie = sendCookies ? cookieHeader(targetHost) : "-";
-    if (DEBUG) note("log", "cookies " + targetHost + " " + (sendCookies ? String(jarCookie).split(";").map((c) => { const at = c.indexOf("="); const v = c.slice(at + 1); return c.slice(0, at).trim() + ":" + v.length + ":" + v.slice(37, 53); }).join(",") : "omitted"));
+    const sendCookies = credentials === "include" || (credentials === "same-origin" && sameOrigin);
     // The preload pass fetched the document's own script/style set while V8 was
     // booting, so a script waits (here) only for its own bytes; a URL the
     // scanner never took answers instantly and goes live. One spend per URL.
@@ -909,7 +829,7 @@
       res = { status: prefetched.status, url: prefetched.url || absolute, headers: prefetched.headers || [], body: prefetched.body || "" };
       if (prefetched.body_b64 !== undefined) res.body_b64 = prefetched.body_b64;
     } else {
-      const raw = ops.op_fetch(method, absolute, JSON.stringify(Object.entries(headers)), bodyBytes, jarCookie || (sendCookies ? "" : "-"), "subresource");
+      const raw = ops.op_fetch(method, absolute, JSON.stringify(Object.entries(headers)), bodyBytes, sendCookies ? "" : "-", "subresource");
       res = JSON.parse(raw);
     }
     // The response's own bytes, when they are not text: a binary payload must
@@ -939,8 +859,6 @@
     if (String(absolute).includes("/inputs")) note("log", "inputs body " + String(res.body || "").slice(0, 1200));
     if (res.error) throw new TypeError("Failed to fetch (" + res.error + ")");
     if (method === "POST") note("log", "post body: " + String(res.body || "").slice(0, 120));
-    // A Set-Cookie on any response is state the challenge may need next.
-    try { absorb(new URL(absolute).hostname, res.headers); } catch (e) { note("log", "absorb: " + (e && e.message)); }
     // Set-Cookie is never visible to a page's script in a browser.
     const visible = res.headers.filter(([k]) => !/^set-cookie2?$/i.test(k));
     const headerView = {
@@ -1288,13 +1206,8 @@
       body: Object.assign(new El("body"), { clientWidth: 1920, clientHeight: 1080 }),
       head: new El("head"),
       currentScript: null,
-      get cookie() { return cookieHeader(host); },
-      set cookie(v) {
-        const cookie = parseSetCookie(v);
-        const key = cookie ? cookieKey(host, cookie.attrs) : null;
-        if (key) storeCookie(key, cookie);
-        else if (cookie) note("log", "cookie rejected " + cookie.name + " for " + host);
-      },
+      get cookie() { return documentCookie(); },
+      set cookie(v) { documentCookie(v); },
       createElement(tag) {
         const t = String(tag).toLowerCase();
         if (t === "canvas") { const c = makeCanvas(); return Object.assign(new El("canvas"), c); }
@@ -1943,16 +1856,7 @@
     if (typeof globalThis.Deno !== "undefined") throw new Error("engine: Deno is reachable from the page");
     const page = JSON.parse(ops.op_page());
     guardWebAssembly(page.wasmBudget || 128 * 1024 * 1024);
-    M = { jar: new Map(), surfaces: new Set(), logs: [], loader: null, loaded: new Set(), started: ops.op_now(), page: JSON.parse(ops.op_page()) };
-    // The fetcher's own cookies for the page host are the jar's starting state:
-    // host-only, because the header that carried them names no domain.
-    try {
-      const pageHost = new URL(page.url).hostname;
-      for (const pair of String(page.cookie || "").split(";")) {
-        const at = pair.indexOf("=");
-        if (at > 0) jarFor(pageHost).set(pair.slice(0, at).trim(), { value: pair.slice(at + 1).trim(), expires: null, path: "/", secure: false, httpOnly: false });
-      }
-    } catch (e) { note("log", "seed jar: " + (e && e.message)); }
+    M = { surfaces: new Set(), logs: [], loader: null, loaded: new Set(), started: ops.op_now(), page: JSON.parse(ops.op_page()) };
     const env = makeEnvironment(page);
     M.doc = env.document;
     M.loader = (el) => {
@@ -2080,14 +1984,7 @@
     // or better than spending here, and it keeps one retry policy in one place.
     note("log", "redirect " + (M.redirect || "none"));
 
-    // Whatever the page's own code stored is the result.
-    const cookies = [];
-    for (const [h, jar] of M.jar) {
-      if (!hostMatches(env.host, h)) continue;
-      for (const [name, entry] of jar) if (live(entry)) cookies.push({ name, value: entry.value, domain: h, path: entry.path, secure: entry.secure, httpOnly: entry.httpOnly, expires: entry.expires });
-    }
     ops.op_result(JSON.stringify({
-      cookies,
       surfaces: [...M.surfaces],
       redirect: M.redirect || null,
       logs: M.logs.slice(0, DEBUG ? 5000 : 200),
@@ -3130,8 +3027,7 @@
     const bodyBytes = encoded.bytes || new Uint8Array(0);
     let targetHost = "";
     try { targetHost = new URL(absolute).hostname; } catch (e) {}
-    const sendCookies = credentials === "include" || (credentials === "same-origin" && sameOrigin) || mode === "no-cors" || mode === "navigate";
-    const jarCookie = sendCookies ? cookieHeader(targetHost) : "-";
+    const sendCookies = credentials === "include" || (credentials === "same-origin" && sameOrigin);
     M.inFlight = (M.inFlight || 0) + 1;
     let res;
     try {
@@ -3140,7 +3036,7 @@
         absolute,
         JSON.stringify(Object.entries(headers)),
         bodyBytes,
-        jarCookie || (sendCookies ? "" : "-"),
+        sendCookies ? "" : "-",
         "subresource",
         1,
       );
@@ -3179,7 +3075,6 @@
       });
     }
     if (res.error) throw new TypeError("Failed to fetch (" + res.error + ")");
-    try { absorb(new URL(absolute).hostname, res.headers || []); } catch (e) { note("log", "absorb: " + (e && e.message)); }
     const visible = (res.headers || []).filter(([k]) => !/^set-cookie2?$/i.test(k));
     const ResponseCtor = (M && M.env && M.env.win && M.env.win.Response) || null;
     if (ResponseCtor) {
@@ -4448,13 +4343,8 @@
       }
       get defaultView() { return win; }
       get location() { return location; }
-      get cookie() { return cookieHeader(host); }
-      set cookie(value) {
-        const cookie = parseSetCookie(value);
-        const key = cookie ? cookieKey(host, cookie.attrs) : null;
-        if (key) storeCookie(key, cookie);
-        else if (cookie) note("log", "cookie rejected " + cookie.name + " for " + host);
-      }
+      get cookie() { return documentCookie(); }
+      set cookie(value) { documentCookie(value); }
       createElement(tag) { return createRawElementForDoc(this, tag); }
       createElementNS(_namespace, tag) { return this.createElement(tag); }
       createTextNode(data) { return new VText(this, data); }
@@ -6013,18 +5903,10 @@
       const page = JSON.parse(ops.op_page());
       guardWebAssembly(page.wasmBudget || 128 * 1024 * 1024);
       M = {
-        jar: new Map(), surfaces: new Set(), logs: [], loader: null, loaded: new Set(),
+        surfaces: new Set(), logs: [], loader: null, loaded: new Set(),
         started: ops.op_now(), page, mode: "content", inFlight: 0,
         transcript: [], transcriptBytes: 0, transcriptRequestBytes: 0,
       };
-      try {
-        const pageHost = new URL(page.url).hostname;
-        for (const pair of String(page.cookie || "").split(";")) {
-          const at = pair.indexOf("=");
-          if (at > 0) jarFor(pageHost).set(pair.slice(0, at).trim(), { value: pair.slice(at + 1).trim(), expires: null, path: "/", secure: false, httpOnly: false });
-        }
-      } catch (error) { note("log", "seed jar: " + (error && error.message)); }
-
       const env = makeContentEnvironment(page);
       M.env = env;
       M.doc = env.doc;
@@ -6270,11 +6152,6 @@
         return;
       }
 
-      const cookies = [];
-      for (const [cookieHost, jar] of M.jar) {
-        if (!hostMatches(env.host, cookieHost)) continue;
-        for (const [name, entry] of jar) if (live(entry)) cookies.push({ name, value: entry.value, domain: cookieHost, path: entry.path, secure: entry.secure, httpOnly: entry.httpOnly, expires: entry.expires });
-      }
       ops.op_result(JSON.stringify({
         document: pieces.join(""),
         stop,
@@ -6282,8 +6159,7 @@
         visited: env.win.location.href,
         navigate: M.navigate || null,
         transcript: M.transcript,
-        cookies,
-        surfaces: [...M.surfaces],
+          surfaces: [...M.surfaces],
         logs: M.logs.slice(0, DEBUG ? 5000 : 200),
         ms: ops.op_now() - M.started,
       }));

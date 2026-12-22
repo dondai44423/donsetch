@@ -80,7 +80,7 @@ pub struct RawMeta {
 }
 
 #[allow(dead_code)] // consumed when outline wires into MCP meta
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct OutlineItem {
     pub title: String,
     pub level: usize,
@@ -107,6 +107,7 @@ pub const MAX_PAGES: usize = 500;
 /// What the wrapper itself can fail with.
 #[derive(Debug)]
 pub enum LoadError {
+    Limit,
     /// PDFium reported a password is required.
     Encrypted,
     /// PDFium could not parse the bytes (corrupt / unsupported).
@@ -119,6 +120,7 @@ pub enum LoadError {
 impl std::fmt::Display for LoadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            LoadError::Limit => write!(f, "document resource limit reached"),
             LoadError::Encrypted => write!(f, "encrypted PDF (password required)"),
             LoadError::Corrupt(code) => write!(f, "PDF load failed (pdfium error {code})"),
             LoadError::NotPdf => write!(f, "not a PDF document"),
@@ -356,6 +358,9 @@ pub struct PageInput {
     pub widgets: Vec<super::forms::FormWidget>,
 }
 
+// Both the primary walk and high-resolution OCR run on the same worker thread.
+thread_local! { static PIXELS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+
 /// Rasterize an already-loaded page (white background, annotations on).
 /// Must be called while the global core lock is held.
 fn rasterize_page(
@@ -363,19 +368,21 @@ fn rasterize_page(
     width_pt: f32,
     height_pt: f32,
     dpi: f32,
-) -> Option<super::pixels::PageBitmap> {
+) -> Result<Option<super::pixels::PageBitmap>, LoadError> {
     let dpi = if dpi <= 0.0 { 96.0 } else { dpi };
     let scale = dpi / 72.0;
     let w = ((width_pt * scale).ceil() as i32).max(1);
     let h = ((height_pt * scale).ceil() as i32).max(1);
     // Guard against pathological page sizes.
-    if (w as i64) * (h as i64) > 80_000_000 {
-        return None;
+    let pixels = (w as u64) * (h as u64);
+    if pixels > 80_000_000 || PIXELS.get() + pixels > 800_000_000 {
+        return Err(LoadError::Limit);
     }
+    PIXELS.set(PIXELS.get() + pixels);
     unsafe {
         let bmp = FPDFBitmap_Create(w, h, 1);
         if bmp.is_null() {
-            return None;
+            return Ok(None);
         }
         FPDFBitmap_FillRect(bmp, 0, 0, w, h, 0xFFFF_FFFF);
         FPDF_RenderPageBitmap(
@@ -402,13 +409,13 @@ fn rasterize_page(
             }
         }
         FPDFBitmap_Destroy(bmp);
-        Some(super::pixels::PageBitmap {
+        Ok(Some(super::pixels::PageBitmap {
             w: wu,
             h: hu,
             buf,
             page_w_pt: width_pt,
             page_h_pt: height_pt,
-        })
+        }))
     }
 }
 
@@ -464,7 +471,7 @@ pub fn rasterize_page_at(
         let _pg = Pg2(page);
         let w = FPDF_GetPageWidthF(page) as f32;
         let h = FPDF_GetPageHeightF(page) as f32;
-        let bitmap = rasterize_page(page, w, h, dpi);
+        let bitmap = rasterize_page(page, w, h, dpi)?;
         #[cfg(test)]
         if let Some(b) = &bitmap {
             super::pixels::ocr_probe::rendered(b);
@@ -560,6 +567,9 @@ where
         raw.meta.created = get_meta(doc, "CreationDate", &mut mbuf);
         raw.meta.modified = get_meta(doc, "ModDate", &mut mbuf);
 
+        PIXELS.set(0);
+        let mut annotations = 0usize;
+        let mut characters = 0usize;
         for pi in 0..pages_read {
             let page = FPDF_LoadPage(doc, pi as i32);
             if page.is_null() {
@@ -572,6 +582,10 @@ where
                 }
             }
             let _pguard = PageGuard(page);
+            annotations += FPDFPage_GetAnnotCount(page).max(0) as usize;
+            if annotations > 32_768 {
+                return Err(LoadError::Limit);
+            }
 
             let width = FPDF_GetPageWidthF(page) as f32;
             let height = FPDF_GetPageHeightF(page) as f32;
@@ -597,6 +611,10 @@ where
                 }
                 let _tg = TpGuard(tp);
                 let n = FPDFText_CountChars(tp).max(0) as usize;
+                characters += n;
+                if characters > 8_000_000 {
+                    return Err(LoadError::Limit);
+                }
                 chars.reserve(n.min(262_144));
                 for i in 0..n.min(1_048_576) {
                     let i32_i = i as i32;
@@ -735,7 +753,7 @@ where
                     images,
                 },
                 bitmap: if opts.want_pixels && needs_pixels {
-                    rasterize_page(page, width, height, opts.dpi)
+                    rasterize_page(page, width, height, opts.dpi)?
                 } else {
                     None
                 },

@@ -363,6 +363,20 @@ impl ConnectorService {
             Intercepted::Proxy(proxy) => {
                 let is_https = uri.is_https();
                 let proxy_uri = proxy.uri().clone();
+                // Pin the tunnel authority only. The descriptor retains the original
+                // hostname for Host, SNI and certificate verification.
+                let pin = self.resolver.pin_proxy_target();
+                let destination = if pin {
+                    let host = crate::util::strip_ipv6_brackets(uri.host().ok_or("missing target host")?);
+                    let mut resolver = self.resolver.clone();
+                    let mut addr = resolver.call(crate::dns::Name::new(host.into())).await?
+                        .next().ok_or("no approved proxy target")?;
+                    addr.set_port(uri.port_or_default());
+                    http::Uri::builder().scheme(uri.scheme_str().ok_or("missing scheme")?)
+                        .authority(addr.to_string()).path_and_query("/").build()?
+                } else {
+                    uri.clone()
+                };
 
                 #[cfg(feature = "socks")]
                 {
@@ -387,8 +401,8 @@ impl ConnectorService {
                             );
                             socks.set_auth(proxy.raw_auth());
                             socks.set_version(version);
-                            socks.set_dns_mode(dns_resolve);
-                            socks.call(uri).await?
+                            socks.set_dns_mode(if pin { DnsResolve::Local } else { dns_resolve });
+                            socks.call(destination).await?
                         };
 
                         // Build an HTTPS connector.
@@ -410,7 +424,7 @@ impl ConnectorService {
                     }
                 }
 
-                if is_https {
+                if is_https || pin {
                     trace!("tunneling over HTTP(s) proxy: {:?}", proxy_uri);
 
                     // Build an HTTPS connector.
@@ -432,7 +446,7 @@ impl ConnectorService {
                         }
 
                         // Connect to the proxy and establish the tunnel.
-                        tunnel.call(uri).await?
+                        tunnel.call(destination).await?
                     };
 
                     // Wrap the established tunneled stream with TLS.

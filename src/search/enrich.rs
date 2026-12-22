@@ -515,7 +515,10 @@ impl Searcher {
                         .map(|(_, v)| v.clone())
                         .unwrap_or_default();
                     // Documents only: a PDF or a binary is the fetch tool's job.
-                    if !(ct.is_empty() || ct.contains("html") || ct.starts_with("text/")) {
+                    if o.body.starts_with(b"%PDF-")
+                        || ct.to_ascii_lowercase().contains("pdf")
+                        || !(ct.is_empty() || ct.contains("html") || ct.starts_with("text/"))
+                    {
                         return None;
                     }
                     let body = o.body.clone();

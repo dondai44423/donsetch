@@ -233,6 +233,7 @@ fn socks5_proxy() -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>) {
 
 fn once_via(proxy: String, url: String) -> Once {
     Once {
+        allow_private: true, // loopback fixture, as in request()
         proxy: Some(proxy),
         timeout: Duration::from_secs(5),
         ..Once::new(url)
@@ -697,6 +698,7 @@ fn items(n: usize) -> String {
 
 fn via(proxy: &Server) -> Request {
     Request {
+        allow_private: true, // simulated DNS behind this loopback fixture
         proxy: Some(proxy.url("")),
         pace: Duration::ZERO,
         deadline: Duration::from_secs(10),

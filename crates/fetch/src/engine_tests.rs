@@ -971,3 +971,53 @@ fn text_encoder_encode_into_stops_at_utf8_codepoint_boundaries() {
     assert_eq!(dec("r6").as_deref(), Some("3,6:195.169.240.159.152.128"));
     assert_eq!(dec("rf").as_deref(), Some("8,11:é😀hello"));
 }
+
+#[test]
+fn document_cookie_keeps_network_restrictions() {
+    let _turn = serial();
+    let url = "https://shop.example.org/account/home";
+    let cookie_seed = crate::state::StoredCookie {
+        name: "session".into(),
+        value: "secret".into(),
+        secure: true,
+        http_only: true,
+        path: Some("/account".into()),
+        domain: None,
+        expires_unix: None,
+    };
+    let script = r#"
+    document.cookie="session=override; Path=/account";
+    document.cookie="read="+(document.cookie.includes("session=") ? "leak":"safe")+"; Path=/";
+    document.cookie="visible=yes; Secure; Path=/account";
+    "#;
+    let mint = crate::engine::mint_with_jar(
+        &limits(),
+        url,
+        &page(script),
+        chrome(),
+        vec![cookie_seed.clone()],
+        None,
+        false,
+        None,
+    )
+    .unwrap();
+    assert_eq!(cookie(&mint, "read").as_deref(), Some("safe"));
+    assert!(cookie(&mint, "session").is_none());
+    let mut state = crate::state::State::default();
+    state.store_cookies("shop.example.org", "test", vec![cookie_seed]);
+    state.store_cookies("shop.example.org", "test", mint.cookies);
+    let restored: crate::state::State =
+        serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+    for target in [
+        "http://shop.example.org/account/home",
+        "https://shop.example.org/accounts",
+        "https://other.example.org/account",
+    ] {
+        let header = restored
+            .cookie_header_for(target, "test")
+            .unwrap_or_default();
+        assert!(!header.contains("secret") && !header.contains("visible="));
+    }
+    let header = restored.cookie_header_for(url, "test").unwrap();
+    assert!(header.contains("session=secret") && header.contains("visible=yes"));
+}

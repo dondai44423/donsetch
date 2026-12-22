@@ -456,6 +456,11 @@ impl FollowRedirectPolicy {
 
 fn remove_sensitive_headers<B>(req: &mut http::Request<B>, previous: &[Uri]) {
     if let Some(previous) = previous.last() {
+        // A path change can leave a cookie's scope even on the same origin.
+        // Header-only callers cannot reconstruct attributes on a redirect.
+        if req.uri().path() != previous.path() {
+            req.headers_mut().remove(COOKIE);
+        }
         if !same_origin(req.uri(), previous) {
             /// Avoid dynamic allocation of `HeaderName` by using `from_static`.
             /// https://github.com/hyperium/http/blob/e9de46c9269f0a476b34a02a401212e20f639df2/src/header/map.rs#L3794

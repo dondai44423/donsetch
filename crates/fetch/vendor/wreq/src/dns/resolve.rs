@@ -60,6 +60,9 @@ pub type Resolving = Pin<Box<dyn Future<Output = Result<Addrs, BoxError>> + Send
 
 /// Trait for customizing DNS resolution in wreq.
 pub trait Resolve: Send + Sync {
+    /// Whether proxy tunnels must use the resolver's IP instead of remote DNS.
+    fn pin_proxy_target(&self) -> bool { false }
+
     /// Performs DNS resolution on a `Name`.
     /// The return type is a future containing an iterator of `SocketAddr`.
     ///
@@ -93,6 +96,8 @@ pub(crate) struct DynResolver {
 }
 
 impl DynResolver {
+    pub(crate) fn pin_proxy_target(&self) -> bool { self.resolver.pin_proxy_target() }
+
     /// Creates a new [`DynResolver`] with the provided resolver.
     pub(crate) fn new(resolver: Arc<dyn Resolve>) -> Self {
         Self { resolver }
@@ -140,6 +145,8 @@ impl DnsResolverWithOverrides {
 }
 
 impl Resolve for DnsResolverWithOverrides {
+    fn pin_proxy_target(&self) -> bool { self.dns_resolver.pin_proxy_target() }
+
     fn resolve(&self, name: Name) -> Resolving {
         match self.overrides.get(name.as_str()) {
             Some(dest) => {

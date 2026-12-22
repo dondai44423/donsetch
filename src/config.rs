@@ -528,7 +528,7 @@ fn load_inner(allow_missing_explicit: bool) -> Result<Loaded, ConfigError> {
         )));
     }
 
-    let (legacy_map, legacy_warnings) = legacy_layer();
+    let (legacy_map, legacy_warnings) = legacy_layer()?;
     warnings.extend(legacy_warnings);
     let (env_map, env_warnings, env_errors) = new_env_layer();
     warnings.extend(env_warnings);
@@ -1100,7 +1100,7 @@ fn legacy_flag(name: &str) -> bool {
     env_flag_value(std::env::var_os(name).as_deref())
 }
 
-fn legacy_layer() -> (VMap, Vec<String>) {
+fn legacy_layer() -> Result<(VMap, Vec<String>), ConfigError> {
     let mut m = VMap::new();
     let mut warnings = Vec::new();
     let int_env = |name: &str| -> Option<i64> {
@@ -1165,7 +1165,9 @@ fn legacy_layer() -> (VMap, Vec<String>) {
             "DONSETCH_HTTP_TOKEN",
         ),
         Err(std::env::VarError::NotUnicode(_)) => {
-            warnings.push("ignoring DONSETCH_HTTP_TOKEN: not valid UTF-8".into())
+            return Err(ConfigError::Env(
+                "DONSETCH_HTTP_TOKEN: not valid UTF-8".into(),
+            ));
         }
         Err(std::env::VarError::NotPresent) => {}
     }
@@ -1724,7 +1726,7 @@ fn legacy_layer() -> (VMap, Vec<String>) {
         );
     }
 
-    (m, warnings)
+    Ok((m, warnings))
 }
 
 // ---------------------------------------------------------------------------
@@ -2288,7 +2290,7 @@ pub(crate) fn fieldbook() -> &'static Fieldbook {
             "cdp_url",
             FieldKind::Str,
             "(unset)",
-            "external CDP endpoint (http(s)://host:port or ws(s)://...) for web_screenshot without local Chrome",
+            "isolated CDP endpoint sharing Donsetch’s loopback network for web_screenshot",
         ),
         (
             "browser",
@@ -2469,6 +2471,7 @@ const RESERVED_VARS: &[&str] = &[
     "DONSETCH_RELEASES_BASE",
     "DONSETCH_SKIP_DOWNLOAD",
     "DONSETCH_BINARY",
+    "DONSETCH_AUTO_BLADEBRO",
     "DONSETCH_NO_AUTO_BLADEBRO",
     "DONSETCH_BLADEBRO_RELEASES_BASE",
     "DONSETCH_BLADEBRO_TAG",
@@ -4044,14 +4047,15 @@ mod tests {
                 "DONSETCH_HTTP_TOKEN",
                 std::ffi::OsString::from_vec(b"legacy-\xff-token".to_vec()),
             );
-            let loaded = load().expect("legacy non-UTF-8 keeps its historical fallback");
-            assert_eq!(configured_http_token(&loaded.config.transport.token), None);
+            let error = load()
+                .err()
+                .expect("invalid token must stop startup")
+                .to_string();
             assert!(
-                loaded
-                    .warnings
-                    .iter()
-                    .any(|warning| warning == "ignoring DONSETCH_HTTP_TOKEN: not valid UTF-8")
+                error.contains("DONSETCH_HTTP_TOKEN: not valid UTF-8"),
+                "{error}"
             );
+            assert!(!error.contains("legacy-"));
         }
         drop(guard);
     }

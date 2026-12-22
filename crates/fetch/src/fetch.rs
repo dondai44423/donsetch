@@ -680,10 +680,11 @@ impl Worker {
         }
         let (request_url, headers, body) = contract.materialize(doc_url, doc_url)?;
         let limits = options.content.clone();
-        let guard = crate::envelope::Guard::with_policy(
+        let guard = crate::envelope::Guard::with_route(
             limits.clone(),
             &contract_host,
             options.allow_private,
+            options.policy.engine_url.clone(),
         );
         if let Err(error) = guard.check_url(&request_url) {
             attempts.push(Attempt {
@@ -988,8 +989,12 @@ impl Worker {
             self.state
                 .store_cookies(&contract_host, identity.name, extra_cookies.to_vec());
         }
-        let guard =
-            crate::envelope::Guard::with_policy(limits.clone(), &contract_host, allow_private);
+        let guard = crate::envelope::Guard::with_route(
+            limits.clone(),
+            &contract_host,
+            allow_private,
+            self.policy.engine_url.clone(),
+        );
         if guard.check_url(&request_url).is_err() {
             return ContractProof::default();
         }
@@ -1191,15 +1196,17 @@ impl Worker {
         };
         limits.wall = limits.wall.max(heavy).min(remaining);
         let cookie = self.state.cookie_header_for(&response.url, identity.name);
-        let mut lane = match crate::engine::content_within_via_policy(
+        let mut lane = match crate::engine::content_with_jar(
             &limits,
             &response.url,
             &response.body,
             identity,
-            cookie.as_deref(),
+            self.state
+                .spendable(&response_host(&response.url, host), identity.name),
             self.proxy.as_deref(),
             200,
             options.allow_private,
+            options.policy.engine_url.clone(),
         ) {
             Ok(lane) => lane,
             Err(error) => {
@@ -1299,7 +1306,6 @@ impl Worker {
                     // Look up the cookie jar for the reload's actual final URL
                     // so a cross-host redirect never hands site A's cookies
                     // into site B's V8 document.
-                    let second_cookie = self.state.cookie_header_for(&reloaded.url, identity.name);
                     // The reloaded answer is the real document, not the gate:
                     // a heavy app needs longer to settle than the lane's own
                     // 5 s, and the encounter has the time once the challenge
@@ -1312,15 +1318,16 @@ impl Worker {
                     if (200..300).contains(&reloaded.status)
                         && second_limits.wall.as_millis() >= 500
                     {
-                        match crate::engine::content_within_via_policy(
+                        match crate::engine::content_with_jar(
                             &second_limits,
                             &reloaded.url,
                             &reloaded.body,
                             identity,
-                            second_cookie.as_deref(),
+                            self.state.spendable(&reload_host, identity.name),
                             self.proxy.as_deref(),
                             200,
                             options.allow_private,
+                            options.policy.engine_url.clone(),
                         ) {
                             Ok(second) => {
                                 if std::env::var("V5_ENGINE_LOG").is_ok() {
@@ -1659,7 +1666,7 @@ impl Worker {
         identity: &'static Identity,
         http1_only: bool,
     ) -> Result<&Wire, String> {
-        let guard_key = if self.guard.is_some() && self.proxy.is_none() {
+        let guard_key = if self.guard.is_some() {
             self.guard_key.clone()
         } else {
             WireGuardKey::None
@@ -1676,11 +1683,7 @@ impl Worker {
                     WireGuardKey::PrivateHost(h) => Some(h.as_str()),
                     _ => None,
                 };
-                let guard = if self.proxy.is_none() {
-                    self.guard.as_ref()
-                } else {
-                    None
-                };
+                let guard = self.guard.as_ref();
                 pool.wire(
                     identity,
                     guard,
@@ -1690,8 +1693,8 @@ impl Worker {
                 )?
             } else {
                 match (&self.guard, self.proxy.as_deref(), http1_only) {
-                    (Some(guard), None, true) => Wire::resolved_http1(identity, guard, None)?,
-                    (Some(guard), None, false) => Wire::resolved(identity, guard, None)?,
+                    (Some(guard), proxy, true) => Wire::resolved_http1(identity, guard, proxy)?,
+                    (Some(guard), proxy, false) => Wire::resolved(identity, guard, proxy)?,
                     (_, _, true) => Wire::via_http1(identity, self.proxy.as_deref())?,
                     (_, _, false) => Wire::via(identity, self.proxy.as_deref())?,
                 }
@@ -1775,7 +1778,7 @@ impl Worker {
             .ok_or_else(|| format!("request: not a URL: {}", once.url))?;
         self.proxy = once.proxy.clone();
         self.policy = once.policy.clone();
-        if self.proxy.is_none() {
+        if self.proxy.is_none() || !once.allow_private {
             self.guard_key = if once.allow_private {
                 WireGuardKey::PrivateHost(host.clone())
             } else {
@@ -1856,7 +1859,7 @@ impl Worker {
         let host = url::Url::parse(url)
             .ok()
             .and_then(|parsed| parsed.host_str().map(str::to_ascii_lowercase));
-        if let (None, Some(host)) = (&self.proxy, host) {
+        if let Some(host) = host.filter(|_| self.proxy.is_none() || !options.allow_private) {
             self.guard_key = if options.allow_private {
                 WireGuardKey::PrivateHost(host.clone())
             } else {
@@ -3616,9 +3619,6 @@ impl Worker {
                     if gate.is_ok() && is_program_page(program_vendor, &engine_body) {
                         // Look up cookies for the challenge document's actual URL
                         // (which may have redirected), never the initial URL.
-                        let cookie = self
-                            .state
-                            .cookie_header_for(&engine_url, engine_identity.name);
                         let mint_host = response_host(&engine_url, &host);
                         let mut failure_reason: Option<String> = None;
                         // The mint spends what the encounter has left, never more
@@ -3648,14 +3648,15 @@ impl Worker {
                             });
                             failure_reason = Some("the encounter had no budget left".to_string());
                         } else {
-                            match crate::engine::mint_within_via_policy(
+                            match crate::engine::mint_with_jar(
                                 &limits,
                                 &engine_url,
                                 &engine_body,
                                 engine_identity,
-                                cookie.as_deref(),
+                                self.state.spendable(&mint_host, engine_identity.name),
                                 self.proxy.as_deref(),
                                 options.allow_private,
+                                options.policy.engine_url.clone(),
                             ) {
                                 Ok(mint) => {
                                     // The challenge's own host: the asked one, or where a

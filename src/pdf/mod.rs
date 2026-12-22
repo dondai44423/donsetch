@@ -19,6 +19,7 @@ pub mod reading;
 pub mod rotate;
 pub mod sys;
 pub mod tables;
+pub mod worker;
 
 use crate::extract::blocks::Block;
 use crate::extract::metadata::Meta;
@@ -27,7 +28,7 @@ pub use engine::{LoadError, OutlineItem};
 
 /// Hard input ceiling (server-side fetched PDFs can be huge).
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub enum PdfFailure {
     Encrypted,
     Corrupt(String),
@@ -56,6 +57,7 @@ impl std::error::Error for PdfFailure {}
 
 /// What a fully-parsed PDF yields: blocks + trust metadata.
 #[allow(dead_code)] // outline/page_count/lang/images/fonts wire into MCP meta
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct ParsedPdf {
     pub blocks: Vec<Block>,
     pub meta: Meta,
@@ -77,7 +79,7 @@ pub struct ParsedPdf {
 }
 
 /// One page's extraction outcome, surfaced to the agent.
-#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PageMeta {
     /// 0-based page index.
     pub page: usize,
@@ -195,6 +197,11 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
         pages.push(pl);
     }) {
         Ok((r, _)) => (r, ()),
+        Err(LoadError::Limit) => {
+            return Err(PdfFailure::Corrupt(
+                "document resource limit reached".into(),
+            ));
+        }
         Err(LoadError::Encrypted) => return Err(PdfFailure::Encrypted),
         Err(LoadError::NotPdf) => return Err(PdfFailure::NotPdf),
         Err(LoadError::Corrupt(code)) => {
@@ -316,6 +323,9 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
                 for pi in &needs_ocr {
                     let pixels = match engine::rasterize_page_at(bytes, *pi, 150.0) {
                         Ok(pixels) => pixels,
+                        Err(LoadError::Limit) => {
+                            return Err(PdfFailure::Corrupt("document pixel limit reached".into()));
+                        }
                         Err(e) => {
                             if crate::config::cfg().debug.pdf {
                                 crate::diag!("[ocr] rasterize failed: {e:?}");

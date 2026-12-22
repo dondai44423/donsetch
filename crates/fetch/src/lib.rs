@@ -16,6 +16,7 @@ pub mod classify;
 pub mod contract;
 mod datapath;
 pub mod engine;
+mod engine_cookies;
 pub mod envelope;
 pub mod fetch;
 mod http;

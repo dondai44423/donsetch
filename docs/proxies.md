@@ -35,13 +35,15 @@ With fetch pool rotation enabled, a host stays on its selected lane and rotates 
 
 **A pool is not an IP-concealment guarantee for crawl.** The host's initial direct request has already happened before pool lanes can take over. To exclude a host entirely, set a [local deny rule](rules.md).
 
+With private egress blocked, fetch resolves the target locally and asks the proxy for the approved IP. The original hostname stays in HTTP and TLS. That requires local DNS and a proxy that supports numeric destinations. HTTP proxies must accept CONNECT even for plaintext pages. A redirect that would change the proxy or cross a `NO_PROXY` boundary stops before sending the next request.
+
 ## Supported addresses
 
 | Format | Meaning |
 |---|---|
 | `http://host:port` | HTTP CONNECT |
 | `http://user:pass@host:port` | HTTP CONNECT with authentication |
-| `socks5://host:port` | SOCKS5; the proxy resolves the target name |
+| `socks5://host:port` | SOCKS5 tunnel |
 | `socks5h://host:port` | Alias for the same SOCKS5 behavior |
 | `host:port` | Shorthand for HTTP CONNECT |
 

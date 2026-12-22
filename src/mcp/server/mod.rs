@@ -279,6 +279,84 @@ pub fn cancel_key(id: &Value) -> Option<String> {
     }
 }
 
+// No waiting queue. A cancelled call owns its permits until its future
+// has actually dropped. Control traffic never needs a tool permit.
+struct Capacity {
+    work: tokio::sync::Semaphore,
+    browsers: tokio::sync::Semaphore,
+    crawls: tokio::sync::Semaphore,
+}
+impl Capacity {
+    const fn new() -> Self {
+        Self {
+            work: tokio::sync::Semaphore::const_new(16),
+            browsers: tokio::sync::Semaphore::const_new(2),
+            crawls: tokio::sync::Semaphore::const_new(2),
+        }
+    }
+    fn admit(
+        &self,
+        name: &str,
+        batch: bool,
+    ) -> Option<(
+        tokio::sync::SemaphorePermit<'_>,
+        Option<tokio::sync::SemaphorePermit<'_>>,
+    )> {
+        let (weight, resource) = match name {
+            "web_screenshot" => (4, Some(self.browsers.try_acquire().ok()?)),
+            "web_crawl" => (4, Some(self.crawls.try_acquire().ok()?)),
+            "web_fetch" if batch => (4, None),
+            _ => (1, None),
+        };
+        Some((self.work.try_acquire_many(weight).ok()?, resource))
+    }
+}
+
+#[test]
+fn admission_caps_mixed_jobs_and_releases_on_drop() {
+    let limits = Capacity::new();
+    let shots = [
+        limits.admit("web_screenshot", false).unwrap(),
+        limits.admit("web_screenshot", false).unwrap(),
+    ];
+    assert!(limits.admit("web_screenshot", false).is_none());
+    let _crawl = limits.admit("web_crawl", false).unwrap();
+    let batch = limits.admit("web_fetch", true).unwrap();
+    assert!(limits.admit("web_search", false).is_none());
+    drop(batch);
+    assert!(limits.admit("web_search", false).is_some());
+    drop(shots);
+    assert!(limits.admit("web_screenshot", false).is_some());
+}
+
+pub(super) fn busy(id: &Value) -> String {
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"tool capacity reached, retry later"}}).to_string()
+}
+
+// Drop also runs when the HTTP peer disappears or a timeout drops dispatch.
+struct Registered<'a>(
+    &'a CancelMap,
+    Option<String>,
+    tokio::sync::watch::Receiver<bool>,
+);
+impl Drop for Registered<'_> {
+    fn drop(&mut self) {
+        if let Some(key) = self.1.take() {
+            let mut map = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if map
+                .get(&key)
+                .is_some_and(|tx| tx.subscribe().same_channel(&self.2))
+                && let Some(tx) = map.remove(&key)
+            {
+                let _ = tx.send(true);
+            }
+        }
+    }
+}
+
 /// Handle one line. Returns Some(response) for requests,
 /// None for notifications and cancelled requests (per MCP spec,
 /// a cancelled request gets no response).
@@ -326,15 +404,21 @@ pub async fn handle_with_cancel(
     // tools/call gets the full context: cancel + progress.
     if method == "tools/call" {
         let rid = cancel_key(&id);
+        if rid.is_none() {
+            return Some(json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"tools/call requires a string or numeric id"}}).to_string());
+        }
         let cancel_rx = match pre_cancel {
             Some(rx) => rx,
             None => {
                 let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
                 if let Some(r) = rid.clone() {
-                    cancels
+                    let mut map = cancels
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert(r, cancel_tx);
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if map.contains_key(&r) || map.len() >= 8 {
+                        return Some(busy(&id));
+                    }
+                    map.insert(r, cancel_tx);
                 }
                 cancel_rx
             }
@@ -342,6 +426,17 @@ pub async fn handle_with_cancel(
         // Probe kept outside the ctx so the final suppression check
         // still works after the ctx is consumed.
         let cancel_probe = cancel_rx.clone();
+        let mut registration = Registered(cancels, rid, cancel_rx.clone());
+        if *cancel_probe.borrow() {
+            return None;
+        }
+        static LIMITS: Capacity = Capacity::new();
+        let Some(_permits) = LIMITS.admit(
+            params["name"].as_str().unwrap_or(""),
+            params["arguments"]["url"].is_array(),
+        ) else {
+            return Some(busy(&id));
+        };
         // Progress plumbing: if the request carried a progressToken,
         // give the tool a channel straight to the writer.
         let progress_token = params.pointer("/_meta/progressToken").cloned();
@@ -384,11 +479,16 @@ pub async fn handle_with_cancel(
         // Deregister + stop forwarding progress. The forwarder ends at
         // the cancel, or when ptx drops : it moved into ctx, dropped at
         // await end.
-        if let Some(r) = rid {
-            cancels
+        if let Some(r) = registration.1.take() {
+            let mut map = cancels
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&r);
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if map
+                .get(&r)
+                .is_some_and(|tx| tx.subscribe().same_channel(&cancel_probe))
+            {
+                map.remove(&r);
+            }
         }
         let _ = forwarder.await;
         // A cancelled request never gets a response, even if the

@@ -724,6 +724,7 @@ fn a_cookie_the_site_expires_is_never_sent_again() {
 
 #[test]
 fn a_proxy_that_refuses_credentials_names_its_407() {
+    crate::envelope::test_hosts::pin("example.test", "93.184.216.34".parse().unwrap());
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let proxy = format!("http://user:wrong@{}", listener.local_addr().expect("addr"));
@@ -748,7 +749,7 @@ fn a_proxy_that_refuses_credentials_names_its_407() {
         })
         .expect_err("a refused tunnel is no reply");
     let head = accepted.join().expect("proxy");
-    assert!(head.starts_with("CONNECT example.test:443 "), "{head}");
+    assert!(head.starts_with("CONNECT 93.184.216.34:443 "), "{head}");
     assert!(
         error.starts_with("proxy:") && error.contains("407"),
         "{error}"

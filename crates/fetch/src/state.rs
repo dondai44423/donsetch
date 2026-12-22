@@ -196,7 +196,12 @@ impl State {
 
     /// The state in `path`; a missing or unreadable file is an empty state.
     pub fn load_from(path: &std::path::Path) -> Self {
-        let raw = std::fs::read_to_string(path).unwrap_or_default();
+        let raw = read_state(path).unwrap_or_else(|e| {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("fetch state read failed: {e}");
+            }
+            String::new()
+        });
         let mut state: State = serde_json::from_str(&raw).unwrap_or_default();
         if state.version == 0 {
             state.version = 1;
@@ -1351,6 +1356,10 @@ impl State {
         path: &std::path::Path,
         known: Option<FileStamp>,
     ) -> (State, Option<FileStamp>) {
+        if let Err(e) = state_directory(path) {
+            eprintln!("fetch state directory unavailable: {e}");
+            return (self.clone(), None);
+        }
         let _lock = FileLock::take(path);
         let mut merged = match known {
             // Folding our changes onto the base they were made from is exactly
@@ -1369,9 +1378,6 @@ impl State {
     }
 
     fn write(&self, path: &std::path::Path) -> bool {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         let Ok(raw) = serde_json::to_vec(self) else {
             return false;
         };
@@ -1406,6 +1412,98 @@ impl FileStamp {
     }
 }
 
+// Do not chmod arbitrary V5_STATE parents (they can be shared, e.g. /tmp).
+fn state_directory(path: &std::path::Path) -> std::io::Result<()> {
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(parent)?;
+    #[cfg(unix)]
+    if path.ends_with("v5/state.json") {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let dir = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(parent)?;
+        if dir.metadata()?.permissions().mode() & 0o077 != 0 {
+            dir.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
+}
+
+fn read_state(path: &std::path::Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut opts = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = opts.read(true).open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.nlink() != 1 {
+            return Err(std::io::Error::other(
+                "expected a private regular state file",
+            ));
+        }
+        if meta.mode() & 0o077 != 0 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        if path.ends_with("v5/state.json") {
+            state_directory(path)?;
+        }
+    }
+    let mut raw = String::new();
+    file.read_to_string(&mut raw)?;
+    Ok(raw)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn state_permissions_hold_across_replace_and_upgrade() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let root =
+        std::env::temp_dir().join(format!("private-state-{}-{}", std::process::id(), now_ms()));
+    let path = root.join("v5/state.json");
+    let state = State::default();
+    for _ in 0..2 {
+        assert!(state.save_merged_known(&state, &path, None).1.is_some());
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    read_state(&path).unwrap();
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let link = root.join("link");
+    symlink(&path, &link).unwrap();
+    assert!(read_state(&link).is_err());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Write `bytes` to `path` whole or not at all: a uniquely named sibling is
 /// written, then renamed over `path`, so a reader sees the old file or the new
 /// one, never a part. False when the file could not be replaced.
@@ -1415,7 +1513,23 @@ pub(crate) fn write_replacing(path: &std::path::Path, bytes: &[u8]) -> bool {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".tmp{}-{n}", std::process::id()));
     let temporary = path.with_file_name(name);
-    if std::fs::write(&temporary, bytes).is_err() {
+    let mut opts = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = match opts.create_new(true).write(true).open(&temporary) {
+        Ok(file) => file,
+        Err(e) => {
+            eprintln!("fetch cache temporary file: {e}");
+            return false;
+        }
+    };
+    let result = std::io::Write::write_all(&mut file, bytes);
+    drop(file);
+    if let Err(e) = result {
+        eprintln!("fetch cache write: {e}");
         let _ = std::fs::remove_file(&temporary);
         return false;
     }

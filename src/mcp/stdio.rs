@@ -152,6 +152,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut stdin = BufReader::new(tokio::io::stdin());
+    let dispatch = Arc::new(tokio::sync::Semaphore::new(16));
     let mut stdout_broken = false;
     loop {
         let incoming = tokio::select! {
@@ -183,6 +184,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         // `tools/call` request IDs synchronously before `tokio::spawn` so a
         // fast `notifications/cancelled` arriving before the spawned task's
         // first poll is never lost.
+        let permit = Arc::clone(&dispatch).try_acquire_owned();
         let mut pre_cancel: Option<tokio::sync::watch::Receiver<bool>> = None;
         if let Ok(v) = serde_json::from_str::<Value>(&line) {
             if v.get("id").is_none()
@@ -196,22 +198,44 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let _ = sender.send(true);
                 continue;
             }
+            if permit.is_err() {
+                if let Some(id) = v.get("id") {
+                    let _ = tx.send(super::server::busy(id)).await;
+                }
+                continue;
+            }
             if v.get("method").and_then(Value::as_str) == Some("tools/call")
                 && let Some(rid) = v.get("id").and_then(cancel_key)
             {
                 let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-                cancels
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(rid, cancel_tx);
+                let admitted = {
+                    let mut map = cancels
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if map.len() >= 8 || map.contains_key(&rid) {
+                        false
+                    } else {
+                        map.insert(rid, cancel_tx);
+                        true
+                    }
+                };
+                if !admitted {
+                    let _ = tx.send(super::server::busy(&v["id"])).await;
+                    continue;
+                }
                 pre_cancel = Some(cancel_rx);
             }
         }
+        let Ok(permit) = permit else {
+            let _ = tx.send(parse_error("invalid request")).await;
+            continue;
+        };
         let daemon = Arc::clone(&daemon);
         let tx = tx.clone();
         let cancels = Arc::clone(&cancels);
         let mode = Arc::clone(&mode);
         tokio::spawn(async move {
+            let _permit = permit;
             if let Some(resp) =
                 handle_with_cancel(&daemon, &line, &cancels, pre_cancel, &tx, &mode).await
             {

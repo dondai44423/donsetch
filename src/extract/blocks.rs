@@ -18,7 +18,7 @@ pub const INLINE_TAGS: &[&str] = &[
     "br", "wbr", "u", "s", "q", "cite", "font", "label",
 ];
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum Block {
     Heading {
         level: u8,

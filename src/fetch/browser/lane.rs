@@ -20,11 +20,22 @@ use crate::config::SeedMode;
 
 use super::trace::{self, btrace};
 
-/// Files and directories Chrome locks while running or rebuilds on demand. A
-/// seeded copy skips them the way the source tool does: a locked `Cookies` file
-/// is not worth refusing a lane over, and the caches are hundreds of megabytes
-/// of nothing that outlives one launch.
+/// Leave personal session data, extensions, locks and caches in the source.
 const SKIP_ON_COPY: &[&str] = &[
+    "Cookies",
+    "Cookies-journal",
+    "Login Data",
+    "Login Data-journal",
+    "Web Data",
+    "Web Data-journal",
+    "Local Storage",
+    "Session Storage",
+    "IndexedDB",
+    "Sessions",
+    "Service Worker",
+    "Extension State",
+    "Local Extension Settings",
+    "Extensions",
     "SingletonLock",
     "SingletonSocket",
     "SingletonCookie",
@@ -87,6 +98,7 @@ pub(crate) struct LaneConfig {
 /// A pool of lanes, each an owned browser nobody else drives.
 pub(crate) struct Pool {
     cfg: LaneConfig,
+    boundary: tokio::sync::OnceCell<crate::browser::egress::Boundary>,
     /// Lane ids not currently leased; guarded by `sem`'s capacity, so a permit
     /// always has an id waiting.
     free: Mutex<Vec<usize>>,
@@ -148,6 +160,7 @@ impl Pool {
         let lanes = cfg.lanes.clamp(1, 4);
         Self {
             cfg,
+            boundary: tokio::sync::OnceCell::new(),
             free: Mutex::new((0..lanes).rev().collect()),
             last_urls: Mutex::new(vec![None; lanes]),
             sem: std::sync::Arc::new(tokio::sync::Semaphore::new(lanes)),
@@ -351,6 +364,15 @@ impl Pool {
     ) -> Result<Vec<u8>, String> {
         let home = self.cfg.root.join(format!("lane{}", lease.id));
         self.prepare(&home).await?;
+        let proxy = self
+            .boundary
+            .get_or_try_init(crate::browser::egress::Boundary::start)
+            .await?;
+        let flags = crate::browser::egress::FLAGS
+            .iter()
+            .map(|flag| format!("'{flag}'"))
+            .collect::<Vec<_>>()
+            .join(" ");
         let mut command = tokio::process::Command::new(&self.cfg.binary);
         command
             .args(args)
@@ -371,7 +393,8 @@ impl Pool {
             .env_remove("BLADE_PROFILE_DIR")
             .env_remove("BLADE_LANE")
             .env_remove("BLADE_INCOGNITO")
-            .env_remove("BLADE_PROXY")
+            .env("BLADE_PROXY", &proxy.server)
+            .env("BLADE_CHROME_FLAGS", flags)
             .env_remove("BLADE_LOCALE")
             .env_remove("BLADE_TZ");
         // Apply explicit per-call `lang` or `[persona] locale` / `[persona] timezone`
@@ -490,6 +513,30 @@ impl Pool {
     /// Make sure the lane's browser exists, so its DevTools port can be found
     /// before the render's own command. A cold lane pays its start here instead
     /// of inside the render; a warm one answers in milliseconds.
+    /// A daemon can outlive the CLI that launched it. Never entrust it
+    /// with a URL until it has reached this process's proxy under the lane lock.
+    pub(crate) async fn guard(&self, lease: &Lease<'_>, budget: Duration) -> Result<(), String> {
+        let proxy = self
+            .boundary
+            .get_or_try_init(crate::browser::egress::Boundary::start)
+            .await?;
+        let stamp = lease.home().join(".donsetch-proxy");
+        if tokio::fs::read_to_string(&stamp)
+            .await
+            .is_ok_and(|s| s == proxy.generation)
+        {
+            return Ok(());
+        }
+        self.stop(lease.id()).await;
+        let proof = proxy.probe();
+        self.run(lease, &["nav", &proof.url(), "--json"], budget)
+            .await?;
+        proof.verify()?;
+        tokio::fs::write(stamp, &proxy.generation)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     pub(crate) async fn ping(&self, lease: &Lease<'_>, budget: Duration) -> Result<String, String> {
         self.text(lease, &["state", "tabs"], budget).await
     }
@@ -681,7 +728,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_seeded_copy_skips_the_caches_and_keeps_the_state() {
+    fn a_seeded_copy_skips_caches_and_session_data() {
         let root = std::env::temp_dir().join(format!("dst-lane-copy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let from = root.join("from");
@@ -695,8 +742,8 @@ mod tests {
         copy_profile(&from, &to, 0).unwrap();
         assert!(to.join("Local State").is_file(), "state is copied");
         assert!(
-            to.join("Default/Network/Cookies").is_file(),
-            "cookies are copied"
+            !to.join("Default/Network/Cookies").exists(),
+            "the source profile's cookie jar stays private"
         );
         assert!(!to.join("SingletonLock").exists(), "a lock is never copied");
         assert!(!to.join("Cache").exists(), "caches are never copied");

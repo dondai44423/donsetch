@@ -15,6 +15,7 @@
 //! `donsetch stop` sweeps crash leftovers of these profiles.
 
 pub mod cdp;
+pub(crate) mod egress;
 pub mod proc;
 
 use std::path::{Path, PathBuf};
@@ -735,6 +736,7 @@ pub struct HeadlessSession {
     cdp: cdp::Cdp,
     session_id: Option<String>,
     guard: Option<cdp::RequestGuard>,
+    boundary: Option<egress::Boundary>,
 }
 
 impl HeadlessSession {
@@ -753,10 +755,8 @@ impl HeadlessSession {
     /// redirect hop, subresources, `fetch()`) leaves the browser only if
     /// `ensure_url_safe` accepts its URL; a refused one fails with
     /// `BlockedByClient`. See [`cdp::Cdp::spawn_request_guard`]. A
-    /// dedicated worker's requests are paused too. What `Fetch` does not
-    /// pause here passes unchecked: WebSockets, preconnects and DNS
-    /// prefetches, and the requests made inside a cross-site iframe or by
-    /// a shared or service worker.
+    /// dedicated worker's requests are paused too. The socket proxy also
+    /// covers workers, frames, WebSockets and speculative TCP connections.
     pub async fn guard_requests(&mut self) -> Result<(), String> {
         let sid = self.session_id.as_deref();
         let main_frame = self
@@ -936,6 +936,7 @@ async fn launch_headless_within(
     binary: &Path,
     deadline: std::time::Duration,
 ) -> Result<HeadlessSession, String> {
+    let boundary = egress::Boundary::start().await?;
     let profile = temporary_profile_dir();
     std::fs::create_dir_all(&profile).map_err(|e| format!("browser profile: {e}"))?;
     let port = {
@@ -949,6 +950,8 @@ async fn launch_headless_within(
         .arg(format!("--remote-debugging-port={port}"))
         .arg("--remote-debugging-address=127.0.0.1")
         .arg("--headless=new")
+        .arg(format!("--proxy-server={}", boundary.server))
+        .args(egress::FLAGS)
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
         .arg("--no-crash-upload")
@@ -995,6 +998,7 @@ async fn launch_headless_within(
         cdp,
         session_id: None,
         guard: None,
+        boundary: Some(boundary),
     })
 }
 
@@ -1107,27 +1111,24 @@ pub async fn connect_remote_cdp(cdp_url: &str) -> Result<HeadlessSession, String
     let cdp = cdp::Cdp::connect(&ws_url)
         .await
         .map_err(|e| format!("external CDP connect: {e}"))?;
+    let boundary = egress::Boundary::start().await?;
     let browser_context_id = cdp
         .call(
             None,
             "Target.createBrowserContext",
-            json!({ "disposeOnDetach": true }),
+            json!({ "disposeOnDetach": true, "proxyServer":boundary.server,"proxyBypassList":"<-loopback>" }),
         )
         .await
-        .ok()
-        .and_then(|v| {
-            v.get("browserContextId")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        });
-    let mut create_params = json!({
-        "url": "about:blank",
-        "width": 1280,
-        "height": 800,
+        .map_err(|e|format!("external CDP cannot isolate the browser context: {e}"))?
+        .get("browserContextId")
+        .and_then(Value::as_str)
+        .filter(|v|!v.trim().is_empty())
+        .map(str::to_string)
+        .ok_or("external CDP returned no isolated browser context")?;
+    let create_params = json!({
+        "url": "about:blank", "browserContextId":browser_context_id,
     });
-    if let Some(ctx_id) = &browser_context_id {
-        create_params["browserContextId"] = json!(ctx_id);
-    }
+    let browser_context_id = Some(browser_context_id);
     let target_id = match cdp.call(None, "Target.createTarget", create_params).await {
         Ok(v) => v
             .get("targetId")
@@ -1211,6 +1212,7 @@ pub async fn connect_remote_cdp(cdp_url: &str) -> Result<HeadlessSession, String
         cdp,
         session_id: Some(session_id),
         guard: None,
+        boundary: Some(boundary),
     })
 }
 
@@ -1218,7 +1220,22 @@ pub async fn connect_remote_cdp(cdp_url: &str) -> Result<HeadlessSession, String
 /// launches the locally installed Chromium binary otherwise.
 pub async fn open_capture_session() -> Result<HeadlessSession, String> {
     if let Some(cdp_url) = configured_cdp_url() {
-        return connect_remote_cdp(&cdp_url).await;
+        let session = connect_remote_cdp(&cdp_url).await?;
+        let result = async {
+            let proof = session
+                .boundary
+                .as_ref()
+                .ok_or("missing browser proxy")?
+                .probe();
+            session.navigate(&proof.url()).await?;
+            proof.verify()
+        }
+        .await;
+        if let Err(error) = result {
+            session.close().await;
+            return Err(error);
+        }
+        return Ok(session);
     }
     let resolved = resolve_browser_without_download()?;
     launch_headless(&resolved.path).await
@@ -1862,6 +1879,7 @@ mod session_tests {
             cdp,
             session_id: None,
             guard: None,
+            boundary: None,
         };
         let started = Instant::now();
         let error = session.navigate("http://127.0.0.1/").await.unwrap_err();
@@ -1989,6 +2007,44 @@ mod launch_tests {
         let rewritten_tls =
             rewrite_remote_ws_url("ws://localhost:9222/devtools/browser/xyz", &tls_base).unwrap();
         assert_eq!(rewritten_tls, "wss://nas.local:9443/devtools/browser/xyz");
+    }
+
+    #[tokio::test]
+    async fn external_cdp_never_opens_a_default_profile_page() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        for mut reply in [
+            json!({"error":{"code":-32601,"message":"unsupported"}}),
+            json!({"result":{}}),
+            json!({"result":{"browserContextId":" "}}),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let request: Value =
+                    serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap())
+                        .unwrap();
+                assert_eq!(request["method"], "Target.createBrowserContext");
+                assert_eq!(request["params"]["disposeOnDetach"], true);
+                assert_eq!(request["params"]["proxyBypassList"], "<-loopback>");
+                reply["id"] = request["id"].clone();
+                ws.send(Message::Text(reply.to_string().into()))
+                    .await
+                    .unwrap();
+                assert!(!matches!(ws.next().await, Some(Ok(Message::Text(_)))));
+            });
+            assert!(
+                connect_remote_cdp(&format!("ws://{addr}/devtools/browser/test"))
+                    .await
+                    .is_err()
+            );
+            tokio::time::timeout(Duration::from_secs(3), server)
+                .await
+                .unwrap()
+                .unwrap();
+        }
     }
 
     #[tokio::test]

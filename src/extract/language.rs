@@ -4,7 +4,7 @@
 
 use scraper::Html;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Script {
     Latin,
     Cyrillic,
@@ -37,12 +37,13 @@ impl Script {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LanguageInfo {
     /// Normalized primary language subtag from an HTML declaration, or
     /// "unknown" when no supported declaration is available.
     pub code: String,
     /// Where the language was declared; declarations are not verified.
+    #[serde(skip)] // PDF input derives language from text and has no HTML source.
     pub source: Option<&'static str>,
     /// Dominant script (drives tokenization).
     pub script: Script,

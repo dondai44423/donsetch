@@ -271,24 +271,14 @@ pub async fn ensure_url_safe(url_str: &str) -> Result<url::Url, crate::error::Fe
     Ok(url)
 }
 
-/// The URL guard for a read that leaves through `proxy`.
-///
-/// With no proxy this is `ensure_url_safe`. Through a proxy the target's
-/// name is handed to the proxy, which resolves it on its side, so the name
-/// is not looked up on this machine and no answer is judged here; every
-/// check `validate_url_basic` makes still applies (scheme, credentials,
-/// local rules, localhost names and literal private addresses).
+/// Proxied names are resolved and pinned by the guarded tunnel connector.
+/// Keep the initial literal and policy checks ahead of the connection.
 pub async fn ensure_url_safe_via(
     url_str: &str,
     proxy: Option<&crate::egress::proxy::Proxy>,
 ) -> Result<url::Url, crate::error::FetchError> {
     use crate::egress::proxy::ProxyScheme;
     match proxy.map(|proxy| proxy.scheme) {
-        // Both schemes are sent the name: an HTTP proxy in its CONNECT or
-        // absolute-form request line, a SOCKS5 lane because v5 dials it as
-        // socks5h (`Proxy::wire_url`). A local answer is not the address the
-        // proxy reaches. A scheme resolved on this machine needs the lookup
-        // and belongs with `None`.
         Some(ProxyScheme::Http | ProxyScheme::Socks5) => validate_url_basic(url_str),
         None => ensure_url_safe(url_str).await,
     }
@@ -951,7 +941,7 @@ mod proxied_read_tests {
     const PRIVATE_NAME: &str = "private-answer.donsetch.test";
 
     /// A name the resolver cache answers with a public address.
-    const PUBLIC_NAME: &str = "public-answer.donsetch.test";
+    const PUBLIC_NAME: &str = "93.184.216.34";
 
     fn install(allow_private_egress: bool) {
         let mut config = crate::config::DonsetchConfig::default();
@@ -1074,43 +1064,20 @@ mod proxied_read_tests {
         [document, once].map(|result| result.map(|out| out.status))
     }
 
-    /// With private egress not allowed, a read through a SOCKS5 lane (dialed
-    /// as socks5h) or an HTTP proxy hands the proxy the target's name and the
-    /// URL guard does not look that name up on this machine: a document read
-    /// and a one-shot read of a name no resolver answers return the proxy's
-    /// page, and the guard's resolver is asked nothing.
+    /// An unresolvable name must not reach a proxy which would answer it.
     #[tokio::test]
-    async fn a_read_through_a_proxy_leaves_the_target_name_to_the_proxy() {
+    async fn a_proxy_cannot_choose_its_own_destination() {
         install(false);
         let (socks_port, socks, socks_task) = socks5_proxy().await;
         let (http_port, http, http_task) = http_proxy().await;
-        let url = format!("http://{NAME}/page");
-        let named = [
-            (
-                format!("socks5://127.0.0.1:{socks_port}"),
-                &socks,
-                format!("name {NAME}:80"),
-            ),
-            (
-                format!("http://127.0.0.1:{http_port}"),
-                &http,
-                format!("GET {url} "),
-            ),
-        ];
-        for (proxy, log, sent) in named {
-            let proxy = Proxy::parse(&proxy).unwrap();
-            let before = lookups();
-            let results = both_paths(Some(&proxy), &url).await;
-            let asked = lookups() - before;
-            let seen = std::mem::take(&mut *log.lock().unwrap());
-            assert!(
-                results.iter().all(|result| matches!(result, Ok(200)))
-                    && asked == 0
-                    && !seen.is_empty()
-                    && seen.iter().all(|line| line.starts_with(&sent)),
-                "{}: {results:?}; the guard looked the name up {asked} time(s); the proxy saw {seen:?}",
-                proxy.wire_url()
-            );
+        for (address, log) in [
+            (format!("socks5://127.0.0.1:{socks_port}"), socks),
+            (format!("http://127.0.0.1:{http_port}"), http),
+        ] {
+            let proxy = Proxy::parse(&address).unwrap();
+            let results = both_paths(Some(&proxy), &format!("http://{NAME}/page")).await;
+            assert!(results.iter().all(Result::is_err), "{results:?}");
+            assert!(log.lock().unwrap().is_empty());
         }
         socks_task.abort();
         http_task.abort();
@@ -1289,9 +1256,7 @@ mod proxied_read_tests {
     /// With fetch rotation on and private egress not allowed, a pool lane
     /// whose proxy answers that it cannot reach the target (a SOCKS5 reply
     /// 0x03 to 0x06, a CONNECT status other than 200 and 407) is not benched:
-    /// each document read of a name no resolver answers goes to the proxy, the
-    /// guard's resolver is asked nothing, and the pool still picks the lane,
-    /// not the direct egress.
+    /// public destinations still use the proxy after a target refuses a connection.
     #[tokio::test]
     async fn a_target_the_proxy_cannot_reach_does_not_bench_its_lane() {
         install_rotation();
@@ -1301,7 +1266,7 @@ mod proxied_read_tests {
             let (pool, fetcher) = pool_of(&proxy);
             let mut reads = Vec::new();
             for n in 1..=2 {
-                let url = format!("https://dead-{n}-for-donsetch.invalid/");
+                let url = format!("https://93.184.216.{n}/");
                 let connections = accepted.load(Ordering::SeqCst);
                 let result = fetcher.fetch_persona(&url).await.map(|out| out.status);
                 reads.push((result, accepted.load(Ordering::SeqCst) - connections));
@@ -1331,17 +1296,12 @@ mod proxied_read_tests {
             Refusal::Http("503 Service Unavailable"),
         ] {
             let (proxy, _, task) = refusing_proxy(refusal).await;
-            let error = one_shot_error(&proxy, "https://dead-for-donsetch.invalid/").await;
+            let error = one_shot_error(&proxy, "https://93.184.216.33/").await;
             task.abort();
             let id = proxy.id();
             let pool = EgressPool::new(vec![proxy]);
             for _ in 0..3 {
-                crate::fetch::client::note_lane_outcome(
-                    &pool,
-                    "dead-for-donsetch.invalid",
-                    &id,
-                    &error,
-                );
+                crate::fetch::client::note_lane_outcome(&pool, "93.184.216.33", &id, &error);
             }
             let picked = pool.pick_fetch("example.org", true).map(|lane| lane.id);
             assert!(
@@ -1364,9 +1324,7 @@ mod proxied_read_tests {
     #[tokio::test]
     async fn a_lane_that_cannot_be_used_is_still_benched() {
         install_rotation();
-        // A public answer in the cache, so a guard that looks the name up lets
-        // the read through to the lane.
-        crate::egress::dns::remember(PUBLIC_NAME, 443, &["93.184.216.34:443".parse().unwrap()]);
+        // A public literal isolates the proxy refusal from DNS failures.
         let url = format!("https://{PUBLIC_NAME}/");
         let refused = {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

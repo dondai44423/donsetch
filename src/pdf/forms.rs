@@ -164,7 +164,7 @@ fn field_string(
 ) -> String {
     unsafe {
         let need = f(handle, annot, std::ptr::null_mut(), 0) as usize;
-        if need == 0 {
+        if need == 0 || need > 1 << 20 || !need.is_multiple_of(2) {
             return String::new();
         }
         let mut buf = vec![0u16; (need / 2).max(1)];

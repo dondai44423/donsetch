@@ -9,15 +9,37 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use wreq::header::{HeaderMap, HeaderName, HeaderValue};
 
-#[derive(Clone, Debug, serde::Serialize)]
-pub struct SetCookie {
-    pub name: String,
-    pub value: String,
-    pub domain: Option<String>,
-    pub path: Option<String>,
-    pub expires_unix: Option<i64>,
-    pub secure: bool,
-    pub http_only: bool,
+pub type SetCookie = crate::state::StoredCookie;
+
+pub(crate) fn stored_cookie(cookie: &wreq::cookie::Cookie<'_>, url: &url::Url) -> SetCookie {
+    let default_path = url
+        .path()
+        .rsplit_once('/')
+        .map(|(dir, _)| dir)
+        .filter(|p| !p.is_empty())
+        .unwrap_or("/");
+    SetCookie {
+        name: cookie.name().to_owned(),
+        value: cookie.value().to_owned(),
+        domain: cookie.domain().map(str::to_string),
+        path: Some(
+            cookie
+                .path()
+                .filter(|p| p.starts_with('/'))
+                .unwrap_or(default_path)
+                .to_owned(),
+        ),
+        expires_unix: match cookie.max_age() {
+            Some(age) => Some(unix_now().saturating_add(age.as_secs() as i64)),
+            None => cookie.expires().map(|time| {
+                time.duration_since(std::time::UNIX_EPOCH)
+                    .map(|delta| delta.as_secs() as i64)
+                    .unwrap_or(0)
+            }),
+        },
+        secure: cookie.secure(),
+        http_only: cookie.http_only(),
+    }
 }
 
 #[derive(Debug, Default, serde::Serialize)]
@@ -77,7 +99,7 @@ pub struct OwnedCall {
 pub struct WireHandle {
     client: wreq::Client,
     max_body: Option<usize>,
-    guarded: bool,
+    guarded: Option<Arc<Guard>>,
     policy: Policy,
 }
 
@@ -250,7 +272,7 @@ impl SharedPool {
                     client: client.clone(),
                     runtime: WireRuntime::Shared(handle),
                     max_body: None,
-                    guarded: false,
+                    guarded: None,
                     policy: std::sync::Mutex::new(Policy::default()),
                 });
             }
@@ -277,7 +299,7 @@ impl SharedPool {
             client,
             runtime: WireRuntime::Shared(handle),
             max_body: None,
-            guarded: false,
+            guarded: None,
             policy: std::sync::Mutex::new(Policy::default()),
         })
     }
@@ -302,7 +324,7 @@ pub struct Wire {
     max_body: Option<usize>,
     /// The engine's client: its guard follows redirects inside the client.
     /// Every other wire follows them itself, one hop at a time, under `policy`.
-    guarded: bool,
+    guarded: Option<Arc<Guard>>,
     /// How the requests of the fetch in progress treat redirects and what a
     /// navigation carries besides the identity's own headers.
     policy: std::sync::Mutex<Policy>,
@@ -340,6 +362,9 @@ pub struct Policy {
     /// Follow redirects (each hop asked of `hop` first); off returns the 3xx.
     pub follow: bool,
     pub hop: Option<HopGuard>,
+    /// Nonblocking URL policy for the page's own requests and redirects.
+    /// The crawl navigation gate may wait on a runtime and cannot run here.
+    pub engine_url: Option<RequestStart>,
     /// Called when each HTTP exchange starts, including redirect hops. False
     /// stops before sending, so callers can count and bound physical requests.
     pub request_start: Option<RequestStart>,
@@ -436,6 +461,7 @@ impl Default for Policy {
         Self {
             follow: true,
             hop: None,
+            engine_url: None,
             request_start: None,
             response_head: None,
             hop_cookies: None,
@@ -894,8 +920,8 @@ fn build_client(
         builder = builder.dns_resolver(guard.resolver());
     }
     if let Some(proxy) = proxy {
-        // Through a proxy the name is resolved on the proxy's side: the
-        // guard still refuses literal private addresses before any socket.
+        // With private egress disabled the resolver pins the numeric target
+        // on the CONNECT or SOCKS tunnel, retaining the URL host for TLS.
         // wreq accepts a proxy URL its matcher cannot read, keeps no proxy
         // for it and dials the target direct, so it is only ever handed
         // the URL `proxy_url` read. Its own error is stripped of the URL,
@@ -1018,7 +1044,7 @@ impl Wire {
             // Only the engine's client follows redirects inside the client.
             // A document client with a resolver guard still returns each 3xx
             // to the caller's hop loop.
-            guarded: guard_redirects,
+            guarded: guard.cloned().filter(|_| guard_redirects),
             policy: std::sync::Mutex::new(Policy::default()),
         })
     }
@@ -1041,7 +1067,7 @@ impl Wire {
         WireHandle {
             client: self.client.clone(),
             max_body: self.max_body,
-            guarded: self.guarded,
+            guarded: self.guarded.clone(),
             policy,
         }
     }
@@ -1161,7 +1187,7 @@ impl Wire {
             timeout: call.timeout.min(policy.request_max),
             ..call
         };
-        if self.guarded {
+        if self.guarded.is_some() {
             return self.send(identity, call, budget);
         }
         let started = Instant::now();
@@ -1357,13 +1383,15 @@ impl Wire {
         let url_owned = call.url.to_string();
         let timeout = call.timeout;
         let cap = call.cap;
+        let guard = self.guarded.clone();
         match &self.runtime {
             WireRuntime::Shared(handle) => {
                 let (tx, rx) = std::sync::mpsc::sync_channel(1);
                 handle.spawn(async move {
-                    let res =
-                        execute_prepared_request(request, url_owned, timeout, budget, cap, policy)
-                            .await;
+                    let res = execute_prepared_request(
+                        request, url_owned, timeout, budget, cap, policy, guard,
+                    )
+                    .await;
                     let _ = tx.send(res);
                 });
                 rx.recv()
@@ -1372,8 +1400,9 @@ impl Wire {
             WireRuntime::Owned(slot) => {
                 let runtime = slot.as_ref().expect("a wire's runtime lives until drop");
                 if tokio::runtime::Handle::try_current().is_ok() {
-                    let client_fut =
-                        execute_prepared_request(request, url_owned, timeout, budget, cap, policy);
+                    let client_fut = execute_prepared_request(
+                        request, url_owned, timeout, budget, cap, policy, guard,
+                    );
                     std::thread::scope(|scope| {
                         scope
                             .spawn(|| runtime.block_on(client_fut))
@@ -1382,7 +1411,7 @@ impl Wire {
                     })
                 } else {
                     runtime.block_on(execute_prepared_request(
-                        request, url_owned, timeout, budget, cap, policy,
+                        request, url_owned, timeout, budget, cap, policy, guard,
                     ))
                 }
             }
@@ -1415,10 +1444,18 @@ impl WireHandle {
             cap: call.cap.or(self.max_body),
             kind: call.kind,
         };
-        let _ = self.guarded;
         let request = prepare_request(&self.client, identity, &borrowed, budget)?;
         let cap = borrowed.cap;
-        execute_prepared_request(request, call.url, timeout, budget, cap, self.policy.clone()).await
+        execute_prepared_request(
+            request,
+            call.url,
+            timeout,
+            budget,
+            cap,
+            self.policy.clone(),
+            self.guarded.clone(),
+        )
+        .await
     }
 }
 
@@ -1537,6 +1574,7 @@ async fn execute_prepared_request(
     budget: Duration,
     cap: Option<usize>,
     policy: Policy,
+    guard: Option<Arc<Guard>>,
 ) -> Result<Response, String> {
     let started = Instant::now();
     let cancel = policy.cancel.clone();
@@ -1549,6 +1587,16 @@ async fn execute_prepared_request(
     let request_start = policy.request_start.clone();
     let response_head = policy.response_head.clone();
     let exchange = async move {
+        let _permit = match &guard {
+            Some(g) => {
+                let permit = g.transfers.acquire().await.map_err(|_| "engine closed")?;
+                if g.body_allowance() == 0 {
+                    return Err("blocked: response byte budget spent".to_string());
+                }
+                Some(permit)
+            }
+            None => None,
+        };
         if request_start.is_some_and(|start| !start(&url)) {
             return Err("budget: request ceiling reached".to_string());
         }
@@ -1569,28 +1617,17 @@ async fn execute_prepared_request(
         let status = response.status().as_u16();
         let version = format!("{:?}", response.version());
         let final_url = response.uri().to_string();
+        let parsed = url::Url::parse(&final_url).map_err(|e| e.to_string())?;
         let cookies: Vec<SetCookie> = response
             .cookies()
-            .map(|cookie| SetCookie {
-                name: cookie.name().to_string(),
-                value: cookie.value().to_string(),
-                domain: cookie.domain().map(str::to_string),
-                path: cookie.path().map(str::to_string),
-                expires_unix: match cookie.max_age() {
-                    Some(age) => Some(unix_now().saturating_add(age.as_secs() as i64)),
-                    None => cookie.expires().map(|time| {
-                        time.duration_since(std::time::UNIX_EPOCH)
-                            .map(|delta| delta.as_secs() as i64)
-                            .unwrap_or(0)
-                    }),
-                },
-                secure: cookie.secure(),
-                http_only: cookie.http_only(),
-            })
+            .map(|c| stored_cookie(&c, &parsed))
             .collect();
         let headers: Vec<(String, String)> = response
             .headers()
             .iter()
+            .filter(|(name, _)| {
+                guard.is_none() || !matches!(name.as_str(), "set-cookie" | "set-cookie2")
+            })
             .filter_map(|(name, value)| {
                 value
                     .to_str()
@@ -1624,8 +1661,14 @@ async fn execute_prepared_request(
             if collected.len() + chunk.len() > cap {
                 return Err(format!("body: response larger than {cap} bytes"));
             }
+            if guard.as_ref().is_some_and(|g| !g.charge(chunk.len())) {
+                return Err("blocked: response byte budget spent".to_string());
+            }
             collected.extend_from_slice(&chunk);
             progress.store(collected.len(), std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(g) = &guard {
+            g.delivered(collected.len());
         }
         let (body, raw) = if is_binary_payload(&headers, &collected) {
             // Avoid allocating a 2–3x lossy UTF-8 string for large binary bodies

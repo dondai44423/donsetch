@@ -176,6 +176,14 @@ const KNOWN_COMMANDS: &[&str] = &[
 ];
 
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__pdf-worker")) {
+        load_and_install_config(&[]);
+        if let Err(error) = donsetch::pdf::worker::serve() {
+            donsetch::diag!("PDF worker: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(WORKER_STACK_BYTES)

@@ -381,6 +381,10 @@ pub struct Guard {
     allow_private_page: bool,
     ops: AtomicU32,
     bytes: AtomicUsize,
+    delivered: AtomicUsize,
+    pub(crate) transfers: tokio::sync::Semaphore,
+    pub(crate) cookies: Mutex<crate::engine_cookies::Jar>,
+    route: Option<crate::http::RequestStart>,
 }
 
 impl Guard {
@@ -391,12 +395,25 @@ impl Guard {
     /// Build a guard with the caller's private-egress policy. Production passes
     /// `false`; a deliberate private read or a local fixture passes `true`.
     pub fn with_policy(limits: Limits, page_host: &str, allow_private_page: bool) -> Arc<Self> {
+        Self::with_route(limits, page_host, allow_private_page, None)
+    }
+
+    pub(crate) fn with_route(
+        limits: Limits,
+        page_host: &str,
+        allow_private_page: bool,
+        route: Option<crate::http::RequestStart>,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            route,
             limits,
             page_host: page_host.to_ascii_lowercase(),
             allow_private_page,
             ops: AtomicU32::new(0),
             bytes: AtomicUsize::new(0),
+            delivered: AtomicUsize::new(0),
+            transfers: tokio::sync::Semaphore::new(8),
+            cookies: Mutex::default(),
         })
     }
 
@@ -419,12 +436,35 @@ impl Guard {
         left.min(self.limits.response_body_max)
     }
 
+    // Reserve exactly one decoded chunk before retaining it. No speculative
+    // whole-response reservation to leak on cancellation. Bytes already read
+    // stay charged even when the response later fails.
+    pub(crate) fn charge(&self, len: usize) -> bool {
+        self.bytes
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                used.checked_add(len)
+                    .filter(|n| *n <= self.limits.total_response_max)
+            })
+            .is_ok()
+    }
+
+    pub(crate) fn jar(&self) -> MutexGuard<'_, crate::engine_cookies::Jar> {
+        self.cookies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[cfg(test)]
     pub fn record_bytes(&self, len: usize) {
         self.bytes.fetch_add(len, Ordering::SeqCst);
     }
 
+    pub(crate) fn delivered(&self, len: usize) {
+        self.delivered.fetch_add(len, Ordering::Relaxed);
+    }
+
     pub fn bytes_read(&self) -> usize {
-        self.bytes.load(Ordering::SeqCst)
+        self.delivered.load(Ordering::SeqCst)
     }
 
     fn is_page_host(&self, host: &str) -> bool {
@@ -464,6 +504,13 @@ impl Guard {
             if UNSAFE_PORTS.contains(&port) {
                 return Err(format!("blocked: port {port} is not reachable"));
             }
+        }
+        if self
+            .route
+            .as_ref()
+            .is_some_and(|check| !check(parsed.as_str()))
+        {
+            return Err("blocked: page request would violate the URL or proxy policy".into());
         }
         match parsed.host() {
             None => Err("blocked: no host".to_string()),
@@ -525,6 +572,10 @@ pub struct GuardedResolver {
 }
 
 impl wreq::dns::Resolve for GuardedResolver {
+    fn pin_proxy_target(&self) -> bool {
+        !self.guard.allow_private_page
+    }
+
     fn resolve(&self, name: wreq::dns::Name) -> wreq::dns::Resolving {
         let guard = Arc::clone(&self.guard);
         Box::pin(async move {
@@ -785,6 +836,29 @@ mod tests {
         assert!(!guard.take_op());
         assert!(!guard.take_op());
         assert_eq!(guard.ops_used(), 3);
+    }
+
+    #[test]
+    fn simultaneous_downloads_cannot_overspend() {
+        let guard = Guard::new(
+            Limits {
+                total_response_max: 128,
+                ..Limits::default()
+            },
+            "a.test",
+        );
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    while guard.charge(4) {}
+                });
+            }
+        });
+        assert_eq!(guard.body_allowance(), 0);
+        assert!(!guard.charge(1));
+        assert_eq!(guard.transfers.available_permits(), 8);
     }
 
     #[test]
