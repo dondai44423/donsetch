@@ -284,6 +284,10 @@ ship version:
 verify-release tag:
     python3 scripts/release_assets.py verify {{quote(tag)}}
 
+# Publish a signed npm artifact from a failed release run with local npm auth.
+recover-npm tag run_id:
+    python3 scripts/release_assets.py recover-npm {{quote(tag)}} {{quote(run_id)}}
+
 # Compare a staged platform rebuild against its verified archive.
 compare-release tag platform:
     python3 scripts/release_assets.py repack {{quote(tag)}} {{quote(platform)}}

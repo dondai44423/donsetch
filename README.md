@@ -12,6 +12,7 @@
 <p align="center">
   <a href="https://github.com/dondai44423/donsetch/releases"><img src="https://img.shields.io/github/v/release/dondai44423/donsetch?style=flat-square&amp;labelColor=171719&amp;color=e52b31&amp;label=release" alt="Latest release"></a>
   <a href="https://github.com/dondai44423/donsetch/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/dondai44423/donsetch/ci.yml?branch=master&amp;style=flat-square&amp;labelColor=171719&amp;color=e52b31&amp;label=build" alt="CI status"></a>
+  <a href="https://scorecard.dev/viewer/?uri=github.com/dondai44423/donsetch"><img src="https://img.shields.io/ossf-scorecard/github.com/dondai44423/donsetch?style=flat-square&amp;labelColor=171719&amp;color=e52b31&amp;label=OpenSSF" alt="OpenSSF Scorecard"></a>
   <a href="https://www.npmjs.com/package/donsetch"><img src="https://img.shields.io/npm/dm/donsetch?style=flat-square&amp;labelColor=171719&amp;color=e52b31&amp;label=npm" alt="Monthly npm downloads"></a>
   <a href="https://github.com/dondai44423/donsetch/stargazers"><img src="https://img.shields.io/github/stars/dondai44423/donsetch?style=flat-square&amp;labelColor=171719&amp;color=e52b31&amp;label=stars" alt="GitHub stars"></a>
 </p>

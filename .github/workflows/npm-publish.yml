@@ -103,6 +103,13 @@ jobs:
           console.log('npm accepted the GitHub workflow identity. No package uploaded.');
           JS
 
+      - name: Pack the verified release once
+        if: ${{ !inputs.verify_only && steps.registry.outputs.exists == 'false' }}
+        working-directory: npm
+        run: |
+          mkdir "$RUNNER_TEMP/package"
+          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/package"
+
       - name: Publish with GitHub trusted publishing
         if: ${{ !inputs.verify_only && steps.registry.outputs.exists == 'false' }}
         id: upload
@@ -117,7 +124,7 @@ jobs:
             *-*) DIST_TAG=$(printf '%s' "${VERSION#*-}" | cut -d. -f1) ;;
           esac
           echo "publishing donsetch@$VERSION under dist-tag $DIST_TAG"
-          npm publish --registry https://registry.npmjs.org/ --ignore-scripts --provenance --access public --tag "$DIST_TAG"
+          npm publish "$RUNNER_TEMP/package/donsetch-$VERSION.tgz" --registry https://registry.npmjs.org/ --ignore-scripts --provenance --access public --tag "$DIST_TAG"
           echo "published=true" >> "$GITHUB_OUTPUT"
 
       - name: Verify registry provenance and release hashes
@@ -151,6 +158,44 @@ jobs:
             throw Error('npm package or provenance missing after ten minutes');
           })();
           JS
+
+      # An unsuccessful upload stays red. Preserve the exact bytes with npm's
+      # own Sigstore statement for a separate, authenticated maintainer action.
+      - name: Sign the package for manual recovery
+        id: recovery
+        if: failure() && steps.upload.outcome == 'failure'
+        working-directory: npm
+        run: |
+          test "$GITHUB_SHA" = "$(git rev-parse HEAD)"
+          node <<'JS'
+          const { createHash } = require('node:crypto');
+          const fs = require('node:fs');
+          const { RUNNER_TEMP } = process.env;
+          const lib = `${RUNNER_TEMP}/npm-cli/lib/node_modules/npm/node_modules/libnpmpublish`;
+          const { generateProvenance, verifyProvenance } = require(lib + '/lib/provenance.js');
+          const { version } = require('./package.json');
+          const dir = `${RUNNER_TEMP}/package`;
+          const bytes = fs.readFileSync(`${dir}/donsetch-${version}.tgz`);
+          const subject = {
+            name: `pkg:npm/donsetch@${version}`,
+            digest: { sha512: createHash('sha512').update(bytes).digest('hex') }
+          };
+          (async () => {
+            const file = dir + '/provenance.json';
+            const bundle = await generateProvenance([subject], {});
+            fs.writeFileSync(file, JSON.stringify(bundle));
+            await verifyProvenance(subject, file);
+          })();
+          JS
+
+      - name: Retain the signed package without publishing it
+        if: failure() && steps.recovery.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: npm-recovery-${{ steps.release.outputs.tag }}
+          path: ${{ runner.temp }}/package/
+          if-no-files-found: error
+          retention-days: 30
 
   notify-downstream:
     name: notify downstream repositories

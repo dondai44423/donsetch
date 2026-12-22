@@ -1,6 +1,7 @@
 """Package and verify the release. A trusted workflow signs the version,
 source commit, SSH tag key, exact archives and installed file digests together.
 """
+import base64
 import gzip
 import hashlib
 import json
@@ -11,6 +12,8 @@ import sys
 import tarfile
 import tempfile
 import time
+import urllib.error
+import urllib.request
 
 REPO = "dondai44423/donsetch"
 PLATFORMS = {
@@ -109,8 +112,12 @@ def manifest(version, public_key):
                             "sbom": sha(dest / SBOM), "assets": assets})
 
 
-def verify(tag, mode, dest):
+def validate_tag(tag):
     check(re.fullmatch(r"v\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?", tag), "expected a version tag")
+
+
+def verify(tag, mode, dest):
+    validate_tag(tag)
     dest.mkdir(exist_ok=True, parents=True)
     ref = f"refs/tags/{tag}"
     commit = run("git", "rev-parse", f"{ref}^{{commit}}")
@@ -155,6 +162,76 @@ def verify(tag, mode, dest):
     return pins
 
 
+def verify_npm_package(root, pins):
+    version = pins["version"]
+    archive = root / f"donsetch-{version}.tgz"
+    bundle = root / "provenance.json"
+    for file in (archive, bundle):
+        check(file.is_file() and not file.is_symlink() and file.stat().st_size <= 8 << 20,
+              f"invalid recovery file: {file.name}")
+    subprocess.run(["gh", "attestation", "verify", archive, "--repo", REPO,
+                    "--bundle", bundle, "--digest-alg", "sha512", "--deny-self-hosted-runners",
+                    "--signer-workflow", f"{REPO}/.github/workflows/npm-publish.yml",
+                    "--source-ref", "refs/heads/master", "--source-digest", pins["commit"]], check=True)
+    with tarfile.open(archive, "r:gz") as package:
+        member = package.getmember("package/package.json")
+        check(member.isreg() and member.size <= 1 << 20, "invalid npm manifest")
+        with package.extractfile(member) as stream:
+            meta = json.load(stream)
+    check(meta["name"] == "donsetch" and meta["version"] == version
+          and meta["donsetchRelease"] == pins, "npm package does not match the signed release")
+    return archive, bundle
+
+
+def npm_metadata(version):
+    url = f"https://registry.npmjs.org/donsetch/{version}"
+    try:
+        with urllib.request.urlopen(url, timeout=20) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as error:
+        if error.code != 404:
+            raise
+        return None
+
+
+def confirm_npm(archive, pins):
+    with archive.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha512").digest()
+    integrity = "sha512-" + base64.b64encode(digest).decode("ascii")
+    deadline = time.monotonic() + 600
+    while time.monotonic() < deadline:
+        meta = npm_metadata(pins["version"])
+        if meta is not None:
+            check(meta["dist"]["integrity"] == integrity and meta["donsetchRelease"] == pins,
+                  "registry package differs from the verified artifact")
+            if meta["dist"].get("attestations", {}).get("provenance", {}).get("predicateType"):
+                return
+        time.sleep(10)
+    raise SystemExit("npm accepted the upload but the package or provenance is still missing")
+
+
+def recover_npm(tag, run_id):
+    """Publish the original CI package with local npm authentication, never rebuild it."""
+    validate_tag(tag)
+    check(re.fullmatch(r"[1-9][0-9]*", run_id), "expected a GitHub Actions run ID")
+    version = tag[1:]
+    check(npm_metadata(version) is None, f"donsetch@{version} is already published")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        pins = verify(tag, "verify", root / "release")
+        subprocess.run(["gh", "run", "download", run_id, "-R", REPO,
+                        "-n", f"npm-recovery-{tag}", "-D", root / "package"], check=True)
+        archive, bundle = verify_npm_package(root / "package", pins)
+        prerelease = version.partition("-")[2]
+        dist_tag = prerelease.split(".")[0] if prerelease else "latest"
+        subprocess.run(["npm", "publish", archive, "--registry", "https://registry.npmjs.org/",
+                        "--ignore-scripts",
+                        "--access", "public", "--tag", dist_tag, "--provenance-file", bundle],
+                       cwd=root, check=True)
+        confirm_npm(archive, pins)
+        print(f"Verified npm package and provenance for {tag}")
+
+
 if __name__ == "__main__":
     op, value, *args = sys.argv[1:]
     if op == "pack":
@@ -163,6 +240,8 @@ if __name__ == "__main__":
         manifest(value, *args)
     elif op in ("npm", "docker"):
         verify(value, op, Path(args[0]))
+    elif op == "recover-npm":
+        recover_npm(value, *args)
     elif op in ("verify", "repack"):
         with tempfile.TemporaryDirectory() as tmp:
             pins = verify(value, "verify", Path(tmp))
@@ -173,4 +252,4 @@ if __name__ == "__main__":
                 check(sha(Path(tmp) / name) == pins["assets"][name]["sha256"], "rebuild differs")
             print(f"Verified {value} at {pins['commit']}")
     else:
-        raise SystemExit("expected pack, manifest, npm, docker, verify or repack")
+        raise SystemExit("expected pack, manifest, npm, docker, verify, recover-npm or repack")
