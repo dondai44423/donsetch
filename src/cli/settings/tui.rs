@@ -292,7 +292,7 @@ impl App {
                 .file_name()
                 .map(|n| format!("installed ({})", n.to_string_lossy()))
                 .unwrap_or_else(|| "installed".into()),
-            None => "not installed yet (auto-installs on first walled fetch)".into(),
+            None => "not installed (run donsetch browser install)".into(),
         };
         self.browser_lanes_label = match crate::fetch::browser::tier() {
             Some(tier) => (0..tier.lanes())

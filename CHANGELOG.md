@@ -1,5 +1,22 @@
 # Changelog
 
+## [5.7.17] - 2026-12-22
+
+### Security
+
+- I tightened browser isolation, destination checks and proxy redirects. External screenshot browsers must share DonSeTch’s loopback network. A redirect that changes the configured proxy stops before the next request.
+- I restricted script access to cookies and made concurrent page downloads share one byte limit. Fetch state uses owner-only permissions on Unix.
+- I moved PDF extraction into bounded child processes that stop on cancellation. MCP limits simultaneous work and checks HTTP authentication before reading request bodies.
+- I added signed tags, build attestations and package-pinned checksums. [Verify a release](https://github.com/dondai44423/donsetch/blob/master/SECURITY.md#verify-a-release) or inspect its software inventory. The installer checks cached files before reuse and leaves macOS quarantine intact.
+
+### Fixed
+
+- I fixed a search plugin timeout that could leave a shell pipeline holding the error stream open after it exceeded the output limit.
+
+### Installation
+
+- I bundled a fixed Bladebro build. If a source install lacks it, use `donsetch browser install` or set `DONSETCH_AUTO_BLADEBRO=1`. Use your package manager to update npm installations.
+
 ## [5.7.16] - 2026-12-19
 
 ### Fixed

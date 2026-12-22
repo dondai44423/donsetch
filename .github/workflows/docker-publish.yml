@@ -12,6 +12,8 @@ name: Docker publish (GHCR)
 permissions:
   contents: read
   packages: write
+  id-token: write
+  attestations: write
 
 on:
   release:
@@ -33,8 +35,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
+          fetch-depth: 0
           ref: ${{ inputs.tag || github.event.release.tag_name || github.ref }}
 
       - name: Resolve release tag
@@ -83,13 +87,8 @@ jobs:
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
           mkdir -p _docker/dl _docker/dist/amd64 _docker/dist/arm64
-          gh release download "$TAG" -D _docker/dl \
-            -p 'donsetch-linux-x64.tar.gz' \
-            -p 'donsetch-linux-x64.tar.gz.sha256' \
-            -p 'donsetch-linux-arm64.tar.gz' \
-            -p 'donsetch-linux-arm64.tar.gz.sha256'
-          (cd _docker/dl && sha256sum -c donsetch-linux-x64.tar.gz.sha256)
-          (cd _docker/dl && sha256sum -c donsetch-linux-arm64.tar.gz.sha256)
+          python3 scripts/release_assets.py docker "$TAG" _docker/dl
+          echo "REVISION=$(git rev-parse "refs/tags/$TAG^{commit}")" >> "$GITHUB_ENV"
           tar -xzf _docker/dl/donsetch-linux-x64.tar.gz -C _docker/dist/amd64
           tar -xzf _docker/dl/donsetch-linux-arm64.tar.gz -C _docker/dist/arm64
           chmod +x _docker/dist/amd64/donsetch _docker/dist/arm64/donsetch
@@ -99,7 +98,7 @@ jobs:
         run: |
           cat > _docker/Dockerfile <<'DOCKERFILE'
           # syntax=docker/dockerfile:1
-          FROM debian:trixie-slim
+          FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 
           ARG TARGETARCH
           ARG VERSION
@@ -114,8 +113,8 @@ jobs:
                 org.opencontainers.image.revision="${REVISION}"
 
           RUN apt-get update && apt-get install -y --no-install-recommends \
-                  ca-certificates \
-                  libgcc-s1 \
+                  ca-certificates=20250419+deb13u1 \
+                  libgcc-s1=14.2.0-19 \
               && rm -rf /var/lib/apt/lists/*
 
           COPY dist/${TARGETARCH}/ /usr/local/bin/
@@ -140,26 +139,37 @@ jobs:
           DOCKERFILE
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
       - name: Log in to GHCR
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push multi-arch image
-        uses: docker/build-push-action@v7
+        id: image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: _docker
           file: _docker/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
+          sbom: true
+          provenance: mode=max
           build-args: |
             VERSION=${{ steps.meta.outputs.version }}
-            REVISION=${{ github.sha }}
+            REVISION=${{ env.REVISION }}
           tags: ${{ steps.meta.outputs.tags }}
+
+      - name: Sign the multi-platform digest including the BuildKit SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          create-storage-record: false
+          subject-name: ghcr.io/${{ github.repository }}
+          subject-digest: ${{ steps.image.outputs.digest }}
+          push-to-registry: true

@@ -1,17 +1,14 @@
 //! `donsetch -u` / `donsetch --update` : self-update from GitHub Releases.
 //!
-//! **No GitHub API** : uses the public releases.atom RSS feed for
-//! version detection (served as a regular web page, no rate limits)
-//! and direct release-asset URLs for the download. This keeps the
-//! update path rate-limit-free even for anonymous, unauthenticated
-//! use.
+//! Discover versions on GitHub. Read immutable version pins from npm so
+//! a replacement artifact and sidecar on the same mirror cannot authorize it.
 //!
 //! Flow:
 //!   1. Fetch `releases.atom`, parse the first `<entry><title>` tag.
 //!   2. Compare with the current version (semver).
 //!   3. A major version prints what it changes and asks first; `--yes`
 //!      answers for an unattended run (`confirm_major_update`).
-//!   4. Download the platform-correct tarball + SHA256 from
+//!   4. Read the package pin and download the platform tarball from
 //!      `releases/download/v<tag>/donsetch-{platform}.tar.gz`.
 //!   5. Verify SHA256.
 //!   6. Extract (flate2 + tar).
@@ -64,7 +61,7 @@ pub fn help() {
     println!(
         "  {}",
         cli::dim(
-            "Downloads over 8 parallel range streams with automatic mirror failover, verifies\n  SHA-256 before unpacking, swaps atomically, and saves a backup for `donsetch rollback`.\n  Running MCP servers keep the old version until restarted; on Windows its files stay\n  beside the binary as `*.old-*` until a later update or rollback deletes them."
+            "Downloads over 8 parallel range streams with automatic mirror failover, verifies\n  the npm package SHA-256 pin before unpacking, swaps atomically, and saves a backup for `donsetch rollback`.\n  Running MCP servers keep the old version until restarted; on Windows its files stay\n  beside the binary as `*.old-*` until a later update or rollback deletes them."
         )
     );
     println!();
@@ -145,7 +142,7 @@ pub async fn run(args: &[String]) {
             println!();
             cli::check_pass("up to date", &format!("running latest release v{current}"));
             if !check_only {
-                ensure_bladebro_companion().await;
+                crate::fetch::browser::install::ensure_auto_installed().await;
             }
             println!();
             cli::print_footer();
@@ -255,7 +252,7 @@ pub async fn run(args: &[String]) {
     let tag = format!("v{target_version}");
     let base = format!("https://github.com/{REPO}/releases/download/{tag}");
     let tarball_url = format!("{base}/donsetch-{asset}.tar.gz");
-    let sha256_url = format!("{base}/donsetch-{asset}.tar.gz.sha256");
+    let sha256_url = format!("https://registry.npmjs.org/donsetch/{target_version}");
     let asset_label = format!("donsetch-{asset}.tar.gz");
 
     cli::print_kv("package", &asset_label);
@@ -278,20 +275,14 @@ pub async fn run(args: &[String]) {
         }
     };
     sha_spin.stop();
-    let expected = sha256_text
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+    let Some(expected) = pinned_hash(&sha256_text, &target_version, &asset_label) else {
         cli::check_fail(
-            "checksum manifest",
-            "invalid SHA-256 manifest format",
-            "Expected a 64-character hex digest",
+            "npm release digest",
+            "missing or invalid pin for this version and platform",
+            "Wait for npm publication or verify the release manually.",
         );
         std::process::exit(1);
-    }
+    };
     let short_expected = format!("{}…{}", &expected[..8], &expected[expected.len() - 8..]);
     cli::check_pass("checksum manifest", &format!("sha256 · {short_expected}"));
 
@@ -403,7 +394,7 @@ pub async fn run(args: &[String]) {
 
     // ── 4. Extract archive ───────────────────────────────────
 
-    let temp_dir = paths::cache_dir().join("update-tmp");
+    let temp_dir = paths::cache_dir().join(format!("update-{}", crate::handles::random_base62(24)));
     if let Err(e) = prepare_temp_dir(&temp_dir) {
         cli::check_fail(
             "workspace",
@@ -439,7 +430,6 @@ pub async fn run(args: &[String]) {
     match replace_binary(&exe, &temp_dir) {
         Ok(()) => {
             sync_npm_version_stamp(&exe, &target_version);
-            clear_macos_quarantine(&exe);
             cli::check_pass(
                 "installed in place",
                 "backup saved (`donsetch rollback` ready)",
@@ -457,7 +447,7 @@ pub async fn run(args: &[String]) {
                     "bundled native binary installed beside donsetch",
                 );
             } else {
-                ensure_bladebro_companion().await;
+                crate::fetch::browser::install::ensure_auto_installed().await;
             }
         }
         Err(e) => {
@@ -494,33 +484,6 @@ pub async fn run(args: &[String]) {
 }
 
 // ── Helpers ───────────────────────────────────────────────────
-
-/// Ensure the native Bladebro companion is installed after an update (or on an
-/// up-to-date `donsetch update` following a v5.6.x → v5.7.0 jump whose older
-/// updater skipped the bundled sibling). Non-fatal when offline.
-async fn ensure_bladebro_companion() {
-    if crate::config::cfg().browser.tier == crate::config::BrowserTier::Off {
-        return;
-    }
-    if crate::fetch::browser::find_installed_binary().is_some() {
-        return;
-    }
-    match crate::fetch::browser::install::install_native(false, true).await {
-        Ok(crate::fetch::browser::install::InstallOutcome::Installed { path, tag, .. }) => {
-            cli::check_pass(
-                "bladebro tier 2",
-                &format!("installed native {tag} -> {}", path.display()),
-            );
-        }
-        Ok(crate::fetch::browser::install::InstallOutcome::AlreadyInstalled { .. }) => {}
-        Err(e) => {
-            cli::check_warn(
-                "bladebro tier 2",
-                &format!("could not auto-install ({e}); run `donsetch browser install` to retry"),
-            );
-        }
-    }
-}
 
 /// Map (OS, ARCH) to the release asset name suffix.
 fn platform_asset_name() -> Option<&'static str> {
@@ -799,6 +762,20 @@ fn prepare_temp_dir(temp_dir: &Path) -> Result<(), String> {
         .map_err(|e| format!("cannot create update workspace {}: {e}", temp_dir.display()))
 }
 
+/// Version metadata is published independently of GitHub release assets.
+fn pinned_hash(body: &str, version: &str, asset: &str) -> Option<String> {
+    let metadata: serde_json::Value = serde_json::from_str(body).ok()?;
+    let pins = &metadata["donsetchRelease"];
+    if metadata["name"] != "donsetch"
+        || metadata["version"] != version
+        || pins["version"] != version
+    {
+        return None;
+    }
+    let hash = pins["assets"][asset]["sha256"].as_str()?;
+    (hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then(|| hash.to_owned())
+}
+
 /// Decompress gzip and extract the tar archive into `dest`.
 /// Rejects non-regular/non-directory entries (symlinks, hardlinks, devices) and
 /// bounds total decompressed bytes to guard against archive bombs.
@@ -815,7 +792,12 @@ fn extract_tarball(data: &[u8], dest: &Path) -> Result<Vec<String>, String> {
         let mut entry = entry.map_err(|e| format!("entry: {e}"))?;
         let path = entry.path().unwrap_or_default().display().to_string();
         let kind = entry.header().entry_type();
-        if !matches!(kind, tar::EntryType::Regular | tar::EntryType::Directory) {
+        if kind != tar::EntryType::Regular
+            || files.len() >= 12
+            || files.contains(&path)
+            || !(matches!(path.as_str(), "donsetch" | "donsetch.exe")
+                || SIBLING_LIBS.contains(&path.as_str()))
+        {
             return Err(format!("refusing unsafe archive entry ({kind:?}): {path}"));
         }
         let unpacked = entry
@@ -848,26 +830,6 @@ pub(crate) fn sync_npm_version_stamp(exe: &Path, version: &str) {
         let _ = std::fs::rename(&tmp, &stamp);
     }
     let _ = std::fs::remove_file(&tmp);
-}
-
-/// Best-effort removal of `com.apple.quarantine` on macOS so Gatekeeper never
-/// terminates a freshly unpacked binary or `.dylib` with SIGKILL.
-pub(crate) fn clear_macos_quarantine(exe: &Path) {
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(dir) = exe.parent() {
-            let _ = std::process::Command::new("xattr")
-                .args(["-dr", "com.apple.quarantine"])
-                .arg(dir)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = exe;
-    }
 }
 
 /// Replace the running binary with the extracted one.
@@ -942,26 +904,16 @@ fn replace_binary(exe: &Path, temp_dir: &Path) -> Result<(), String> {
                 let _ = std::fs::remove_file(&lib_tmp);
                 return Err(file_error("copy", &new_lib, &lib_tmp, &e));
             }
-            if *name == "bladebro" {
-                if let Err(e) =
+            if *name == "bladebro"
+                && let Err(e) =
                     std::fs::set_permissions(&lib_tmp, std::fs::Permissions::from_mode(0o755))
-                {
-                    let _ = std::fs::remove_file(&tmp);
-                    for staged in &staged_libs {
-                        let _ = std::fs::remove_file(sibling_tmp(exe_dir, staged));
-                    }
-                    let _ = std::fs::remove_file(&lib_tmp);
-                    return Err(format!("{name}: chmod: {e}"));
+            {
+                let _ = std::fs::remove_file(&tmp);
+                for staged in &staged_libs {
+                    let _ = std::fs::remove_file(sibling_tmp(exe_dir, staged));
                 }
-                if let Some((installed, bundled)) = bladebro_is_newer(&exe_dir.join(name), &lib_tmp)
-                {
-                    let _ = std::fs::remove_file(&lib_tmp);
-                    println!(
-                        "  {} keeping newer bladebro v{installed} (release bundled v{bundled})",
-                        cli::icon_pass()
-                    );
-                    continue;
-                }
+                let _ = std::fs::remove_file(&lib_tmp);
+                return Err(format!("{name}: chmod: {e}"));
             }
             staged_libs.push(name);
         }
@@ -1054,17 +1006,6 @@ fn replace_binary(exe: &Path, temp_dir: &Path) -> Result<(), String> {
                     let _ = std::fs::remove_file(sibling_tmp(exe_dir, staged));
                 }
                 return Err(e);
-            }
-            if *name == "bladebro.exe"
-                && let Some((installed, bundled)) =
-                    bladebro_is_newer(&exe_dir.join(name), &temp_dir.join(name))
-            {
-                let _ = std::fs::remove_file(sibling_tmp(exe_dir, name));
-                println!(
-                    "  {} keeping newer bladebro v{installed} (release bundled v{bundled})",
-                    cli::icon_pass()
-                );
-                continue;
             }
             staged_libs.push(name);
         }
@@ -1214,72 +1155,6 @@ pub(crate) const SIBLING_LIBS: &[&str] = &[
 
 fn sibling_tmp(exe_dir: &Path, name: &str) -> std::path::PathBuf {
     exe_dir.join(format!(".{name}.update.tmp"))
-}
-
-/// Extract a semver version from `bladebro --version` output
-/// (e.g. `"bladebro v4.9.1 (4a44505)\n..."` or `"bladebro 4.8.4"`).
-fn parse_bladebro_version(output: &str) -> Option<semver::Version> {
-    let first_line = output.lines().next()?;
-    for token in first_line.split_whitespace() {
-        let candidate = token
-            .trim_start_matches('v')
-            .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-');
-        if let Ok(ver) = semver::Version::parse(candidate) {
-            return Some(ver);
-        }
-    }
-    None
-}
-
-/// Run `BLADE_NO_UPDATE_CHECK=1 <path> --version` with a short timeout and
-/// return its parsed semver version if available.
-fn probe_bladebro_version(path: &Path) -> Option<semver::Version> {
-    if !path.is_file() {
-        return None;
-    }
-    let mut child = std::process::Command::new(path)
-        .arg("--version")
-        .env("BLADE_NO_UPDATE_CHECK", "1")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
-                }
-                let mut stdout = String::new();
-                if let Some(mut out) = child.stdout.take() {
-                    let _ = std::io::Read::read_to_string(&mut out, &mut stdout);
-                }
-                return parse_bladebro_version(&stdout);
-            }
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
-}
-
-/// True (`Some((installed, bundled))`) when the already-installed Bladebro
-/// companion is strictly newer than the copy bundled in the update tarball, so
-/// `donsetch update` never downgrades a user-upgraded Bladebro.
-fn bladebro_is_newer(
-    live_path: &Path,
-    staged_path: &Path,
-) -> Option<(semver::Version, semver::Version)> {
-    let installed = probe_bladebro_version(live_path)?;
-    let bundled = probe_bladebro_version(staged_path)?;
-    (installed > bundled).then_some((installed, bundled))
 }
 
 /// Stage one sibling runtime from the extract dir beside the exe as
@@ -2319,44 +2194,12 @@ mod major_guard_tests {
     }
 
     #[test]
-    fn parse_bladebro_version_handles_real_and_short_banners() {
-        let banner = "bladebro v4.9.1 (4a44505-dirty)\n  platform: Linux (x86_64)\n";
-        assert_eq!(
-            super::parse_bladebro_version(banner),
-            Some(semver::Version::new(4, 9, 1))
-        );
-        assert_eq!(
-            super::parse_bladebro_version("bladebro 4.8.4\n"),
-            Some(semver::Version::new(4, 8, 4))
-        );
-        assert_eq!(super::parse_bladebro_version("not a version"), None);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn bladebro_is_newer_prevents_downgrading_user_upgraded_binary() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("donsetch-bb-ver-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let make = |name: &str, out: &str| {
-            let p = dir.join(name);
-            std::fs::write(&p, format!("#!/bin/sh\necho '{out}'\n")).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-            p
-        };
-        let live = make("live", "bladebro v4.9.1 (4a44505)");
-        let older = make("older", "bladebro v4.8.4 (1234567)");
-        let same = make("same", "bladebro v4.9.1 (4a44505)");
-        let newer = make("newer", "bladebro v4.10.0 (9999999)");
-
-        assert_eq!(
-            super::bladebro_is_newer(&live, &older),
-            Some((semver::Version::new(4, 9, 1), semver::Version::new(4, 8, 4)))
-        );
-        assert_eq!(super::bladebro_is_newer(&live, &same), None);
-        assert_eq!(super::bladebro_is_newer(&live, &newer), None);
-        let _ = std::fs::remove_dir_all(&dir);
+    fn updater_requires_an_independent_pin_for_this_version_and_platform() {
+        let hash = "1".repeat(64);
+        let body=serde_json::json!({"name":"donsetch","version":"1.2.3","donsetchRelease":{"version":"1.2.3","assets":{"linux":{"sha256":hash}}}}).to_string();
+        assert_eq!(super::pinned_hash(&body, "1.2.3", "linux"), Some(hash));
+        assert!(super::pinned_hash(&body, "1.2.4", "linux").is_none());
+        assert!(super::pinned_hash(&body, "1.2.3", "windows").is_none());
     }
 
     #[test]

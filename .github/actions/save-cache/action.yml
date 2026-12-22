@@ -1,6 +1,6 @@
 name: save-cache
 description: >
-  Store the lane's dependency cache and retire the entry it replaces. Run it as
+  Store the lane's dependency cache. Run it as
   the last step of a job that used the setup action, only after success, and
   never on a pull request (a PR's cache is private to it and only crowds out
   master's).
@@ -31,7 +31,7 @@ runs:
         rm -rf target/*/incremental
         du -sm target | awk '{print "cache payload: " $1 " MB uncompressed"}'
     - name: Save dependency cache
-      uses: actions/cache/save@v6
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
       with:
         path: |
           target
@@ -39,11 +39,3 @@ runs:
           ~/.cargo/registry/cache
           ~/.cargo/git/db
         key: ${{ inputs.key }}
-    - name: Retire the superseded entry
-      shell: bash
-      env:
-        GH_TOKEN: ${{ github.token }}
-      run: |
-        gh cache list --key "v1-${{ inputs.lane }}-" --limit 50 --json id,key \
-          --jq '.[] | select(.key != "${{ inputs.key }}") | .id' \
-          | while read -r id; do gh cache delete "$id" || true; done

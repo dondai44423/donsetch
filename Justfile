@@ -280,6 +280,14 @@ _fuzz target:
 ship version:
     @python3 scripts/ship.py {{quote(version)}}
 
+# Verify GitHub provenance, signed tag, SBOM, archive and file digests.
+verify-release tag:
+    python3 scripts/release_assets.py verify {{quote(tag)}}
+
+# Compare a staged platform rebuild against its verified archive.
+compare-release tag platform:
+    python3 scripts/release_assets.py repack {{quote(tag)}} {{quote(platform)}}
+
 # One snapshot of this commit's jobs, failures and published versions.
 runs:
     @python3 scripts/runs.py

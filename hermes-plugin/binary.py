@@ -6,6 +6,7 @@ Supports Linux (x86_64, ARM64), macOS (ARM64, x86_64), and Windows (x86_64, ARM6
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import logging
@@ -230,12 +231,23 @@ def read_version(binary_path: Path, timeout: float = 10.0) -> str:
         return ""
 
 
+class _HttpsRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not newurl.startswith("https://"):
+            raise ValueError("Refusing non-HTTPS redirect")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _http_get_bytes(url: str, timeout: float = 60.0) -> bytes:
     if not url.startswith("https://"):
-        raise ValueError(f"Refusing non-HTTPS URL: {url}")
+        raise ValueError("Refusing non-HTTPS URL")
+    limit = (256 if url.endswith(".tar.gz") else 2) * 1024 * 1024
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+    with urllib.request.build_opener(_HttpsRedirect()).open(req, timeout=timeout) as resp:
+        body = resp.read(limit + 1)
+        if len(body) > limit:
+            raise ValueError("Download exceeds size limit")
+        return body
 
 
 def _parse_latest_tag_from_atom(atom_xml: str) -> Optional[str]:
@@ -280,65 +292,41 @@ def _fetch_latest_tag(timeout: float = 15.0) -> str:
     return tag
 
 
-def _parse_sha256_for_asset(sums_text: str, asset_name: str) -> Optional[str]:
-    """Parse a per-asset ``.sha256`` file or multi-line ``SHA256SUMS.txt`` manifest."""
-    for line in sums_text.splitlines():
-        parts = line.strip().split()
-        if not parts:
-            continue
-        digest = parts[0].strip().lower()
-        if len(digest) != 64 or not all(c in "0123456789abcdef" for c in digest):
-            continue
-        if len(parts) == 1:
-            return digest
-        filename = parts[1].lstrip("*").strip()
-        if filename == asset_name or Path(filename).name == asset_name:
-            return digest
-    return None
-
-
-def _fetch_expected_sha256(base_url: str, asset: str, release_tag: str) -> str:
-    """Fetch and parse the release SHA-256 digest for ``asset``."""
-    per_asset_url = f"{base_url}/{asset}.sha256"
-    try:
-        sums_raw = _http_get_bytes(per_asset_url, timeout=20.0)
-        expected = _parse_sha256_for_asset(sums_raw.decode("utf-8", errors="replace"), asset)
-        if expected:
-            return expected
-    except urllib.error.HTTPError as exc:
-        code = exc.code
-        exc.close()
-        if code != 404:
-            raise
-
-    # Legacy/mirror fallback if a release only ships a combined SHA256SUMS.txt manifest.
-    sums_raw = _http_get_bytes(f"{base_url}/SHA256SUMS.txt", timeout=20.0)
-    expected = _parse_sha256_for_asset(sums_raw.decode("utf-8", errors="replace"), asset)
-    if not expected:
-        raise RuntimeError(f"Checksum manifest for {release_tag} does not list {asset}")
-    return expected
+def _fetch_expected_sha256(asset: str, release_tag: str) -> str:
+    if not parse_semver(release_tag):
+        raise ValueError("Invalid release version")
+    version = release_tag.removeprefix("v")
+    raw = _http_get_bytes(f"https://registry.npmjs.org/donsetch/{version}", timeout=20.0)
+    metadata = json.loads(raw)
+    manifest = metadata.get("donsetchRelease", {})
+    digest = manifest.get("assets", {}).get(asset, {}).get("sha256", "")
+    if (metadata.get("name") != "donsetch" or metadata.get("version") != version
+            or manifest.get("version") != version or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+        raise RuntimeError(f"Missing or invalid npm release pin for {release_tag} {asset}")
+    return digest
 
 
 def _safe_extract_tar(archive_path: Path, dest_dir: Path) -> None:
-    """Extract a .tar.gz safely, rejecting path traversal and symlinks escaping dest_dir."""
-    dest_resolved = dest_dir.resolve()
-    with tarfile.open(archive_path, "r:gz") as tf:
-        for member in tf.getmembers():
-            if member.issym() or member.islnk():
-                continue
-            target = (dest_dir / member.name).resolve()
-            if target != dest_resolved and dest_resolved not in target.parents:
-                raise RuntimeError(f"Refusing archive member outside destination: {member.name}")
-            if member.isdir():
-                target.mkdir(parents=True, exist_ok=True)
-            elif member.isfile():
-                target.parent.mkdir(parents=True, exist_ok=True)
-                src = tf.extractfile(member)
-                if src is not None:
-                    with src, open(target, "wb") as dst:
-                        shutil.copyfileobj(src, dst)
-                    if not is_windows() and (member.mode & 0o111):
-                        os.chmod(target, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)
+    allowed = {"donsetch", "donsetch.exe", "bladebro", "bladebro.exe", "libonnxruntime.so",
+               "libonnxruntime.dylib", "pdfium.dll", "onnxruntime.dll", "msvcp140.dll",
+               "msvcp140_1.dll", "vcruntime140.dll", "vcruntime140_1.dll"}
+    # Bound the decoded stream before tarfile consumes any extended headers.
+    with tempfile.TemporaryFile(dir=dest_dir) as raw:
+        remaining = 512 * 1024 * 1024
+        with gzip.open(archive_path, "rb") as src:
+            while chunk := src.read(1024 * 1024):
+                remaining -= len(chunk)
+                if remaining < 0:
+                    raise RuntimeError("Expanded archive exceeds size limit")
+                raw.write(chunk)
+        raw.seek(0)
+        with tarfile.open(fileobj=raw, mode="r:") as tf:
+            for entry in tf:
+                if entry.name not in allowed or entry.type not in (tarfile.REGTYPE, tarfile.AREGTYPE):
+                    raise RuntimeError("Unexpected release archive entry")
+                allowed.remove(entry.name)
+                with tf.extractfile(entry) as src, (dest_dir / entry.name).open("xb") as dst:
+                    shutil.copyfileobj(src, dst)
 
 
 def _sweep_displaced(bin_dir: Path) -> None:
@@ -354,42 +342,11 @@ def _sweep_displaced(bin_dir: Path) -> None:
         pass
 
 
-def _bladebro_is_newer(live_path: Path, staged_path: Path) -> bool:
-    """True when an existing Bladebro companion in ``bin_dir`` is strictly newer than the bundled copy."""
-    if not live_path.is_file() or not staged_path.is_file():
-        return False
-    env = {**os.environ, "BLADE_NO_UPDATE_CHECK": "1"}
-    try:
-        live_proc = subprocess.run(
-            [str(live_path), "--version"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=2.0, check=False, env=env,
-        )
-        staged_proc = subprocess.run(
-            [str(staged_path), "--version"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=2.0, check=False, env=env,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    if live_proc.returncode != 0 or staged_proc.returncode != 0:
-        return False
-    live_ver = _first_semver_token(live_proc.stdout or live_proc.stderr or "")
-    staged_ver = _first_semver_token(staged_proc.stdout or staged_proc.stderr or "")
-    return bool(live_ver and staged_ver and version_lt(staged_ver, live_ver))
-
-
-def _first_semver_token(text: str) -> str:
-    for token in (text or "").split():
-        cleaned = token.lstrip("v").strip("(),;:")
-        if parse_semver(cleaned) is not None:
-            return cleaned
-    return ""
-
-
 def _replace_file_safe(src: Path, dest: Path) -> None:
     """Atomically replace ``dest`` with ``src``, displacing locked Windows executables/DLLs."""
-    tmp_dest = dest.parent / f".{dest.name}.new"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", dir=dest.parent)
+    os.close(fd)
+    tmp_dest = Path(tmp_name)
     try:
         shutil.copy2(src, tmp_dest)
         try:
@@ -429,7 +386,7 @@ def install_latest_binary(
         if log_fn:
             log_fn(f"Downloading DonSeTch {release_tag} ({asset})...")
 
-        expected_sha = _fetch_expected_sha256(base_url, asset, release_tag)
+        expected_sha = _fetch_expected_sha256(asset, release_tag)
         archive_bytes = _http_get_bytes(f"{base_url}/{asset}", timeout=180.0)
         actual_sha = hashlib.sha256(archive_bytes).hexdigest().lower()
         if actual_sha != expected_sha:
@@ -449,14 +406,9 @@ def install_latest_binary(
             _safe_extract_tar(archive_path, stage_dir)
 
             target_exe = exe_name()
-            found_bin = stage_dir / target_exe
-            if not found_bin.is_file():
-                matches = list(stage_dir.rglob(target_exe))
-                if not matches:
-                    raise RuntimeError(f"Archive {asset} did not contain {target_exe}")
-                extract_root = matches[0].parent
-            else:
-                extract_root = stage_dir
+            if not (stage_dir / target_exe).is_file():
+                raise RuntimeError(f"Archive {asset} did not contain {target_exe}")
+            extract_root = stage_dir
 
             if not is_windows():
                 for candidate in extract_root.iterdir():
@@ -473,17 +425,9 @@ def install_latest_binary(
 
             # Swap files into bin_dir atomically per file so runtime libs (Bladebro, DLLs, dylibs)
             # land right beside donsetch.
-            bin_dir.mkdir(parents=True, exist_ok=True)
-            for item in extract_root.iterdir():
-                dest = bin_dir / item.name
-                if item.is_dir():
-                    if dest.exists():
-                        shutil.rmtree(dest)
-                    shutil.copytree(item, dest)
-                else:
-                    if item.name in ("bladebro", "bladebro.exe") and _bladebro_is_newer(dest, item):
-                        continue
-                    _replace_file_safe(item, dest)
+            bin_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            for item in sorted(extract_root.iterdir(), key=lambda p: p.name == target_exe):
+                _replace_file_safe(item, bin_dir / item.name)
             _sweep_displaced(bin_dir)
 
         installed = managed_binary_path(data_dir)

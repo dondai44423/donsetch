@@ -44,7 +44,17 @@ function stagePkg(dst, { binaries = null } = {}) {
       chmodSync(p, 0o755);
     }
   }
+  pinFixture(dst, '0'.repeat(64), binaries || { donsetch: '' });
   return dst;
+}
+
+function pinFixture(pkg, sha256, files) {
+  const meta = join(pkg, 'package.json');
+  const body = JSON.parse(readFileSync(meta));
+  const hashes = Object.fromEntries(Object.entries(files).filter(([n]) => !n.endsWith('.version'))
+    .map(([name, data]) => [name, crypto.createHash('sha256').update(data).digest('hex')]));
+  body.donsetchRelease = { version: body.version, assets: { [assetName()]: { sha256, files: hashes } } };
+  writeFileSync(meta, JSON.stringify(body));
 }
 
 // An executable stub that identifies itself in stdout, standing in for
@@ -193,6 +203,7 @@ function makeTarball(root, files) {
   }
   const tarPath = join(root, 'asset.tar.gz');
   execFileSync('tar', ['czf', tarPath, '-C', stage, ...Object.keys(files)]);
+  pinFixture(join(root, 'pkg'), sha256File(tarPath), files);
   return tarPath;
 }
 
@@ -255,7 +266,7 @@ module.exports = {
   sha256File,
   spawnNode,
   scratch,
-  stagePkg,
+  stagePkg, pinFixture,
   startReleaseServer,
   stubBinary,
   toolPath,

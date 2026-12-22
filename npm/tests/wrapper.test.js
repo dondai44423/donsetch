@@ -44,6 +44,7 @@ test('spawns the package-local binary when present', (t) => {
   mkdirSync(join(pkg, 'binaries'), { recursive: true });
   writeFileSync(join(pkg, 'binaries', 'donsetch'), '#!/bin/sh\necho LOCAL "$@"\n');
   chmodSync(join(pkg, 'binaries', 'donsetch'), 0o755);
+  h.pinFixture(pkg, '0'.repeat(64), { donsetch: require('fs').readFileSync(join(pkg, 'binaries', 'donsetch')) });
   const env = h.cleanEnv({ path: [join(root, 'userbin')], home });
   const r = h.runNode([join(pkg, 'bin', 'donsetch.js'), 'mcp'], { env });
   assert.equal(r.code, 0, r.stderr);

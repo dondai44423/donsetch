@@ -223,7 +223,6 @@ pub fn run(args: &[String]) {
     if !bak_ver.is_empty() {
         crate::cli::update::sync_npm_version_stamp(&exe, &bak_ver);
     }
-    crate::cli::update::clear_macos_quarantine(&exe);
 
     cli::check_pass(
         "binary swapped",

@@ -31,7 +31,7 @@ Zero Python dependencies and zero API keys. If `donsetch` is not already install
 
 ## Disclosures
 
-- **Binary download (opt-out via `auto_install: false`):** when `donsetch` is missing (or when a plugin update advances the plugin-managed binary under `sync_with_plugin: true`), downloads the matching release archive and `<asset>.sha256` from `https://github.com/dondai44423/donsetch/releases` into Hermes's plugin data directory after SHA-256 verification. Externally installed binaries (`npm`, Homebrew, `binary_path`, `DONSETCH_BINARY`) are never overwritten automatically.
+- **Binary download (opt-out via `auto_install: false`):** when `donsetch` is missing (or when a plugin update advances the plugin-managed binary under `sync_with_plugin: true`), downloads the GitHub release archive over HTTPS and checks it against the SHA-256 pin in the matching npm registry version before installing in the plugin data directory. Externally installed binaries (`npm`, Homebrew, `binary_path`, `DONSETCH_BINARY`) are never overwritten automatically.
 - **Local daemon:** spawns one persistent `donsetch mcp --supervised` process lazily on first tool call and stops it on plugin unload or process exit.
 - **Config & starter skill:** on first load, optionally adds `web` to `agent.disabled_toolsets` (`replace_builtin_web`, default `true`) and writes `~/.hermes/skills/donsetch/SKILL.md` (`seed_starter_skill`, default `true`), both tracked once in plugin state so later user edits or deletions are always respected.
 - **Network calls:** web operations run directly from the local `donsetch` binary with no telemetry or required accounts.

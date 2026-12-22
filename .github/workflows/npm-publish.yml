@@ -1,34 +1,8 @@
-# Publish the npm wrapper package. Runs as its own workflow: ci.yml's release job
-# dispatches it (`gh workflow run`) once the GitHub release exists, so a registry
-# or credential failure here reddens only this run. It also runs when a release is
-# published by hand in the GitHub UI, and manually (workflow_dispatch) to retry or
-# to prove the credential. A release created by the pipeline's own token raises no
-# `release` event, which is why the pipeline dispatches it.
-#
-# History (2026-09-15): v4.0.0 and v4.1.0 shipped to GitHub releases
-# but npm stayed on 3.6.7 because publishing was a manual step nobody
-# owned. npm users kept getting a year-old binary. This workflow
-# makes the registry part of the release itself: publish the release
-# and npm follows, version-matched or not at all.
-#
-# Guards:
-# - The npm/package.json version must equal the release tag. A drift
-#   fails loudly here instead of shipping a package that lies about
-#   its version.
-# - If the version is already on the registry the publish is skipped
-#   (re-publishing the same version is an npm error).
-#
-# Auth: trusted publishing (OIDC) once npmjs.com trusts this workflow — one
-# GitHub Actions trusted publisher for repo dondai44423/donsetch, workflow
-# `npm-publish.yml`, "Allow npm publish" ticked. npm tries OIDC before any token
-# and falls back to the NPM_TOKEN secret only while that publisher is absent, so
-# `id-token: write` and npm >= 11.5.1 stay.
-
 name: npm publish
 
 permissions:
   contents: read
-  id-token: write
+  attestations: read
 
 on:
   release:
@@ -49,21 +23,27 @@ on:
 jobs:
   publish:
     name: npm publish
+    permissions:
+      contents: read
+      attestations: read
+      id-token: write
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           # The tag under test, so npm/package.json is the one being published.
+          fetch-depth: 0
+          persist-credentials: false
           ref: ${{ inputs.tag || github.event.release.tag_name || github.ref }}
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '22'
           registry-url: https://registry.npmjs.org/
 
       # Trusted publishing needs npm 11.5.1+; Node 22 ships npm 10.
       - name: Upgrade npm
-        run: npm install -g npm@11
+        run: npm install -g npm@11.21.3 --ignore-scripts
 
       - name: Assert npm version matches the release tag
         env:
@@ -87,42 +67,16 @@ jobs:
           fi
           echo "RELEASE_TAG=$TAG_VERSION" >> "$GITHUB_ENV"
 
-      - name: Assert release assets exist
+      - name: Verify attested artifacts and embed archive and file hashes
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          TAG="$RELEASE_TAG"
-          expected=(
-            donsetch-linux-x64.tar.gz
-            donsetch-linux-x64.tar.gz.sha256
-            donsetch-linux-arm64.tar.gz
-            donsetch-linux-arm64.tar.gz.sha256
-            donsetch-darwin-arm64.tar.gz
-            donsetch-darwin-arm64.tar.gz.sha256
-            donsetch-darwin-x64.tar.gz
-            donsetch-darwin-x64.tar.gz.sha256
-            donsetch-win32-x64.tar.gz
-            donsetch-win32-x64.tar.gz.sha256
-          )
-          assets=$(gh release view "$TAG" --json assets --jq '.assets[].name')
-          for asset in "${expected[@]}"; do
-            if ! grep -Fxq "$asset" <<< "$assets"; then
-              echo "ERROR: release $TAG is missing asset $asset"
-              exit 1
-            fi
-          done
-          echo "all expected release assets exist for $TAG"
+        run: python3 scripts/release_assets.py npm "$RELEASE_TAG" "$RUNNER_TEMP/verified"
 
       - name: Copy LICENSE into npm package
         run: cp LICENSE npm/LICENSE
 
       # Proves the credential on every run, including a manual one for a
       # version already published (which skips the publish itself).
-      - name: Check npm auth
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm whoami
-
       - name: Publish (skip if already on the registry)
         working-directory: npm
         env:
@@ -141,7 +95,27 @@ jobs:
             *-*) DIST_TAG=$(printf '%s' "${VERSION#*-}" | cut -d. -f1) ;;
           esac
           echo "publishing donsetch@$VERSION under dist-tag $DIST_TAG"
-          npm publish --access public --tag "$DIST_TAG"
+          npm publish --ignore-scripts --provenance --access public --tag "$DIST_TAG"
+
+      - name: Require registry provenance and matching pins
+        working-directory: npm
+        run: |
+          node <<'JS'
+          const assert = require('node:assert/strict');
+          const pkg = require('./package.json');
+          (async () => {
+            for (let i = 0; i < 12; ++i) {
+              const res = await fetch('https://registry.npmjs.org/donsetch/' + pkg.version);
+              if (res.ok) {
+                const meta = await res.json();
+                assert.deepStrictEqual(meta.donsetchRelease, pkg.donsetchRelease);
+                if (meta.dist?.attestations?.provenance?.predicateType) return;
+              }
+              await new Promise(resolve => setTimeout(resolve, 5000));
+            }
+            throw Error('npm provenance missing');
+          })();
+          JS
 
   notify-downstream:
     name: notify downstream repositories

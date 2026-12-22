@@ -223,7 +223,7 @@ test('the npm package has no install lifecycle scripts to approve', () => {
 });
 
 
-test('re-installing over an existing directory entry in binaries replaces it cleanly', async (t) => {
+test('unexpected archive directories cannot overwrite existing files', async (t) => {
   if (!h.IS_POSIX) return t.skip('posix-only fixture');
   const { root, pkg } = scaffold('upgrade-dir');
   const asset = h.assetName();
@@ -264,9 +264,9 @@ test('re-installing over an existing directory entry in binaries replaces it cle
   writeFileSync(join(pkg, 'binaries', 'donsetch.version'), '0.0.0-old\n');
 
   const r = await h.spawnNode([join(pkg, 'install.js')], { env });
-  assert.equal(r.code, 0, r.stderr);
-  assert.equal(readFileSync(join(pkg, 'binaries', 'lib', 'runtime.so'), 'utf8'), LIB_BODY);
-  assert.ok(!existsSync(join(pkg, 'binaries', 'lib', 'stale.so')), 'stale directory contents replaced');
+  assert.equal(r.code, 1, r.stderr);
+  assert.match(r.stderr, /SHA256 mismatch/);
+  assert.equal(readFileSync(join(pkg, 'binaries', 'lib', 'stale.so'), 'utf8'), 'old');
 });
 
 test('installs with an empty PATH (no external tar or gzip required) and rejects path traversal', async (t) => {
@@ -410,7 +410,7 @@ install({ binDir: ${JSON.stringify(join(pkg, 'binaries'))}, stream }).then(() =>
   void ttyOut;
 });
 
-test('install never downgrades a newer pre-existing bladebro companion', async (t) => {
+test('install replaces an untrusted companion without executing it', async (t) => {
   if (!h.IS_POSIX) return t.skip('posix-only fixture');
   const { root, pkg } = scaffold('bladebro-no-downgrade');
   const m = await mirror(root, pkg);
@@ -419,7 +419,8 @@ test('install never downgrades a newer pre-existing bladebro companion', async (
 
   const binDir = join(pkg, 'binaries');
   mkdirSync(binDir, { recursive: true });
-  const newerBladebro = '#!/bin/sh\necho "bladebro v4.9.1 (4a44505)"\n';
+  const sentinel = join(root, 'untrusted-executed');
+  const newerBladebro = `#!/bin/sh\ntouch '${sentinel}'\necho bladebro 99.0.0\n`;
   const bbPath = join(binDir, 'bladebro');
   writeFileSync(bbPath, newerBladebro);
   chmodSync(bbPath, 0o755);
@@ -427,9 +428,37 @@ test('install never downgrades a newer pre-existing bladebro companion', async (
   const r = await h.spawnNode([join(pkg, 'install.js')], { env: m.env });
   assert.equal(r.code, 0, r.stderr);
   assert.equal(readFileSync(join(binDir, 'donsetch'), 'utf8'), BIN_BODY);
-  assert.equal(
-    readFileSync(bbPath, 'utf8'),
-    newerBladebro,
-    'newer installed bladebro must not be overwritten by older bundled copy'
-  );
+  assert.equal(readFileSync(bbPath, 'utf8'), BLADEBRO_BODY);
+  assert.equal(existsSync(sentinel), false);
+});
+
+test('a matching checksum from a mirror cannot substitute for a missing package pin', async (t) => {
+  if (!h.IS_POSIX) return t.skip('posix-only fixture');
+  const { root, pkg } = scaffold('missing-pin');
+  const m = await mirror(root, pkg);
+  t.after(() => m.server.close());
+  const manifest = join(pkg, 'package.json');
+  const meta = JSON.parse(readFileSync(manifest));
+  delete meta.donsetchRelease;
+  writeFileSync(manifest, JSON.stringify(meta));
+  const r = await h.spawnNode([join(pkg, 'install.js')], { env: m.env });
+  assert.equal(r.code, 1);
+  assert.match(r.stderr, /missing or invalid pinned SHA256/);
+  assert.deepEqual(m.server.hits, []);
+  assert.ok(!existsSync(join(pkg, 'binaries', 'donsetch')));
+});
+
+test('a verified bundle containing a link or a directory fails before landing', async t => {
+  if (!h.IS_POSIX) return t.skip('posix-only fixture');
+  const { root, pkg } = scaffold('unsafe-bundle');
+  const m = await mirror(root, pkg);
+  t.after(() => m.server.close());
+  const asset = join(root, 'asset.tar.gz');
+  require('fs').symlinkSync('donsetch', join(root, 'stage', 'extra'));
+  require('child_process').execFileSync('tar', ['czf', asset, '-C', join(root, 'stage'), 'donsetch', 'extra']);
+  h.pinFixture(pkg, h.sha256File(asset), { donsetch: BIN_BODY });
+  const r = await h.spawnNode([join(pkg, 'install.js')], { env: m.env });
+  assert.equal(r.code, 1);
+  assert.match(r.stderr, /unexpected archive entry/);
+  assert.ok(!existsSync(join(pkg, 'binaries', 'donsetch')));
 });

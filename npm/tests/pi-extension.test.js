@@ -50,6 +50,7 @@ for (const scenario of ['override', 'permissions', 'local', 'invalid-override'])
     const root = h.scratch(`pi-${scenario}`);
     const pkg = h.stagePkg(join(root, 'pkg'));
     const local = mcpBinary(join(pkg, 'binaries'), 'local');
+    h.pinFixture(pkg, '0'.repeat(64), { donsetch: fs.readFileSync(local) });
     const over = mcpBinary(join(root, 'override'), 'override');
     if (scenario === 'permissions') fs.chmodSync(local, 0o644);
     const env = h.cleanEnv({ home: join(root, 'home'), extra: { DONSETCH_SKIP_DOWNLOAD: '1' } });

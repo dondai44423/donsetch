@@ -48,7 +48,9 @@ Run `just dev <module-or-file>` while editing. It compiles the selected test tar
 
 ### CI & releases (`.github/workflows/ci.yml`)
 
-Branch protection requires one check: **`gate`**.
+For a [release verification](SECURITY.md#verify-a-release), fetch the signed tag and run `just verify-release <tag>`. To compare a rebuild, check out the tag on the matching OS and architecture, use the pinned Rust toolchain, and follow the `build` matrix’s runner, feature flags, `RUSTFLAGS`, `dist-thin` profile and companion staging. Run `just compare-release <tag> <platform>` with that payload in `target/dist-thin`. Packaging fixes the order, permissions, timestamps and ownership. Compiler, SDK and linker differences can still change binary bytes.
+
+The aggregate CI check is **`gate`**.
 
 | Trigger | Pipeline work |
 |---|---|

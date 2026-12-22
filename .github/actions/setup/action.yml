@@ -43,7 +43,7 @@ runs:
         echo "RUSTUP_TOOLCHAIN=$ch" >> "$GITHUB_ENV"
         RUSTUP_TOOLCHAIN="$ch" rustc -vV
 
-    - uses: actions/setup-go@v7
+    - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
       if: runner.os != 'Windows'
       with:
         go-version: '>=1.22.0'
@@ -62,19 +62,6 @@ runs:
       shell: cmd
       run: choco install nasm -y
 
-    # Real-time antivirus scanning of every object file and rlib is the single
-    # biggest tax on a Windows Rust build. The exclusions are best effort: on a
-    # runner where they are refused the build is just slower.
-    - name: Windows - exclude the build from antivirus scanning
-      if: runner.os == 'Windows'
-      shell: pwsh
-      run: |
-        try {
-          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup", $env:TEMP -ErrorAction Stop
-          Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop
-          Write-Host "defender: build paths excluded"
-        } catch { Write-Host "defender: exclusions unavailable ($_)" }
-
     # GitHub's releases/download path 504s now and then (2026-11-08: every
     # platform, for hours). build.rs retries the PDFium and ONNX prebuilts
     # through the API asset URL on its own, and the compile wrapper retries
@@ -86,7 +73,7 @@ runs:
     # reuse the exact entry. A dependency bump can reuse the native builds.
     # The Ubuntu 22.04 release image defaults to Python 3.10. dep-hash
     # reads Cargo manifests with tomllib, available since Python 3.11.
-    - uses: actions/setup-python@v7
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
       if: inputs.cache == 'true'
       with:
         python-version: '3.12'
@@ -113,7 +100,7 @@ runs:
     - name: Restore dependency cache
       id: restore
       if: inputs.cache == 'true'
-      uses: actions/cache/restore@v6
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
       with:
         path: |
           target

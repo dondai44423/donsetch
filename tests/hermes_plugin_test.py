@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import io
+import json
 import os
 import sys
 import tarfile
@@ -51,7 +52,8 @@ def _make_fake_release_tarball(version: str, asset_name: str) -> tuple[bytes, st
         tf.addfile(info, io.BytesIO(script))
     tar_bytes = buf.getvalue()
     digest = hashlib.sha256(tar_bytes).hexdigest()
-    sha_text = f"{digest}  {asset_name}\n"
+    sha_text = json.dumps({"name":"donsetch","version":version,"donsetchRelease":{
+        "version":version,"assets":{asset_name:{"sha256":digest}}}})
     return tar_bytes, sha_text
 
 
@@ -97,18 +99,18 @@ class HermesPluginTests(unittest.TestCase):
     def test_per_asset_sha256_parsing_and_mismatch_rejection(self) -> None:
         asset = binary.platform_asset_name()
         assert asset is not None
-        digest = "a" * 64
-        self.assertEqual(binary._parse_sha256_for_asset(f"{digest}  {asset}\n", asset), digest)
-        self.assertEqual(binary._parse_sha256_for_asset(f"{digest}\n", asset), digest)
-        self.assertIsNone(binary._parse_sha256_for_asset(f"{digest}  other-file.tar.gz\n", asset))
+        with mock.patch.object(binary, "_http_get_bytes", return_value=b"{}"):
+            with self.assertRaisesRegex(RuntimeError, "Missing or invalid npm release pin"):
+                binary._fetch_expected_sha256(asset, "v5.7.14")
 
         with tempfile.TemporaryDirectory() as td:
             data_dir = Path(td)
             tar_bytes, _ = _make_fake_release_tarball("5.7.14", asset)
-            bad_sha = f"{'0' * 64}  {asset}\n".encode("utf-8")
+            bad_sha = _make_fake_release_tarball("5.7.14", asset)[1].encode()
+            tar_bytes += b"tampered"
 
             def fake_get(url: str, timeout: float = 60.0) -> bytes:
-                if url.endswith(f"/{asset}.sha256"):
+                if url == "https://registry.npmjs.org/donsetch/5.7.14":
                     return bad_sha
                 if url.endswith(f"/{asset}"):
                     return tar_bytes
@@ -126,14 +128,14 @@ class HermesPluginTests(unittest.TestCase):
 
         def fake_get(url: str, timeout: float = 60.0) -> bytes:
             seen_urls.append(url)
-            if "/v5.7.14/" in url:
+            if url.endswith("/donsetch/5.7.14"):
                 raise urllib.error.HTTPError(url, 404, "Not Found", {}, io.BytesIO(b""))
             if url.endswith("/releases.atom"):
                 return (
                     '<feed xmlns="http://www.w3.org/2005/Atom">'
                     '<entry><title>v5.7.13</title></entry></feed>'
                 ).encode("utf-8")
-            if url.endswith(f"/v5.7.13/{asset}.sha256"):
+            if url.endswith("registry.npmjs.org/donsetch/5.7.13"):
                 return sha_text.encode("utf-8")
             if url.endswith(f"/v5.7.13/{asset}"):
                 return tar_bytes
@@ -153,8 +155,8 @@ class HermesPluginTests(unittest.TestCase):
                 )
             self.assertEqual(installed, binary.managed_binary_path(data_dir))
             self.assertEqual(binary.read_version(installed), "5.7.13")
-            self.assertTrue(any("/v5.7.14/" in u for u in seen_urls))
-            self.assertTrue(any(u.endswith(f"/v5.7.13/{asset}.sha256") for u in seen_urls))
+            self.assertTrue(any(u.endswith("/donsetch/5.7.14") for u in seen_urls))
+            self.assertTrue(any(u.endswith("registry.npmjs.org/donsetch/5.7.13") for u in seen_urls))
 
     def test_bounded_sync_upgrades_managed_binary_and_never_downgrades(self) -> None:
         asset = binary.platform_asset_name()
@@ -171,7 +173,7 @@ class HermesPluginTests(unittest.TestCase):
             managed.chmod(0o755)
 
             def fake_get(url: str, timeout: float = 60.0) -> bytes:
-                if url.endswith(f"/v5.7.14/{asset}.sha256"):
+                if url.endswith("registry.npmjs.org/donsetch/5.7.14"):
                     return sha_14.encode("utf-8")
                 if url.endswith(f"/v5.7.14/{asset}"):
                     return tar_14
@@ -392,18 +394,15 @@ class HermesPluginTests(unittest.TestCase):
             binary._sweep_displaced(d)
             self.assertEqual(list(d.glob("donsetch.exe.old-*")), [])
 
-    def test_bladebro_is_newer_prevents_downgrade(self) -> None:
+    def test_unsafe_redirect_and_archive_member_refused(self) -> None:
+        with self.assertRaisesRegex(ValueError, "non-HTTPS"):
+            binary._HttpsRedirect().redirect_request(None, None, 302, "", {}, "http://mirror.invalid/")
         with tempfile.TemporaryDirectory() as td:
-            d = Path(td)
-            live = d / "bladebro-live"
-            staged = d / "bladebro-staged"
-            live.write_text("#!/bin/sh\necho 'bladebro v4.10.0 (abc1234)'\n", encoding="utf-8")
-            staged.write_text("#!/bin/sh\necho 'bladebro v4.9.1 (def5678)'\n", encoding="utf-8")
-            live.chmod(0o755)
-            staged.chmod(0o755)
-            self.assertTrue(binary._bladebro_is_newer(live, staged))
-            self.assertFalse(binary._bladebro_is_newer(staged, live))
-            self.assertFalse(binary._bladebro_is_newer(live, live))
+            path = Path(td) / "bundle.tar.gz"
+            with tarfile.open(path, "w:gz") as tf:
+                tf.addfile(tarfile.TarInfo("../file"))
+            with self.assertRaisesRegex(RuntimeError, "Unexpected release"):
+                binary._safe_extract_tar(path, Path(td))
 
     def test_web_provider_handles_text_only_meta_errors_and_strips_meta_header(self) -> None:
         class _FakeClient:

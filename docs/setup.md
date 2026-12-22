@@ -9,7 +9,7 @@ npm install -g donsetch
 donsetch setup
 ```
 
-The npm package has no install lifecycle scripts, so npm, pnpm and bun need no script approval. The first command (`donsetch setup` above) downloads the matching release asset (which bundles `donsetch`, its native [Bladebro](https://github.com/dondai44423/bladebro) tier-2 companion, and platform runtime libraries), verifies its SHA256, and opens the interactive agent setup UI. The tools run in the Rust binary. Pi prepares the same bundle at session start.
+The npm package has no install lifecycle scripts, so npm, pnpm and bun need no script approval. The first command (`donsetch setup` above) downloads the matching release asset (which bundles `donsetch`, its native [Bladebro](https://github.com/dondai44423/bladebro) tier-2 companion, and platform runtime libraries), [verifies it against the package pin](../SECURITY.md#verify-a-release), and opens the interactive agent setup UI. The tools run in the Rust binary. Pi prepares the same bundle at session start.
 
 The binary normally lives inside the package. If a system-wide package is read-only, it uses a versioned directory under your user cache instead (`donsetch/npm/<version>/<platform>`). `DONSETCH_CACHE_DIR` relocates that cache; `DONSETCH_BINARY` selects an existing executable for both CLI and Pi. No sudo is needed for the first-run download.
 
@@ -172,7 +172,7 @@ Browser-origin requests are restricted. `DONSETCH_HTTP_CORS` enables CORS mode a
 
 Fetch, search, and crawl work with no browser installed. Screenshots need an installed Chromium-family browser: Chromium, Chrome, or Edge on Windows.
 
-Fetch's tier 2 is bundled automatically: every release archive, npm install, and Docker image ships the native [Bladebro](https://github.com/dondai44423/bladebro) companion beside `donsetch` (and `donsetch update` keeps it synced across upgrades without downgrading a newer installed copy; if missing after a source build or older self-update, it auto-downloads with SHA-256 verification on first tier-2 need, or on demand via `donsetch browser install`). Point `[browser] bladebro_path` to override it, set `DONSETCH_NO_AUTO_BLADEBRO=1` to skip auto-downloads, or run `donsetch browser off` to keep the local engine as the whole system.
+Release archives include native [Bladebro](https://github.com/dondai44423/bladebro). Updates replace the bundled copy. Set `[browser] bladebro_path` to use a separately managed build. If the companion is missing, `donsetch browser install` installs the pinned build. Set `DONSETCH_AUTO_BLADEBRO=1` to allow that download on first use. `DONSETCH_NO_AUTO_BLADEBRO=1` takes precedence. Use `donsetch browser off` to keep all reads in the local engine.
 
 Manage tier-2 lanes, Bladebro updates, and learned per-host state (cookies, replay contracts, cached renders) interactively via **`donsetch browser manage`** (or **`donsetch settings browser`**). From scripts, use `donsetch browser reset [host]` with `--contracts` (clear stale replay contracts only), `--keep-cookies` (reset host renders/contracts while keeping cookies), or `--yes` (full reset without an interactive TTY prompt).
 
@@ -185,14 +185,14 @@ chromium_path = "/path/to/chrome"
 
 The environment equivalent is `DONSETCH_BROWSER__CHROMIUM_PATH`. Legacy `DONGHOST_CHROME` is still supported. A custom Playwright cache can be named with `browser.playwright_path` or `PLAYWRIGHT_BROWSERS_PATH`.
 
-On hosts that cannot install Chrome locally (such as a NAS or slim container), point screenshots at an external Chromium DevTools Protocol endpoint instead:
+An external Chromium instance can provide screenshots if it shares DonSeTch’s loopback network, supports isolated contexts with per-context proxy settings, and can reach the local proxy. For containers, share the network namespace. Keep DevTools private and launch external Chrome with `--disable-quic --force-webrtc-ip-handling-policy=disable_non_proxied_udp`.
 
 ```toml
 [browser]
-cdp_url = "http://192.168.1.50:9222" # or ws://.../devtools/browser/...
+cdp_url = "http://127.0.0.1:9222" # or ws://.../devtools/browser/...
 ```
 
-The environment equivalent is `DONSETCH_BROWSER__CDP_URL`. Each capture creates an isolated incognito browser context, enforces the same SSRF and URL rules on requests, and disposes only its own target and context when finished.
+The environment equivalent is `DONSETCH_BROWSER__CDP_URL`. Each capture requires a new isolated context. A one-time test confirms the browser uses the local proxy before loading the requested site. Closing the capture disposes its own target and context.
 
 Screenshots use a throwaway profile with no signed-in cookies. `donsetch doctor` includes a browser launch check.
 
@@ -272,7 +272,7 @@ docker run -i --rm donsetch-mcp donsetch mcp --supervised
 docker compose --profile http up -d donsetch-http
 ```
 
-The [compose file](../docker-compose.yml) binds HTTP to `127.0.0.1:8765`, persists the cache in a volume, and gives in-flight work a 45-second shutdown grace period. The image runs as a non-root user, includes a transport-aware healthcheck (`DONSETCH_TRANSPORT=http` probes the local HTTP port), and accepts `DONSETCH_SEARCH__SEARXNG_URL` (for an existing SearXNG/Degoog container) and `DONSETCH_BROWSER__CDP_URL` (for an external Chromium CDP container). Set the `INSTALL_CHROME=true` build argument if screenshots need Chrome inside the container.
+The [compose file](../docker-compose.yml) binds HTTP to `127.0.0.1:8765`, persists the cache in a volume, and gives in-flight work a 45-second shutdown grace period. The image runs as a non-root user, includes a transport-aware healthcheck (`DONSETCH_TRANSPORT=http` probes the local HTTP port), and accepts `DONSETCH_SEARCH__SEARXNG_URL` (for an existing SearXNG/Degoog container) and `DONSETCH_BROWSER__CDP_URL` (for a Chromium container sharing its network namespace). Set the `INSTALL_CHROME=true` build argument if screenshots need Chrome inside the container.
 
 ## Build from source
 

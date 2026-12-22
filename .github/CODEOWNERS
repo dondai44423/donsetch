@@ -4,7 +4,9 @@
 /src/search/ @Mart-Bogdan @mnaza
 /src/ghost/ @Mart-Bogdan
 /src/fetch/ @Mart-Bogdan
-/.github/ @Mart-Bogdan
+/.github/ @Mart-Bogdan @dondai44423
+/scripts/ship.py @Mart-Bogdan @dondai44423
+/scripts/release_assets.py @Mart-Bogdan @dondai44423
 
 # Subsystem owners (triage): structural review signal, no merge power.
 /src/pdf/ @mnaza

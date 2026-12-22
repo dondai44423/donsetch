@@ -1348,9 +1348,7 @@ fn check_browser_tier() -> CheckResult {
                 lanes.join(", ")
             ))
         }
-        None => CheckResult::Warn(
-            "bladebro not installed yet — auto-installs on first walled fetch, or run `donsetch browser install`".into(),
-        ),
+        None => CheckResult::Warn("bladebro not installed, run `donsetch browser install`".into()),
     }
 }
 

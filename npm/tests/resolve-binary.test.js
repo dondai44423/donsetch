@@ -188,7 +188,7 @@ test('installer failure falls back to PATH with a named reason, never "undefined
   assert.doesNotMatch(r.stderr, /undefined/);
 });
 
-test('a fallback names its version, and says when it is not the pinned one', (t) => {
+test('the fallback names the package pin without executing a version probe', (t) => {
   if (!h.IS_POSIX) return t.skip('posix-only fixture');
   const root = h.scratch('fallback-version');
   const pkg = h.stagePkg(join(root, 'pkg'));
@@ -203,7 +203,7 @@ test('a fallback names its version, and says when it is not the pinned one', (t)
     extra: { DONSETCH_SKIP_DOWNLOAD: '1' },
   });
   assert.equal(r.code, 0, r.stderr);
-  assert.match(r.stderr, /using existing binary: .*\(version 9\.9\.9; this package pins \d+\.\d+\.\d+\)/);
+  assert.match(r.stderr, /using existing binary: .*\(PATH, package pins \d+\.\d+\.\d+\)/);
 });
 
 test('--print-file keeps stdout empty and puts the path in the file', (t) => {
@@ -222,7 +222,7 @@ test('--print-file keeps stdout empty and puts the path in the file', (t) => {
   assert.equal(readFileSync(outFile, 'utf8').trim(), join(pkg, 'binaries', 'donsetch'));
 });
 
-test('a stale stamped package binary upgrades to package.json version, while a newer self-updated binary stays untouched', async (t) => {
+test('a stale stamped package binary upgrades to package.json version, and a forged newer stamp cannot bypass the pin', async (t) => {
   if (!h.IS_POSIX) return t.skip('posix-only fixture');
   const root = h.scratch('stamp-upgrade');
   const pkg = h.stagePkg(join(root, 'pkg'), {
@@ -242,8 +242,7 @@ test('a stale stamped package binary upgrades to package.json version, while a n
   assert.equal(r1.code, 0, r1.stderr);
   assert.equal(readFileSync(join(pkg, 'binaries', 'donsetch'), 'utf8'), h.TARBALL_BINARY);
 
-  // Now simulate `donsetch update` advancing the local binary ahead of package.json:
-  // resolve-binary.js must keep the newer binary offline without downgrading it.
+  // A forged stamp cannot authorize different bytes.
   writeFileSync(join(pkg, 'binaries', 'donsetch'), '#!/bin/sh\necho NEWER-SELF-UPDATED\n');
   chmodSync(join(pkg, 'binaries', 'donsetch'), 0o755);
   writeFileSync(join(pkg, 'binaries', 'donsetch.version'), '99.0.0\n');
@@ -253,6 +252,6 @@ test('a stale stamped package binary upgrades to package.json version, while a n
     { env: m.env }
   );
   assert.equal(r2.code, 0, r2.stderr);
-  assert.equal(m.server.hits.length, hitsBefore, 'newer self-updated binary must not re-download');
-  assert.equal(readFileSync(join(pkg, 'binaries', 'donsetch'), 'utf8'), '#!/bin/sh\necho NEWER-SELF-UPDATED\n');
+  assert.ok(m.server.hits.length > hitsBefore);
+  assert.equal(readFileSync(join(pkg, 'binaries', 'donsetch'), 'utf8'), h.TARBALL_BINARY);
 });

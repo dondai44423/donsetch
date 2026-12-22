@@ -22,11 +22,10 @@ const https = require('https');
 const net = require('net');
 const tls = require('tls');
 const zlib = require('zlib');
-const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const { execFileSync } = require('child_process');
-const { findExistingBinary } = require('./resolve-binary.js');
+const MAX_ARCHIVE = 256 * 1024 * 1024;
+const { findExistingBinary, releasePin, matchesPin, fileHash } = require('./resolve-binary.js');
 
 const REPO = 'dondai44423/donsetch';
 const VERSION = require('./package.json').version;
@@ -662,6 +661,9 @@ async function streamToFile(response, dest, appendFrom, total, allowParallelBoos
     response.on('data', (chunk) => {
       if (settled) return;
       try {
+        if (received + chunk.length > MAX_ARCHIVE || total > MAX_ARCHIVE) {
+          throw new Error('archive too large');
+        }
         fs.writeSync(fd, chunk);
       } catch (err) {
         response.destroy();
@@ -882,8 +884,10 @@ function resolveSafeArchivePath(destRoot, rawEntryName) {
 }
 
 function extractTarGz(tarballPath, extractDir) {
+  if (fs.statSync(tarballPath).size > MAX_ARCHIVE) throw new Error('archive too large');
   const compressed = fs.readFileSync(tarballPath);
-  const tar = zlib.gunzipSync(compressed);
+  const tar = zlib.gunzipSync(compressed, { maxOutputLength: 512 * 1024 * 1024 });
+  let entries = 0;
   fs.mkdirSync(extractDir, { recursive: true });
 
   let offset = 0;
@@ -904,6 +908,7 @@ function extractTarGz(tarballPath, extractDir) {
       continue;
     }
 
+    if (++entries > 32) throw new Error('too many archive entries');
     const typeByte = header[156];
     const typeFlag = typeByte === 0 ? '0' : String.fromCharCode(typeByte);
     const mode = parseTarNumber(header, 100, 8);
@@ -922,7 +927,7 @@ function extractTarGz(tarballPath, extractDir) {
       if (Number.isFinite(paxSize) && paxSize >= 0) size = paxSize;
     }
     const dataEnd = dataStart + size;
-    if (dataEnd > tar.length) {
+    if (!Number.isSafeInteger(size) || size < 0 || dataEnd > tar.length) {
       throw new Error(`corrupt tar archive: truncated entry "${entryName}"`);
     }
     const payload = tar.subarray(dataStart, dataEnd);
@@ -952,15 +957,8 @@ function extractTarGz(tarballPath, extractDir) {
     const target = resolveSafeArchivePath(extractDir, entryName);
     if (!target) continue;
 
-    if (typeFlag === '5') {
-      fs.mkdirSync(target, { recursive: true });
-    } else if (typeFlag === '0') {
-      fs.mkdirSync(path.dirname(target), { recursive: true });
-      fs.writeFileSync(target, payload);
-      if (process.platform !== 'win32' && (mode & 0o111) !== 0) {
-        try { fs.chmodSync(target, 0o755); } catch (_) {}
-      }
-    }
+    if (typeFlag !== '0' || path.basename(target) !== entryName) throw new Error('unexpected archive entry');
+    fs.writeFileSync(target, payload, { flag: 'wx', mode: mode & 0o755 });
   }
 }
 
@@ -1067,40 +1065,6 @@ function unwritable(cause, binDir) {
   return error;
 }
 
-function parseSemverFromVersionOutput(text) {
-  const firstLine = String(text || '').split(/\r?\n/, 1)[0] || '';
-  const m = firstLine.match(/\bv?(\d+)\.(\d+)\.(\d+)\b/);
-  if (!m) return null;
-  return [Number(m[1]), Number(m[2]), Number(m[3])];
-}
-
-function probeBladebroVersion(binPath) {
-  if (!fs.existsSync(binPath)) return null;
-  try {
-    const out = execFileSync(binPath, ['--version'], {
-      encoding: 'utf8',
-      timeout: 2000,
-      stdio: ['ignore', 'pipe', 'ignore'],
-      env: { ...process.env, BLADE_NO_UPDATE_CHECK: '1' },
-    });
-    return parseSemverFromVersionOutput(out);
-  } catch (_) {
-    return null;
-  }
-}
-
-function isSemverGreater(a, b) {
-  if (!a || !b) return false;
-  for (let i = 0; i < 3; i++) {
-    if (a[i] !== b[i]) return a[i] > b[i];
-  }
-  return false;
-}
-
-// Download, verify and land the pinned binary in `binDir`.
-//
-// Returns { status, binaryPath } where status is 'skipped', 'present',
-// or 'installed'. Throws InstallError on failure.
 async function install(opts = {}) {
   const log = typeof opts.log === 'function' ? opts.log : () => {};
   const warn = typeof opts.warn === 'function' ? opts.warn : log;
@@ -1142,12 +1106,10 @@ async function install(opts = {}) {
   const binaryPath = path.join(binDir, plat.binary);
   const stampPath = `${binaryPath}.version`;
   const assetUrl = `${releasesBase}/${tag}/${plat.asset}`;
-  const checksumUrl = `${assetUrl}.sha256`;
-
   if (fs.existsSync(binaryPath) && fs.existsSync(stampPath)) {
     let stamp;
     try { stamp = fs.readFileSync(stampPath, 'utf8').trim(); } catch (_) {}
-    if (stamp === version) {
+    if (stamp === version && matchesPin(binDir, plat.binary, releasePin(__dirname, plat.asset))) {
       log(`donsetch: binary already present (${plat.binary} ${version})`);
       return { status: 'present', binaryPath };
     }
@@ -1156,7 +1118,9 @@ async function install(opts = {}) {
 
   // Decide directory writability BEFORE touching the network (#361).
   try {
-    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(binDir, { recursive: true, mode: 0o700 });
+    if (fs.lstatSync(binDir).isSymbolicLink()) throw new Error('refusing symlinked binary directory');
+    if (opts.cacheInstall && process.platform !== 'win32') fs.chmodSync(binDir, 0o700);
   } catch (err) {
     throw unwritable(err, binDir);
   }
@@ -1178,9 +1142,21 @@ async function install(opts = {}) {
     else log('donsetch: Windows arm64 uses the win32-x64 build under emulation.');
   }
 
-  const tarball = path.join(binDir, `${plat.asset}.tmp-${process.pid}`);
-  const stampTmp = path.join(binDir, `${plat.binary}.version.tmp-${process.pid}`);
-  const extractDir = path.join(binDir, `extract.tmp-${process.pid}`);
+  if (!/^v[0-9A-Za-z.-]+$/.test(tag)) throw new Error('invalid release tag');
+  const origin = new URL(releasesBase);
+  if (origin.protocol !== 'https:' || origin.username || origin.password || origin.search || origin.hash) {
+    throw new Error('expected an HTTPS release base without credentials, query or fragment');
+  }
+
+  const pin = releasePin(__dirname, plat.asset);
+  const expectedHash = pin.sha256;
+  if (customBase || process.env.DONSETCH_INSTALL_TAG) {
+    warn(`donsetch: release override ${origin.host}/${tag}, pinned SHA256 ${expectedHash}`);
+  }
+  const scratch = fs.mkdtempSync(path.join(binDir, 'extract.tmp-'));
+  const tarball = path.join(scratch, 'bundle.tar.gz');
+  const stampTmp = path.join(scratch, 'version');
+  const extractDir = path.join(scratch, 'payload');
 
   ui.banner();
   if (!ui.isTty) {
@@ -1201,22 +1177,7 @@ async function install(opts = {}) {
       return apiAssets;
     };
 
-    // 1. Fetch checksum first (64 bytes): refuses missing releases, bad
-    //    proxies, or TLS failures before pulling a 20-40 MB archive.
-    ui.stage('Checking SHA256 manifest\u2026');
-    let checksumRaw;
-    try {
-      checksumRaw = await fetchText(checksumUrl, (m) => ui.warn(m));
-    } catch (err) {
-      const assets = err.retryable === false ? null : await getApiAssets();
-      const alt = assets && assets.get(`${plat.asset}.sha256`);
-      if (!alt) throw err;
-      checksumRaw = await fetchText(alt, (m) => ui.warn(m));
-    }
-    const expectedHash = checksumRaw.trim().split(/\s+/)[0] || '';
-    if (!/^[a-f0-9]{64}$/.test(expectedHash)) {
-      throw new Error(`invalid SHA256 manifest for ${plat.asset}`);
-    }
+    // Both the primary and the API mirror must match the package pin.
     ui.stepOk('Checksum', `sha256 \u00B7 ${expectedHash.slice(0, 12)}\u2026`);
 
     // 2. Download platform archive (resumable + parallel boost on slow CDN).
@@ -1251,21 +1212,25 @@ async function install(opts = {}) {
     // 3. Verify SHA-256 digest before unpacking.
     if (!ui.isTty) log('donsetch: verifying checksum...');
     ui.stage('Verifying SHA256 digest\u2026');
-    const actualHash = crypto.createHash('sha256').update(fs.readFileSync(tarball)).digest('hex');
+    const actualHash = fileHash(tarball);
     if (actualHash !== expectedHash) {
-      throw new Error(`SHA256 mismatch (expected ${expectedHash}, actual ${actualHash})`);
+      throw Object.assign(new Error(`SHA256 mismatch (expected ${expectedHash}, actual ${actualHash})`), { integrity: true });
     }
     ui.stepOk('Verified', `${actualHash.slice(0, 8)}\u2026${actualHash.slice(-8)}`);
 
     // 4. Extract in-process via built-in zlib + POSIX tar parser.
     if (!ui.isTty) log('donsetch: extracting...');
     ui.stage('Extracting runtime payload\u2026');
-    fs.rmSync(extractDir, { recursive: true, force: true });
-    extractTarGz(tarball, extractDir);
-
-    const entries = fs.readdirSync(extractDir);
-    if (!entries.includes(plat.binary)) {
-      throw new Error(`expected ${plat.binary} not found after extraction in ${binDir}`);
+    let entries;
+    try {
+      extractTarGz(tarball, extractDir);
+      entries = fs.readdirSync(extractDir);
+      if (entries.length !== Object.keys(pin.files).length || !matchesPin(extractDir, plat.binary, pin)) {
+        throw new Error('unexpected release payload or file digest mismatch');
+      }
+    } catch (err) {
+      err.integrity = true;
+      throw err;
     }
 
     const stagedBinary = path.join(extractDir, plat.binary);
@@ -1286,27 +1251,12 @@ async function install(opts = {}) {
     for (const name of ordered) {
       const stagedPath = path.join(extractDir, name);
       const destPath = path.join(binDir, name);
-      if (name === 'bladebro' || name === 'bladebro.exe') {
-        const installedVer = probeBladebroVersion(destPath);
-        const bundledVer = probeBladebroVersion(stagedPath);
-        if (isSemverGreater(installedVer, bundledVer)) {
-          continue;
-        }
-      }
       landEntryAtomically(
         stagedPath,
         destPath,
         platform
       );
     }
-    fs.rmSync(extractDir, { recursive: true, force: true });
-
-    if (platform === 'darwin') {
-      try {
-        execFileSync('xattr', ['-dr', 'com.apple.quarantine', binDir], { stdio: 'ignore' });
-      } catch (_) {}
-    }
-
     fs.writeFileSync(stampTmp, `${version}\n`);
     fs.renameSync(stampTmp, stampPath);
 
@@ -1321,9 +1271,7 @@ async function install(opts = {}) {
     ui.fail();
     throw err;
   } finally {
-    try { fs.unlinkSync(tarball); } catch (_) {}
-    try { fs.unlinkSync(stampTmp); } catch (_) {}
-    try { fs.rmSync(extractDir, { recursive: true, force: true }); } catch (_) {}
+    fs.rmSync(scratch, { recursive: true, force: true });
   }
 }
 
@@ -1390,7 +1338,7 @@ async function main(argv = process.argv.slice(2)) {
       console.error(error.message);
       return 1;
     }
-    if (ackExisting(error.message, console.log)) return 0;
+    if (!error.integrity && ackExisting(error.message, console.log)) return 0;
     if (error.code === 'UNWRITABLE') {
       console.error(`donsetch: ${error.message} and no existing donsetch binary was found.`);
     } else {

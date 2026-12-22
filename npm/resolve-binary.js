@@ -22,7 +22,7 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const { execFileSync } = require('child_process');
+const crypto = require('crypto');
 
 const BINARY_NAME = process.platform === 'win32' ? 'donsetch.exe' : 'donsetch';
 
@@ -54,6 +54,8 @@ function cachedBinary(pkgDir) {
   const version = require(path.join(pkgDir, 'package.json')).version;
   const home = os.homedir();
   let root = process.env.DONSETCH_CACHE_DIR;
+  if (root && !path.isAbsolute(root)) throw new Error('DONSETCH_CACHE_DIR must be absolute');
+  if (root) console.error('donsetch: using DONSETCH_CACHE_DIR with package digest verification');
   if (!root) {
     const base = process.platform === 'win32'
       ? (process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local'))
@@ -109,8 +111,51 @@ function needsStampedUpgrade(binaryPath, pinned) {
 // The package-local copy, with a chmod rescue: an executable bit lost
 // in transit (copied tree, artifact download) is repaired in place
 // rather than triggering a re-download.
-function usableLocal(p) {
+const ALLOWED = new Set(['donsetch','donsetch.exe','bladebro','bladebro.exe','libonnxruntime.so',
+  'libonnxruntime.dylib','pdfium.dll','onnxruntime.dll','msvcp140.dll','msvcp140_1.dll',
+  'vcruntime140.dll','vcruntime140_1.dll']);
+
+function releasePin(pkgDir, asset) {
+  const meta = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8'));
+  const manifest = meta.donsetchRelease;
+  const pin = manifest?.assets?.[asset];
+  const digest = s => typeof s === 'string' && /^[a-f0-9]{64}$/.test(s);
+  if (manifest?.version !== meta.version || !digest(pin?.sha256) ||
+      !pin.files || !Object.entries(pin.files).every(([name, hash]) => ALLOWED.has(name) && digest(hash))) {
+    const error = new Error(`missing or invalid pinned SHA256 for ${asset} in donsetch@${meta.version}`);
+    error.integrity = true;
+    throw error;
+  }
+  return pin;
+}
+
+function fileHash(p) {
+  const st = fs.lstatSync(p);
+  if (!st.isFile() || st.size > 512 * 1024 * 1024) throw new Error('invalid payload file');
+  const fd = fs.openSync(p, 'r');
+  const hash = crypto.createHash('sha256');
+  const buf = Buffer.allocUnsafe(256 * 1024);
+  try {
+    let count;
+    while ((count = fs.readSync(fd, buf)) > 0) hash.update(buf.subarray(0, count));
+    return hash.digest('hex');
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function matchesPin(dir, binary, pin) {
+  try {
+    return Object.hasOwn(pin.files, binary) && !fs.lstatSync(dir).isSymbolicLink() &&
+      Object.entries(pin.files).every(([name, hash]) => fileHash(path.join(dir, name)) === hash);
+  } catch { return false; }
+}
+
+function usableLocal(p, pkgDir) {
   if (!fs.existsSync(p)) return false;
+  const arch = process.platform === 'win32' ? 'x64' : process.arch;
+  const pin = releasePin(pkgDir, `donsetch-${process.platform}-${arch}.tar.gz`);
+  if (!matchesPin(path.dirname(p), BINARY_NAME, pin)) return false;
   if (isExecutableFile(p)) return true;
   if (process.platform !== 'win32') {
     try {
@@ -141,6 +186,7 @@ function targetWritable(pkgDir) {
 function overrideBinary() {
   const over = process.env.DONSETCH_BINARY;
   if (!over) return null;
+  if (!path.isAbsolute(over)) throw new Error('DONSETCH_BINARY must be absolute');
   const p = path.resolve(over);
   if (!isExecutableFile(p)) {
     throw new Error(
@@ -148,6 +194,7 @@ function overrideBinary() {
         `Unset it or point it at a donsetch binary.`
     );
   }
+  console.error(`donsetch: explicit DONSETCH_BINARY override, SHA256 ${fileHash(p)}`);
   return { path: p, source: 'env' };
 }
 
@@ -160,7 +207,7 @@ function findExistingBinary(opts) {
   const over = overrideBinary();
   if (over) return over;
 
-  const banned = new Set([real(path.join(pkgDir, 'bin', 'donsetch.js'))]);
+  const banned = new Set([real(path.join(pkgDir, 'bin', 'donsetch.js')), real(cachedBinary(pkgDir))]);
   if (opts.self) banned.add(real(opts.self));
   const pkgRoot = real(pkgDir);
   const pkgPrefix = pkgRoot.endsWith(path.sep) ? pkgRoot : pkgRoot + path.sep;
@@ -168,6 +215,7 @@ function findExistingBinary(opts) {
   const candidates = [];
   const seen = new Set();
   const add = (p) => {
+    if (!path.isAbsolute(p)) return;
     const r = real(p);
     if (seen.has(r)) return;
     seen.add(r);
@@ -175,7 +223,7 @@ function findExistingBinary(opts) {
   };
 
   for (const dir of (process.env.PATH || '').split(path.delimiter)) {
-    if (!dir) continue;
+    if (!path.isAbsolute(dir)) continue;
     add(path.join(dir, BINARY_NAME));
   }
   const home = process.env.HOME || process.env.USERPROFILE;
@@ -225,23 +273,9 @@ async function runInstaller(pkgDir, onOutput, binDir, extraOpts = {}) {
     const result = await install({ binDir, log, warn: log, ...extraOpts });
     return { ok: true, result };
   } catch (err) {
+    if (err.integrity) throw err;
     const lines = String(err.message || err).trim().split('\n');
     return { ok: false, error: (lines[0] || 'installer failed').trim() };
-  }
-}
-
-function binaryVersion(p) {
-  try {
-    const out = execFileSync(p, ['--version'], {
-      encoding: 'utf8',
-      timeout: 5_000,
-      stdio: ['ignore', 'pipe', 'ignore'],
-      windowsHide: true,
-    });
-    const m = /\b(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/.exec(String(out));
-    return m ? m[1] : null;
-  } catch (_) {
-    return null;
   }
 }
 
@@ -257,7 +291,7 @@ async function resolveBinary(opts) {
 
   const local = packageBinary(pkgDir);
   let staleLocal = null;
-  if (usableLocal(local)) {
+  if (usableLocal(local, pkgDir)) {
     if (!needsStampedUpgrade(local, pinned)) {
       return { path: local, source: 'package' };
     }
@@ -265,7 +299,7 @@ async function resolveBinary(opts) {
   }
 
   const cached = cachedBinary(pkgDir);
-  if (usableLocal(cached)) return { path: cached, source: 'cache' };
+  if (usableLocal(cached, pkgDir)) return { path: cached, source: 'cache' };
 
   let why;
   if (process.env.DONSETCH_SKIP_DOWNLOAD === '1') {
@@ -279,7 +313,7 @@ async function resolveBinary(opts) {
       stream,
       cacheInstall: true,
     });
-    if (usableLocal(cached)) return { path: cached, source: 'cache' };
+    if (usableLocal(cached, pkgDir)) return { path: cached, source: 'cache' };
     why = result.ok ? 'the installer did not produce the binary' : result.error;
   } else {
     if (!isTty && onOutput) {
@@ -293,13 +327,13 @@ async function resolveBinary(opts) {
       stream,
       cacheInstall: false,
     });
-    if (usableLocal(local) && !needsStampedUpgrade(local, pinned)) {
+    if (usableLocal(local, pkgDir) && !needsStampedUpgrade(local, pinned)) {
       return { path: local, source: 'package' };
     }
     why = result.ok ? 'the installer did not produce the binary' : result.error;
   }
 
-  if (staleLocal && usableLocal(staleLocal)) {
+  if (staleLocal && usableLocal(staleLocal, pkgDir)) {
     return existingNotice({ path: staleLocal, source: 'package' }, why, pinned);
   }
 
@@ -317,18 +351,14 @@ function pinnedVersion(pkgDir) {
 }
 
 function existingNotice(existing, why, pinned) {
-  const found = binaryVersion(existing.path);
-  const version = found ? `version ${found}` : 'version unknown';
-  const mismatch = found && pinned && found !== pinned
-    ? `; this package pins ${pinned}`
-    : '';
   return {
     ...existing,
-    notice: `donsetch: package binary unavailable (${why}); using existing binary: ${existing.path} (${version}${mismatch})`,
+    notice: `donsetch: package binary unavailable (${why}); using existing binary: ${existing.path} (PATH, package pins ${pinned})`,
   };
 }
 
 module.exports = {
+  releasePin, matchesPin, fileHash,
   resolveBinary,
   findExistingBinary,
   targetWritable,

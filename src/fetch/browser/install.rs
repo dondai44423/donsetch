@@ -10,7 +10,7 @@
 //!
 //! Safety invariants:
 //! - Never writes to stdout when `verbose == false` (MCP stdio safe).
-//! - Always downloads `<asset>.sha256` first, verifies SHA-256 before touching
+//! - Uses a compiled-in asset digest, verifies SHA-256 before touching
 //!   the destination, and lands via same-directory temp + atomic rename.
 //! - Prefers `<exe_dir>` when writable; falls back to `<cache_dir>/bin/`
 //!   (outside `<cache_dir>/browser/` so `donsetch browser reset` never deletes
@@ -30,8 +30,7 @@ use crate::config::BrowserTier;
 /// Upstream GitHub repository publishing standalone native Bladebro binaries.
 pub const BLADEBRO_REPO: &str = "dondai44423/bladebro";
 
-/// Verified native Bladebro release bundled by CI and used as the fallback tag
-/// when `releases.atom` cannot be reached.
+/// Only this release and the per-platform digests below are trusted.
 pub const PINNED_TAG: &str = "v4.9.1";
 
 /// Minimum cooldown after a failed background auto-install attempt so repeated
@@ -167,6 +166,35 @@ fn dir_is_writable(dir: &Path) -> bool {
 /// `donsetch update`; when false, writes nothing to stdout so MCP stdio
 /// callers stay clean.
 pub async fn install_native(force: bool, verbose: bool) -> Result<InstallOutcome, String> {
+    install_pinned(force, verbose, pinned_digest).await
+}
+
+fn pinned_digest(asset: &str) -> Result<&'static str, String> {
+    match asset {
+        "bladebro-linux-x64" => {
+            Ok("f01a4f9b987f53b8c4a92e129fadd626b01bc1b16edb79d324f0a1ba83ba9a6a")
+        }
+        "bladebro-linux-arm64" => {
+            Ok("ebff3f91728a9f0e79bcc80d2c734fd57b0577cf515b4794c4b189ea8156059f")
+        }
+        "bladebro-darwin-arm64" => {
+            Ok("f5a2e97514539bf1fad21e00433f5d6281cd92ceb85300d1ba430e80dd103b8a")
+        }
+        "bladebro-darwin-x64" => {
+            Ok("e1816b0cfcf530afc0d1b1a43278aaa7542b3f5f4a2e146634451dc5d35dac89")
+        }
+        "bladebro-windows-x64.exe" => {
+            Ok("50d6f07108501b4ca6c04f1d5926c060143259ff61b823e56b32de1156b3f643")
+        }
+        _ => Err("no pinned Bladebro digest for this platform".into()),
+    }
+}
+
+async fn install_pinned<'a>(
+    force: bool,
+    verbose: bool,
+    pin: impl FnOnce(&str) -> Result<&'a str, String>,
+) -> Result<InstallOutcome, String> {
     let (asset, _binary_name) = platform_asset().ok_or_else(|| {
         format!(
             "no prebuilt native Bladebro binary for {} {}",
@@ -198,17 +226,20 @@ pub async fn install_native(force: bool, verbose: bool) -> Result<InstallOutcome
         Some(raw) => Some(validate_base_url(&raw)?),
         None => None,
     };
-    let tag = resolve_tag(custom_base.as_deref()).await;
-
-    let (bin_url, sha_url) = match custom_base.as_deref() {
-        Some(base) => (
-            format!("{base}/{tag}/{asset}"),
-            format!("{base}/{tag}/{asset}.sha256"),
-        ),
-        None => (
-            format!("https://github.com/{BLADEBRO_REPO}/releases/download/{tag}/{asset}"),
-            format!("https://github.com/{BLADEBRO_REPO}/releases/download/{tag}/{asset}.sha256"),
-        ),
+    let tag = PINNED_TAG.to_owned();
+    if std::env::var("DONSETCH_BLADEBRO_TAG").is_ok_and(|v| !v.is_empty() && v != tag) {
+        return Err(format!("only pinned Bladebro {tag} is supported"));
+    }
+    let expected = pin(asset)?;
+    let bin_url = if let Some(base) = &custom_base {
+        let host = url::Url::parse(base).map_err(|e| e.to_string())?;
+        crate::diag!(
+            "donsetch: Bladebro mirror {} {tag}, pinned SHA256 {expected}",
+            host.origin().ascii_serialization()
+        );
+        format!("{base}/{tag}/{asset}")
+    } else {
+        format!("https://github.com/{BLADEBRO_REPO}/releases/download/{tag}/{asset}")
     };
 
     let routes = if custom_base.is_some() {
@@ -223,13 +254,6 @@ pub async fn install_native(force: bool, verbose: bool) -> Result<InstallOutcome
 
     // 1. Fetch and validate the published SHA-256 digest first (failing over
     // across configured routes, matching the binary download path).
-    let sha_spin = verbose.then(|| cli::Spinner::new("Fetching Bladebro SHA-256 manifest\u{2026}"));
-    let sha_text = fetch_text_any(&sha_url, &routes, Duration::from_secs(15)).await;
-    if let Some(spin) = sha_spin {
-        spin.stop();
-    }
-    let sha_text = sha_text.map_err(|e| format!("checksum manifest ({tag}): {e}"))?;
-    let expected = parse_sha256_manifest(&sha_text)?;
     if verbose {
         let short = format!("{}…{}", &expected[..8], &expected[expected.len() - 8..]);
         cli::check_pass("bladebro checksum", &format!("{tag} · sha256 {short}"));
@@ -394,7 +418,7 @@ pub async fn install_native(force: bool, verbose: bool) -> Result<InstallOutcome
     })
 }
 
-/// Automatically install native Bladebro on first tier-2 need when missing
+/// With DONSETCH_AUTO_BLADEBRO=1, install the pinned binary on first use
 /// (for existing `v5.6.x → v5.7.0` updaters, source builds, or missing bundles).
 ///
 /// Silent on stdout (MCP stdio safe); emits one diagnostic line on stderr.
@@ -405,6 +429,7 @@ pub async fn ensure_auto_installed() -> Option<PathBuf> {
     if cfg.browser.tier == BrowserTier::Off
         || !cfg.browser.bladebro_path.trim().is_empty()
         || cfg.state.no_disk_state
+        || !env_truthy("DONSETCH_AUTO_BLADEBRO")
         || env_truthy("DONSETCH_NO_AUTO_BLADEBRO")
     {
         return None;
@@ -460,92 +485,17 @@ fn validate_base_url(raw: &str) -> Result<String, String> {
     let parsed = url::Url::parse(raw).map_err(|e| format!("invalid releases base URL: {e}"))?;
     let host = parsed.host_str().unwrap_or("");
     let loopback = matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1");
-    if parsed.scheme() != "https" && !loopback {
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err("refusing credentials, query or fragment in release base".into());
+    }
+    if parsed.scheme() != "https" && !(parsed.scheme() == "http" && loopback) {
         return Err(format!("refusing non-HTTPS Bladebro releases base: {raw}"));
     }
     Ok(raw.trim_end_matches('/').to_string())
-}
-
-async fn resolve_tag(custom_base: Option<&str>) -> String {
-    if let Ok(explicit) = std::env::var("DONSETCH_BLADEBRO_TAG") {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    if custom_base.is_some() {
-        return PINNED_TAG.to_string();
-    }
-    let atom_url = format!("https://github.com/{BLADEBRO_REPO}/releases.atom");
-    let routes = download::configured_routes();
-    let Ok(body) = fetch_text_any(&atom_url, &routes, Duration::from_secs(6)).await else {
-        return PINNED_TAG.to_string();
-    };
-    match crate::cli::update::latest_in_feed(&body, false) {
-        Ok(version) if semver::Version::parse(&version).is_ok() => format!("v{version}"),
-        _ => PINNED_TAG.to_string(),
-    }
-}
-
-async fn fetch_text_any(
-    url: &str,
-    routes: &[download::Route],
-    timeout: Duration,
-) -> Result<String, String> {
-    let mut last_err = "no download routes configured".to_string();
-    for route in routes {
-        match fetch_text(url, route, timeout).await {
-            Ok(body) => return Ok(body),
-            Err(e) => last_err = e,
-        }
-    }
-    Err(last_err)
-}
-
-async fn fetch_text(
-    url: &str,
-    route: &download::Route,
-    timeout: Duration,
-) -> Result<String, String> {
-    let mut builder = crate::egress::trust::with_trusted_roots(reqwest::Client::builder())
-        .user_agent(concat!("donsetch-bladebro/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(timeout.min(Duration::from_secs(10)))
-        .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::limited(8));
-    builder = match &route.proxy {
-        Some(proxy_url) => builder.proxy(
-            reqwest::Proxy::all(proxy_url).map_err(|e| format!("proxy: {}", e.without_url()))?,
-        ),
-        None if route.from_environment => builder,
-        None => builder.no_proxy(),
-    };
-    let client = builder.build().map_err(|e| e.without_url().to_string())?;
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| e.without_url().to_string())?;
-    if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status().as_u16()));
-    }
-    resp.text().await.map_err(|e| e.to_string())
-}
-
-fn parse_sha256_manifest(raw: &str) -> Result<String, String> {
-    let digest = raw
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    if digest.len() != 64
-        || !digest
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        return Err("invalid SHA-256 manifest format".into());
-    }
-    Ok(digest)
 }
 
 async fn acquire_install_lock_async(target: &Path) -> Option<std::fs::File> {
@@ -625,16 +575,6 @@ fn land_binary(target: &Path, bytes: &[u8]) -> Result<(), String> {
             return Err(format!("install {}: {e}", target.display()));
         }
         let _ = std::fs::remove_file(&backup);
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("xattr")
-            .args(["-d", "com.apple.quarantine"])
-            .arg(target)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
     }
 
     Ok(())
@@ -722,15 +662,19 @@ mod tests {
     }
 
     #[test]
-    fn parse_sha256_accepts_standard_and_rejects_junk() {
-        let good = "87439d4632f18d21af8fe021d2dc069572e1688cef4da874a1ee8ef97f6c4362";
-        assert_eq!(
-            parse_sha256_manifest(&format!("{good}  bladebro-linux-x64\n")).unwrap(),
-            good
-        );
-        assert!(parse_sha256_manifest("").is_err());
-        assert!(parse_sha256_manifest("not-a-hash").is_err());
-        assert!(parse_sha256_manifest(&"z".repeat(64)).is_err());
+    fn release_has_a_fixed_digest_for_each_asset() {
+        for name in [
+            "bladebro-linux-x64",
+            "bladebro-linux-arm64",
+            "bladebro-darwin-arm64",
+            "bladebro-darwin-x64",
+            "bladebro-windows-x64.exe",
+        ] {
+            let sha = pinned_digest(name).unwrap();
+            assert_eq!(sha.len(), 64);
+            assert!(sha.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+        assert!(pinned_digest("latest").is_err());
     }
 
     #[test]
@@ -760,7 +704,7 @@ mod tests {
 
         let payload = b"#!/bin/sh\necho 'bladebro 4.8.4-test'\n".to_vec();
         let digest = crate::cli::update::sha256_hex(&payload);
-        let tag = "v4.8.4";
+        let tag = PINNED_TAG;
         let mut routes = HashMap::new();
         routes.insert(format!("/{tag}/{asset}"), payload.clone());
         routes.insert(
@@ -786,7 +730,7 @@ mod tests {
         ]);
 
         // 1. Fresh install lands verified executable binary.
-        let outcome = install_native(false, false)
+        let outcome = install_pinned(false, false, |_| Ok(digest.as_str()))
             .await
             .expect("install succeeds");
         match outcome {
@@ -816,7 +760,11 @@ mod tests {
         bad_routes.insert(format!("/{tag}/{asset}"), b"tampered-bytes".to_vec());
         bad_routes.insert(
             format!("/{tag}/{asset}.sha256"),
-            format!("{}  {asset}\n", "0".repeat(64)).into_bytes(),
+            format!(
+                "{}  {asset}\n",
+                crate::cli::update::sha256_hex(b"tampered-bytes")
+            )
+            .into_bytes(),
         );
         let (bad_port, bad_server) = start_mock_mirror(bad_routes).await;
         let _env2 = EnvGuard::set(&[(

@@ -36,7 +36,24 @@ DonSeTch is a local MCP server that fetches web pages, searches the web, and cra
 - **Browser** (`web_screenshot` and `donsetch doctor`'s launch check and `--stealth --parity` capture): CDP communication and the browser process lifecycle.
 - **PDF parsing**: the PDFium FFI layer and untrusted-file handling.
 - **Search**: the egress pool, proxy handling, and rate-limit backoff.
-- **MCP daemon**: JSON-RPC input parsing and stdio handling.
+- **MCP daemon** covers JSON-RPC input, authentication, HTTP and stdio resource limits.
+- **Releases and installation** include build workflows, package provenance, downloaded executables and updates.
+
+## Verify a release
+
+From a trusted checkout with the release tag fetched, run `just verify-release v5.7.17`. This uses Python 3.11+, Git with SSH signing support, and an authenticated GitHub CLI. It checks the GitHub attestations against this repository, the CI workflow on `master` and the tag’s commit. The attested manifest binds a one-use SSH public key to that commit. The verifier checks the signed tag with that key, then verifies all five archives, the individual file hashes and the CycloneDX inventory of locked Rust packages and shipped files.
+
+For a single download, use `gh attestation verify donsetch-linux-x64.tar.gz -R dondai44423/donsetch --signer-workflow dondai44423/donsetch/.github/workflows/ci.yml --source-ref refs/heads/master`. To check an installed copy, compare `sha256sum /path/to/donsetch` with the file hash in the verified manifest for that platform. A checksum downloaded alongside an archive alone cannot authenticate it.
+
+### Who publishes what
+
+The `dondai44423` repository publishes from `master` after the [release gates](CONTRIBUTING.md#ci--releases-githubworkflowsciyml) pass. [Code owners](.github/CODEOWNERS) identify reviewers. A release signature identifies the build workflow, not a second human approval. Published assets are never replaced in place. Fixes get another version.
+
+- The npm maintainer is `dondai1234`. The publish job verifies the tag and manifest before embedding the hashes in `package.json` under `donsetchRelease`. Check `npm view donsetch@5.7.17 dist.attestations` for the registry record. The launcher checks both the downloaded archive and files reused from the package or cache. An explicit absolute `DONSETCH_BINARY` or an existing installation found on PATH is operator-managed.
+- The CLI updater and Hermes read the versioned pins from `registry.npmjs.org`. A missing or mismatched pin stops installation. A mirror changes where bytes come from, never which bytes qualify. Installations managed by npm should upgrade with npm so the package pin advances with the binary.
+- The image workflow verifies the same two Linux archives and attaches BuildKit provenance and an SBOM. Check `gh attestation verify oci://ghcr.io/dondai44423/donsetch:5.7.17 -R dondai44423/donsetch --signer-workflow dondai44423/donsetch/.github/workflows/docker-publish.yml`.
+
+These checks depend on the repository, trusted build jobs, npm registry and your local machine. They cannot detect a malicious change already accepted into the build or protect a machine another user can modify as you. GitHub attestations do not grant Apple notarization. DonSeTch leaves Gatekeeper quarantine flags intact.
 
 ## Out of scope
 
@@ -56,10 +73,20 @@ stores clearance cookies in the local state directory. Credential-bearing state 
 owner-only file permissions on Unix; Windows relies on the state directory's
 OS access controls. Cached pages and downloaded model files also live locally.
 
-Outbound requests include the requested research, version/update checks, and
-optional model downloads. DonSeTch has no telemetry collection.
-PDFium libraries are downloaded at build time; OCR models are
-retrieved when needed. Search downloads no model and never loads ONNX.
+### Network and local data
+
+There is no telemetry endpoint. The data sent depends on the command.
+
+| Operation | Destination and data |
+|---|---|
+| Fetch, crawl and screenshot | Requested sites, their redirects, page resources and selected interfaces receive requests. Browsers also load site scripts. Configured proxies see destination addresses. |
+| Search | Queries go to the [enabled sources and providers](docs/tools.md#search), including keyless endpoints. Use `donsetch search --sources` to inspect the installed set. Reading results contacts their sites. |
+| Diagnostics | The stealth check contacts `tls.peet.ws`. Proxy tests query `api.ipify.org` through the chosen proxy. |
+| Install and update | GitHub release feeds, API and asset hosts supply versions and archives. npm supplies package metadata and pins. Optional standalone Bladebro installation uses a fixed GitHub release verified against built-in digests. |
+| PDF and OCR | Builds download PDFium and optional ONNX libraries. OCR fetches model files from `www.modelscope.cn` on first use. Document processing is local. |
+
+The [state layout](docs/architecture.md) includes the fetch cookie jar, cache, browser profiles and saved page data. On Unix the default fetch state directory is owner-only (`0700`) and the state file uses `0600`. Treat cache backups, configuration, saved requests and screenshots as private. HTTP MCP checks Host, Origin and configured authentication before reading a request body. A body is limited to 2 MiB and 10 seconds. A full server returns a busy response.
+
 Fetch rejects URLs containing a username or password and does not perform
 HTTP Basic Auth. The local reader runs page scripts in embedded V8. Fetch
 and crawl can also render pages in Bladebro unless you disable browser
