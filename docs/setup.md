@@ -278,7 +278,7 @@ The [compose file](../docker-compose.yml) binds HTTP to `127.0.0.1:8765`, persis
 
 **Working on the repository?** Start with the [development workflow](../CONTRIBUTING.md#development-workflow). In a server-backed checkout, run `just bin` and `just on target/fast/donsetch --version`. The release commands below are for a standalone installation on a machine that permits local builds.
 
-Use Rust 1.98+ (the repo pins its toolchain), Go 1.22+, NASM, CMake, and Clang/libclang.
+Use the Rust toolchain in `rust-toolchain.toml`, Go 1.26.12 or newer, NASM, CMake and Clang/libclang. CI and the source Dockerfile pin Go 1.27.5.
 
 | Tool | Debian/Ubuntu | macOS | Windows |
 |---|---|---|---|

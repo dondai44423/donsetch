@@ -4,7 +4,7 @@ DonSeTch is licensed under AGPL-3.0-only; all contributions are accepted under t
 
 ## Prerequisites & build shapes
 
-The build host needs the Rust toolchain pinned in `rust-toolchain.toml`, Go 1.22+, NASM, LLVM/Clang and CMake. See [setup](docs/setup.md#build-from-source) for native prerequisites. The edit loop uses `just`, `cargo-nextest`, Python 3.11+ and a POSIX shell.
+Install the [native build prerequisites](docs/setup.md#build-from-source) on the build host. The edit loop uses `just`, `cargo-nextest`, Python 3.11+ and a POSIX shell.
 
 ## Development workflow
 

@@ -64,7 +64,8 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 # content. Pure Rust, no unsafe.
 regex = "1"
 # CLI subcommands: self-update, doctor.
-tar = "0.4"
+# Release archives contain only regular files. Don't restore extended attributes.
+tar = { version = "0.4", default-features = false }
 semver = "1"
 # Agent CLI: spec-driven command generation (builder API, no derive).
 clap = { version = "4", default-features = false, features = ["std", "help", "usage", "error-context", "suggestions"] }

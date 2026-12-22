@@ -39,8 +39,14 @@ jobs:
           node-version: '22'
 
       # Trusted publishing needs npm 11.5.1+; Node 22 ships npm 10.
-      - name: Upgrade npm
-        run: npm install -g npm@11.21.3 --ignore-scripts
+      - name: Verify and install the pinned npm CLI
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/npm-11.21.3.tgz"
+          curl --fail --silent --show-error https://registry.npmjs.org/npm/-/npm-11.21.3.tgz -o "$archive"
+          echo "e427fe8c4f9772d6e11ffce338ea970be8adcbb79e73f4e4938425dfcb5feb0fb586da76c183c7984e1cd51d44b370d8db6ec0735e3e48bae5609c2406271b4e  $archive" | sha512sum --check -
+          npm install --global --ignore-scripts --no-audit --no-fund --prefix "$RUNNER_TEMP/npm-cli" "$archive"
+          echo "$RUNNER_TEMP/npm-cli/bin" >> "$GITHUB_PATH"
 
       - name: Verify the release with the verifier from master
         id: release

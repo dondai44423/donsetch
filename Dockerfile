@@ -63,10 +63,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # classic builds) selects the tarball so arm64 builds work too.
 ARG TARGETARCH
 RUN arch="${TARGETARCH:-$(dpkg --print-architecture)}" \
-    && curl -fsSL "https://go.dev/dl/go1.23.4.linux-${arch}.tar.gz" -o /tmp/go.tar.gz \
+    && curl -fsSL "https://go.dev/dl/go1.27.5.linux-${arch}.tar.gz" -o /tmp/go.tar.gz \
     && case "$arch" in \
-         amd64) hash=6924efde5de86fe277676e929dc9917d466efa02fb934197bc2eba35d5680971 ;; \
-         arm64) hash=16e5017863a7f6071363782b1b8042eb12c6ca4f4cd71528b2123f0a1275b13e ;; \
+         amd64) hash=174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91 ;; \
+         arm64) hash=6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb ;; \
          *) exit 1 ;; esac \
     && echo "$hash  /tmp/go.tar.gz" | sha256sum -c - \
     && tar -C /usr/local -xzf /tmp/go.tar.gz \
