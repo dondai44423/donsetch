@@ -1,5 +1,17 @@
 # Changelog
 
+## [5.8.1] - 2026-12-23
+
+### Fixed
+
+- Browser reads and warmup preserve caller-supplied Chrome startup flags, including the switch required by some macOS Seatbelt launchers (#533). DonSeTch keeps its network and profile settings in control.
+- Switching languages in one MCP session starts a browser with the requested locale. Cached renders and freshness checks stay separate by language.
+- Browser stop and reset respect active reads. A failed shutdown leaves the profiles intact and reports the error.
+
+### Tests
+
+- macOS and Windows now run the browser lane and snapshot tests. All five nightly fuzz targets use the same HTTP and TLS libraries as the release.
+
 ## [5.8.0] - 2026-12-23
 
 ### Fixed
