@@ -218,10 +218,9 @@ dns_cache_ttl_secs = 30
 max_daily = 20
 ```
 
-`fetch.pdf_max_pages` bounds the number of pages read per PDF
-(default 500, valid range 1..=10000). If the document exceeds the limit,
-the result is marked partial; missing probe terms are unverified rather
-than confirmed absent. OCR has its own independent page limit.
+PDF extraction accepts up to `fetch.pdf_max_mb` MiB per file (default 100, range 1–4096). Download limits still apply. Each worker has a five-minute deadline and a 3 GiB memory budget. On macOS the worker checks peak resident memory every 20 ms and after parsing, so brief overshoots are possible.
+
+`fetch.pdf_max_pages` limits pages per document (default 500, range 1–10000). `fetch.ocr_max_pages` separately limits pages sent to OCR (default 25, range 1–500). OCR uses up to four threads by default. Configure `fetch.ocr_threads` and `fetch.ocr_idle_secs` in the Fetch tab. See [PDF results](tools.md#fetch) for partial reads and errors.
 
 Later layers win:
 

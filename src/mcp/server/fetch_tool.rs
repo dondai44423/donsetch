@@ -2136,6 +2136,31 @@ async fn fetch_single_inner(
                 extraction_wall = Some(v);
                 final_verdict = format!("{v:?}");
             }
+            Err(extract::ExtractError::Pdf(error)) => {
+                use crate::pdf::PdfFailure;
+                let (code, action) = match &error {
+                    PdfFailure::TooLarge(_) => (
+                        "content.oversize",
+                        format!(
+                            "use a smaller PDF or raise fetch.pdf_max_mb (currently {} MiB) in donsetch settings fetch",
+                            crate::config::cfg().fetch.pdf_max_mb
+                        ),
+                    ),
+                    PdfFailure::Encrypted => (
+                        "content.extract",
+                        "choose an unlocked copy of the PDF".into(),
+                    ),
+                    PdfFailure::NotPdf | PdfFailure::Corrupt(_) => (
+                        "content.extract",
+                        "check the PDF link or choose another copy".into(),
+                    ),
+                };
+                return tool_error_structured(
+                    error.to_string(),
+                    "permanent",
+                    Some(json!({"url": url, "code": code, "next_action": action})),
+                );
+            }
             Err(e) => {
                 return tool_error_structured(
                     format!("content extraction failed: {e}"),

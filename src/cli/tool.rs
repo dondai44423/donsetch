@@ -21,6 +21,20 @@ pub const EXIT_PERMANENT: u8 = 1;
 pub const EXIT_TRANSIENT: u8 = 2;
 pub const EXIT_WALLED: u8 = 3;
 
+// Keep the shell's conventional 141 for a closed output pipe without
+// enabling process-wide SIGPIPE for writes to child stdin.
+fn output(args: std::fmt::Arguments<'_>) {
+    use std::io::{self, Write};
+    let mut out = io::stdout().lock();
+    if let Err(e) = out.write_fmt(args).and_then(|_| out.flush()) {
+        if e.kind() == io::ErrorKind::BrokenPipe {
+            std::process::exit(141);
+        }
+        crate::diag!("donsetch: cannot write output: {e}");
+        std::process::exit(EXIT_PERMANENT.into());
+    }
+}
+
 // ── Entry point ──────────────────────────────────────────────
 
 /// Run a tool command (fetch/search/crawl). Returns exit code.
@@ -106,7 +120,7 @@ pub async fn run(cmd: &str, args: &[String]) -> u8 {
         Ok(m) => m,
         Err(e) => match e.kind() {
             ClapErrorKind::DisplayHelp | ClapErrorKind::DisplayVersion => {
-                print!("{e}");
+                output(format_args!("{e}"));
                 return EXIT_OK;
             }
             _ => {
@@ -335,18 +349,18 @@ async fn run_bulk_fetch(
             }
         }
         let envelope = json!({"results": out});
-        println!("{envelope}");
+        output(format_args!("{envelope}\n"));
         worst
     } else {
         let mut worst_exit = EXIT_OK;
         for (i, result) in results.iter().enumerate() {
             if i > 0 {
-                println!();
+                output(format_args!("\n"));
             }
             // Multi-fetch markers: a 12-URL batch of similar pages is
             // unparseable without an explicit per-result boundary.
             if urls.len() > 1 {
-                println!("### [{}] {}", i + 1, urls[i]);
+                output(format_args!("### [{}] {}\n", i + 1, urls[i]));
             }
             match result {
                 Ok(v) => {
@@ -382,7 +396,7 @@ fn render_result(result: &Value, json_mode: bool, quiet: bool, cmd: &str) -> u8 
 
     if json_mode {
         let envelope = render_json_envelope(result, "");
-        println!("{envelope}");
+        output(format_args!("{envelope}\n"));
         return exit;
     }
 
@@ -418,7 +432,7 @@ fn render_result(result: &Value, json_mode: bool, quiet: bool, cmd: &str) -> u8 
         crate::diag!("[{cmd}] error: {msg}");
     } else {
         // Success: content goes to stdout.
-        print!("{content}");
+        output(format_args!("{content}"));
     }
 
     if !quiet && !is_error {
@@ -877,6 +891,7 @@ pub fn print_top_help() {
             "donsetch fetch https://example.com --focus \"api\"",
             "# focused passages",
         ),
+        ("donsetch settings fetch", "# PDF size, page and OCR limits"),
         (
             "donsetch crawl https://docs.python.org/3/ --topic io",
             "# planned digest + handles",

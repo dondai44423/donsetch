@@ -2014,7 +2014,7 @@ pub(crate) fn fieldbook() -> &'static Fieldbook {
             "pdf_max_mb",
             FieldKind::Int,
             "100",
-            "max PDF download size in MB (1..=4096)",
+            "max PDF size for extraction in MiB (1..=4096)",
         ),
         (
             "fetch",

@@ -13,11 +13,11 @@ static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 #[cfg(unix)]
 fn limits() -> std::io::Result<()> {
-    #[cfg(target_os = "macos")]
-    let memory = libc::RLIMIT_DATA;
-    #[cfg(not(target_os = "macos"))]
-    let memory = libc::RLIMIT_AS;
-    for (resource, limit) in [(libc::RLIMIT_CPU, 300), (memory, MEMORY)] {
+    for (name, resource, limit) in [
+        ("CPU", libc::RLIMIT_CPU, 300_u64),
+        #[cfg(not(target_os = "macos"))]
+        ("address space", libc::RLIMIT_AS, MEMORY),
+    ] {
         let mut r = libc::rlimit {
             rlim_cur: 0,
             rlim_max: 0,
@@ -25,14 +25,57 @@ fn limits() -> std::io::Result<()> {
         // SAFETY: pointers reference live rlimit values. Only lower existing limits.
         unsafe {
             if libc::getrlimit(resource, &mut r) != 0 {
-                return Err(std::io::Error::last_os_error());
+                let e = std::io::Error::last_os_error();
+                return Err(std::io::Error::new(
+                    e.kind(),
+                    format!("read {name} limit: {e}"),
+                ));
             }
             r.rlim_cur = r.rlim_cur.min(limit as libc::rlim_t);
             r.rlim_max = r.rlim_cur;
             if libc::setrlimit(resource, &r) != 0 {
-                return Err(std::io::Error::last_os_error());
+                let e = std::io::Error::last_os_error();
+                return Err(std::io::Error::new(
+                    e.kind(),
+                    format!("set {name} limit: {e}"),
+                ));
             }
         }
+    }
+    // Darwin can reject a finite RLIMIT_DATA before the first read (#532).
+    // Watch the worker's peak resident bytes instead, including during native
+    // calls. This thread lives only for the lifetime of this one-shot child.
+    #[cfg(target_os = "macos")]
+    {
+        check_memory()?;
+        std::thread::Builder::new()
+            .name("pdf-memory".into())
+            .spawn(|| {
+                loop {
+                    std::thread::sleep(Duration::from_millis(20));
+                    if let Err(error) = check_memory() {
+                        crate::diag!("PDF worker: {error}");
+                        std::process::exit(1);
+                    }
+                }
+            })?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn check_memory() -> std::io::Result<()> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: getrusage initializes the output on success. Darwin reports
+    // ru_maxrss in bytes, unlike Linux which reports KiB.
+    let peak = unsafe {
+        if libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        usage.assume_init().ru_maxrss
+    };
+    if peak as u64 > MEMORY {
+        return Err(std::io::Error::other("PDF worker memory limit reached"));
     }
     Ok(())
 }
@@ -69,7 +112,7 @@ fn limits() -> std::io::Result<()> {
 pub fn serve() -> Result<(), Box<dyn std::error::Error>> {
     limits()?;
     let mut body = Vec::new();
-    let limit = (crate::config::cfg().fetch.pdf_max_mb as u64) << 20;
+    let limit = super::input_limit();
     std::io::stdin()
         .lock()
         .take(limit + 1)
@@ -78,6 +121,9 @@ pub fn serve() -> Result<(), Box<dyn std::error::Error>> {
         return Err("PDF input too large".into());
     }
     let parsed = super::parse(&body);
+    // Even short parses can cross the limit between watchdog samples.
+    #[cfg(target_os = "macos")]
+    check_memory()?;
     let mut out = std::io::BufWriter::new(std::io::stdout().lock());
     serde_json::to_writer(&mut out, &parsed)?;
     out.flush()?;
@@ -88,6 +134,11 @@ pub(crate) async fn run(
     body: &[u8],
     budget: Duration,
 ) -> Result<Result<ParsedPdf, PdfFailure>, String> {
+    // Reject before spawning: otherwise the child closes stdin at the cap
+    // while the parent is still writing, losing the document error to EPIPE.
+    if body.len() as u64 > super::input_limit() {
+        return Ok(Err(PdfFailure::TooLarge(body.len())));
+    }
     let mut command = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
     command.arg("__pdf-worker");
     let bytes = tokio::time::timeout(budget, exchange(command, body))
@@ -139,6 +190,21 @@ async fn exchange(mut cmd: Command, body: &[u8]) -> Result<Vec<u8>, String> {
         return Err(format!("PDF worker stopped: {status}"));
     }
     Ok(bytes)
+}
+
+// Resource limits affect the whole process. nextest isolates this test
+// from other tests, including on the macOS platform lane.
+#[cfg(all(test, unix))]
+#[test]
+fn pdf_worker_can_install_limits_before_reading_input() {
+    limits().expect("install PDF worker limits");
+    let mut cpu = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: cpu is writable for the entire call.
+    assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_CPU, &mut cpu) }, 0);
+    assert!(cpu.rlim_cur <= 300 && cpu.rlim_max <= 300);
 }
 
 #[cfg(all(test, unix))]

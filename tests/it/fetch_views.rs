@@ -56,13 +56,19 @@ fn site() -> (String, Arc<AtomicUsize>) {
                 let head = String::from_utf8_lossy(&buf[..n]);
                 let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
                 counter.fetch_add(1, Ordering::SeqCst);
-                let body = if path.starts_with("/changelog") {
-                    OTHER
-                } else {
-                    GUIDE
+                let large;
+                let (mime, body) = match path.as_str() {
+                    "/valid.pdf" => ("application/pdf", include_str!("../fixtures/worker.pdf")),
+                    "/broken.pdf" => ("application/pdf", "%PDF-1.4\ntruncated"),
+                    "/large.pdf" => {
+                        large = format!("%PDF-{}", "x".repeat(2 << 20));
+                        ("application/pdf", large.as_str())
+                    }
+                    p if p.starts_with("/changelog") => ("text/html; charset=utf-8", OTHER),
+                    _ => ("text/html; charset=utf-8", GUIDE),
                 };
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = s.write_all(resp.as_bytes());
@@ -175,6 +181,53 @@ fn temp_dir(tag: &str) -> std::path::PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+#[test]
+fn pdf_worker_errors_do_not_become_matches_or_break_the_mcp_session() {
+    let (base, _) = site();
+    let dir = temp_dir("pdf-mcp");
+    let mut s = Session::open(&dir);
+    let (meta, text) = s.fetch(json!({
+        "url": format!("{base}/broken.pdf"), "must_contain": "needle"
+    }));
+    assert_eq!(meta["ok"], false, "{meta}");
+    assert_eq!(meta["code"], "content.extract", "{meta}");
+    assert_eq!(meta["errorKind"], "permanent", "{meta}");
+    assert!(!text.contains("NO MATCH"), "{text}");
+    let (meta, text) = s.fetch(json!({"url": format!("{base}/valid.pdf")}));
+    assert_eq!(meta["pdf"]["pages"], 1, "{meta}");
+    assert_eq!(meta["content_complete"], true, "{meta}");
+    assert!(
+        text.contains("The PDF worker read this sentence."),
+        "{text}"
+    );
+    drop(s);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn pdf_size_limit_preserves_the_rest_of_a_cli_batch() {
+    let (base, _) = site();
+    let dir = temp_dir("pdf-cli");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_donsetch"));
+    hermetic(&mut cmd, &dir);
+    let out = cmd
+        .env("DONSETCH_FETCH__PDF_MAX_MB", "1")
+        .args([
+            "fetch",
+            "--json",
+            &format!("{base}/large.pdf"),
+            &format!("{base}/valid.pdf"),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let rows = &value["results"];
+    assert_eq!(rows[0]["meta"]["code"], "content.oversize", "{value}");
+    assert_eq!(rows[1]["meta"]["pdf"]["pages"], 1, "{value}");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

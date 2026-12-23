@@ -11,12 +11,9 @@
 //! `[lints.clippy] print_stderr = "deny"` keeps a raw stderr print
 //! macro from coming back (§ the `Cargo.toml` entry).
 //!
-//! One case stays fatal by design: a CLI command other than `mcp`
-//! restores SIGPIPE's default disposition (`main.rs`), so a pipeline
-//! that closes the pipe kills the process with exit 141, the way
-//! `rg` and `curl` do. That is the shell convention, not a panic,
-//! and `diag!` cannot reach it: the kernel delivers the signal
-//! during the write, before any error is returned.
+//! Management commands use the default Unix SIGPIPE disposition.
+//! Tool commands handle closed stdout explicitly so a failed write to a
+//! child process cannot terminate an entire batch.
 
 /// Write a diagnostic line to stderr, dropping a failed write.
 ///

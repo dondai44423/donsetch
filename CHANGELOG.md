@@ -1,5 +1,18 @@
 # Changelog
 
+## [5.8.0] - 2026-12-23
+
+### Fixed
+
+- PDF reads work again on macOS. The worker monitors peak resident memory without setting the data limit that stopped it at startup (#532).
+- An oversized PDF returns `content.oversize` for that URL. Other files in the batch still return their results. A child process closing its input early no longer kills a Unix tool command.
+- Encrypted, corrupt and mislabeled PDFs return `content.extract`. Pages that fail to load and scans left unread by OCR mark the result partial, so missing phrases stay unverified.
+
+### Releases
+
+- Each of the five release binaries must extract a known sentence from a PDF before packaging.
+- Updated Rust and Go dependencies. If npm rejects automatic publishing, maintainers can publish the signed package from the same build.
+
 ## [5.7.17] - 2026-12-22
 
 ### Security

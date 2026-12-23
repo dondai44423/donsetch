@@ -1089,6 +1089,52 @@ fn extract_pdf(bytes: &[u8]) -> crate::extract::Extracted {
 
 const SCANNED_NOTE: &str = "*[pdf: scanned/image-only PDF (1 pages): no text layer could be recovered; the pages could not be extracted]*";
 
+#[test]
+fn pdf_ocr_limit_counts_recovered_pages_only() {
+    // nextest isolates the configuration. Use a deterministic recognizer.
+    unsafe { std::env::set_var("DONSETCH_FETCH__OCR_MAX_PAGES", "1") };
+    let _guard = OcrSeamGuard;
+    crate::pdf::ocr::test_ocr::fake(|_| {
+        vec![crate::pdf::ocr::OcrLine {
+            x0: 72.0,
+            y0: 300.0,
+            x1: 380.0,
+            y1: 328.0,
+            text: "Recovered invoice text".into(),
+            confidence: 0.9,
+        }]
+    });
+    let out = extract_pdf(&pua_text_pages_pdf(2));
+    let partial = out.partial.expect("OCR skipped the second page");
+    assert_eq!((partial.items_found, partial.items_total), (1, Some(2)));
+    assert!(out.markdown.contains("Recovered invoice text"));
+}
+
+#[test]
+fn pdf_unread_scan_cannot_prove_a_phrase_is_absent() {
+    use crate::extract::view::{self, Term, Verdict, View};
+    // nextest runs each test with its own process-wide configuration.
+    unsafe { std::env::set_var("DONSETCH_FETCH__OCR", "false") };
+    let out = extract_pdf(&scan_pdf(None));
+    let partial = out.partial.expect("an unread scan is partial");
+    assert_eq!((partial.items_found, partial.items_total), (0, Some(1)));
+    let probe = View {
+        focus: None,
+        section: None,
+        toc: false,
+        must_contain: vec![Term::parse("invoice").unwrap()],
+        offset: 0,
+        max_chars: 16000,
+    };
+    let result = view::render(&out.markdown, &probe, Some(&partial.reason));
+    assert_eq!(result.verdict, Some(Verdict::Unverified));
+    assert!(
+        extract_pdf(include_bytes!("../../tests/fixtures/worker.pdf"))
+            .partial
+            .is_none()
+    );
+}
+
 // A document that yields no blocks and has no /Title gets the empty
 // marker; the engine notes that say why stay above it.
 // Sets DONSHEET_OCR before the config loads: depends on nextest's
