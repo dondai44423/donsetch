@@ -89,21 +89,6 @@ OUT=$(./"$BIN" --version 2>&1 || true)
 [ -n "$OUT" ] || fail "binary produced no output"
 echo "$OUT" | grep -q "$VERSION" || fail "binary does not report version $VERSION: $OUT"
 
-# Library tests alone miss failures in OS limits and the packaged child
-# entry point (#532). Exercise real PDFium offline on every release target.
-./"$BIN" __pdf-worker < "$root/tests/fixtures/worker.pdf" > "$gate_state/pdf.json" \
-    || fail "PDF worker exited before returning a result"
-python3 -c '
-import json, sys
-doc = json.load(sys.stdin.buffer).get("Ok", {})
-if doc.get("page_count") != 1 or not any(
-    "The PDF worker read this sentence." in block.get("Para", {}).get("md", "")
-    for block in doc.get("blocks", [])
-):
-    sys.exit("gates FAIL: PDF worker did not extract the fixture text")
-' < "$gate_state/pdf.json"
-echo "gates: PDF worker extracted one page"
-
 # Doctor PROBES the ONNX runtime payload (and bundled Bladebro in CI).
 DOCTOR_RC=0
 DOCTOR=$(./"$BIN" doctor 2>&1) || DOCTOR_RC=$?

@@ -58,7 +58,7 @@ Contributor pull requests need [code owner](.github/CODEOWNERS) approval after t
 | npm or Hermes changes alone | Installer and plugin tests without a Rust build |
 | Other code push or PR | `lint` (fmt, cargo-deny, static budget, clippy with and without `ocr,http`) + Linux x86_64 test suite |
 | Platform-touching push or PR (`mcp`, `profile`, `pdf`, `browser`, `cli`, `paths`, `onnx`, `crates/fetch/`, `build.rs`, `Cargo.*`, `npm/`, `.github/`) | Above + macOS arm64 and Windows x86_64 platform suites |
-| Release commit or nightly | All three OS suites + all five release binaries checked by `scripts/gates.sh`, including a real PDF worker text extraction |
+| Release commit or nightly | All three OS suites + all five release binaries checked by `scripts/gates.sh` and `python3 scripts/check_pdf.py target/dist-thin` before packaging |
 
 Newer `master` pushes cancel unfinished non-release runs. Trigger platform/binary checks manually on a branch with `gh workflow run ci.yml --ref <branch> -f platforms=true -f build=true`. The shared cache prioritizes lint, tests and four release builds. Nightly heavy tests read the Linux x64 release cache. Linux ARM64 builds cold. Restores require matching vendored sources and compiler. Binary builds can also reuse the fetch library when its full source tree and dependencies match. The product always rebuilds with the current commit.
 
