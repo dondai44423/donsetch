@@ -69,6 +69,7 @@ const MAX_COPY_DEPTH: usize = 32;
 
 /// When a lane last answered, in unix seconds (see [`Pool::last_run`]).
 const STAMP: &str = ".donsetch-last-run";
+const PROXY_STAMP: &str = ".donsetch-proxy";
 /// The last URL the lane's warm tab navigated to (so repeat live reads of the
 /// exact same URL reset via `about:blank`, while distinct URLs skip it).
 const LAST_URL: &str = ".donsetch-last-url";
@@ -78,6 +79,126 @@ const LAST_URL: &str = ".donsetch-last-url";
 const LANE_LOCK: &str = ".donsetch-lane.lock";
 /// Poll interval while waiting for another process to release a lane lock.
 const CROSS_PROC_POLL: Duration = Duration::from_millis(50);
+
+// Bladebro 4.9.1 groups single/double quotes even mid-word. Backslashes
+// are literal (including in Windows paths). Validate the decoded switches
+// but pass the original spelling through, without a shell or re-escaping.
+fn chrome_flags(raw: &str) -> Result<String, String> {
+    use crate::browser::egress::FLAGS;
+    let mut supplied = [false; FLAGS.len()];
+    let mut quote = None;
+    let mut word = String::new();
+    let mut started = false;
+    for c in raw.chars().chain([' ']) {
+        match quote {
+            Some(q) if q == c => quote = None,
+            Some(_) => word.push(c),
+            None if matches!(c, '\'' | '"') => {
+                quote = Some(c);
+                started = true;
+            }
+            None if c.is_whitespace() => {
+                if started {
+                    if let Some(index) = FLAGS.iter().position(|&flag| flag == word) {
+                        supplied[index] = true;
+                    } else {
+                        check_switch(&word)?;
+                    }
+                    word.clear();
+                    started = false;
+                }
+            }
+            None => {
+                word.push(c);
+                started = true;
+            }
+        }
+    }
+    if quote.is_some() {
+        return Err("BLADE_CHROME_FLAGS has an unterminated quote".into());
+    }
+    let mut flags = raw.trim().to_owned();
+    for (flag, present) in FLAGS.iter().zip(supplied) {
+        if present {
+            continue;
+        }
+        if !flags.is_empty() {
+            flags.push(' ');
+        }
+        flags.push('\'');
+        flags.push_str(flag);
+        flags.push('\'');
+    }
+    Ok(flags)
+}
+
+// A switch terminator can turn our network flags into positional arguments.
+// A competing proxy, profile or debugging endpoint can redirect the lane.
+// Never include caller input (possibly credentials) in an error.
+fn check_switch(word: &str) -> Result<(), String> {
+    let name = word.split('=').next().unwrap_or_default();
+    let Some(key) = name.strip_prefix("--").filter(|key| {
+        key.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    }) else {
+        return Err(
+            "BLADE_CHROME_FLAGS expects --flag or --flag=value, without URLs or a bare --".into(),
+        );
+    };
+    let key = key.to_ascii_lowercase();
+    if key.starts_with("proxy-")
+        || key.starts_with("remote-debugging-")
+        || matches!(
+            key.as_str(),
+            "no-proxy-server"
+                | "host-rules"
+                | "enable-quic"
+                | "enable-background-networking"
+                | "enable-dns-prefetch"
+                | "user-data-dir"
+                | "profile-directory"
+                | "disk-cache-dir"
+                | "incognito"
+                | "guest"
+                | "load-extension"
+                | "disable-extensions-except"
+                | "remote-allow-origins"
+                | "lang"
+                | "accept-lang"
+        )
+        || crate::browser::egress::FLAGS.iter().any(|flag| {
+            flag.split('=')
+                .next()
+                .is_some_and(|s| s.eq_ignore_ascii_case(name))
+        })
+    {
+        return Err("BLADE_CHROME_FLAGS conflicts with a network, profile, debugging or language setting managed by DonSeTch".into());
+    }
+    Ok(())
+}
+
+/// Keep even stop and version probes out of the caller's personal lane.
+fn lane_command(binary: &Path, home: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new(binary);
+    cmd.env("BLADE_HOME", home)
+        .env("BLADE_NO_UPDATE_CHECK", "1")
+        .env("BLADE_PLAIN", "1");
+    for key in [
+        "BLADE_FRESH",
+        "BLADE_PROFILE_DIR",
+        "BLADE_LANE",
+        "BLADE_INCOGNITO",
+        "BLADE_PROXY",
+        "BLADE_CHROME_FLAGS",
+        "BLADE_LOCALE",
+        "BLADE_TZ",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd
+}
 
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
@@ -98,6 +219,7 @@ pub(crate) struct LaneConfig {
 /// A pool of lanes, each an owned browser nobody else drives.
 pub(crate) struct Pool {
     cfg: LaneConfig,
+    flags: Result<String, String>,
     boundary: tokio::sync::OnceCell<crate::browser::egress::Boundary>,
     /// Lane ids not currently leased; guarded by `sem`'s capacity, so a permit
     /// always has an id waiting.
@@ -116,6 +238,35 @@ pub(crate) struct Lease<'a> {
     id: usize,
     _permit: tokio::sync::OwnedSemaphorePermit,
     _file_lock: Option<std::fs::File>,
+    _maintenance: std::fs::File,
+}
+
+// This file lives beside the browser cache so deleting the cache never
+// unlinks a live lock. Renders share it. Stop and reset require sole use.
+fn maintenance_lock(root: &Path, exclusive: bool) -> Result<std::fs::File, String> {
+    let path = root.with_extension("maintenance.lock");
+    if let Some(parent) = path.parent() {
+        create_private_dir(parent)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .map_err(|e| format!("cannot open browser maintenance lock: {e}"))?;
+    let lock = if exclusive {
+        file.try_lock()
+    } else {
+        file.try_lock_shared()
+    };
+    match lock {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            Err("browser busy, retry after the current operation finishes".into())
+        }
+        Err(std::fs::TryLockError::Error(e)) => Err(format!("cannot lock browser cache: {e}")),
+    }
 }
 
 /// Try to acquire an exclusive, non-blocking OS file lock for `lane{id}`.
@@ -158,8 +309,13 @@ fn lane_locked_elsewhere(root: &Path, id: usize) -> bool {
 impl Pool {
     pub(crate) fn new(cfg: LaneConfig) -> Self {
         let lanes = cfg.lanes.clamp(1, 4);
+        let flags = std::env::var_os("BLADE_CHROME_FLAGS").unwrap_or_default();
         Self {
             cfg,
+            flags: flags
+                .to_str()
+                .ok_or_else(|| "BLADE_CHROME_FLAGS must be valid Unicode".to_string())
+                .and_then(chrome_flags),
             boundary: tokio::sync::OnceCell::new(),
             free: Mutex::new((0..lanes).rev().collect()),
             last_urls: Mutex::new(vec![None; lanes]),
@@ -249,13 +405,14 @@ impl Pool {
                 return Err("caller deadline exhausted waiting for a free browser lane".into());
             }
         };
+        let maintenance = maintenance_lock(&self.cfg.root, false)?;
         loop {
             let picked = {
                 let mut free = self
                     .free
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let mut chosen: Option<(usize, Option<std::fs::File>)> = None;
+                let mut chosen = None;
                 // Walk from the back (prefers lane0 when uncontended, matching
                 // the previous pop order) and skip any lane locked by another
                 // process so cross-process callers automatically fan across lanes.
@@ -264,23 +421,14 @@ impl Pool {
                     match try_lock_lane(&self.cfg.root, id) {
                         Ok(Some(file)) => {
                             free.remove(idx);
-                            chosen = Some((id, Some(file)));
+                            chosen = Some((id, file));
                             break;
                         }
                         Ok(None) => {
                             btrace!("lease: lane{id} held by another process, skipping");
                             continue;
                         }
-                        // If the lock file cannot be created (e.g. read-only test
-                        // root), fall back to in-process exclusion for this slot.
-                        Err(error) => {
-                            btrace!(
-                                "lease: lane{id} lock file failed ({error}), using in-process exclusion only"
-                            );
-                            free.remove(idx);
-                            chosen = Some((id, None));
-                            break;
-                        }
+                        Err(error) => return Err(format!("cannot lock browser lane{id}: {error}")),
                     }
                 }
                 chosen
@@ -291,7 +439,8 @@ impl Pool {
                     pool: self,
                     id,
                     _permit: permit,
-                    _file_lock: file_lock,
+                    _file_lock: Some(file_lock),
+                    _maintenance: maintenance,
                 });
             }
             let now = tokio::time::Instant::now();
@@ -328,10 +477,8 @@ impl Pool {
 
     /// The binary's own report of what it is, for `doctor` and `[meta]`.
     pub(crate) fn probe_version(&self) -> Option<String> {
-        let out = std::process::Command::new(&self.cfg.binary)
+        let out = lane_command(&self.cfg.binary, &self.cfg.root.join("lane0"))
             .arg("-v")
-            .env("BLADE_NO_UPDATE_CHECK", "1")
-            .env("BLADE_PLAIN", "1")
             .stdin(std::process::Stdio::null())
             .output()
             .ok()?;
@@ -368,35 +515,20 @@ impl Pool {
             .boundary
             .get_or_try_init(crate::browser::egress::Boundary::start)
             .await?;
-        let flags = crate::browser::egress::FLAGS
-            .iter()
-            .map(|flag| format!("'{flag}'"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let mut command = tokio::process::Command::new(&self.cfg.binary);
+        let flags = self.flags.as_ref().map_err(Clone::clone)?;
+        let mut command = tokio::process::Command::from(lane_command(&self.cfg.binary, &home));
         command
             .args(args)
-            .env("BLADE_HOME", &home)
             // The lane's settings are fixed at daemon start, so they are set
             // here, once, and never contradicted later: a command whose
             // settings differ from its daemon's is refused.
             .env("BLADE_NO_COMPRESS", "1")
             .env("BLADE_NO_ACTIVATE", "1")
-            .env("BLADE_PLAIN", "1")
             .env("BLADE_AUDIO", "0")
-            .env("BLADE_NO_UPDATE_CHECK", "1")
             .env("BLADE_IDLE_TIMEOUT", self.cfg.idle_secs.to_string())
             .env("BLADE_CMD_TIMEOUT", timeout.as_secs().max(5).to_string())
-            // A host that hands these to donsetch must not reshape a lane: the
-            // lane's root, lane, profile, proxy and freshness are donsetch's to choose.
-            .env_remove("BLADE_FRESH")
-            .env_remove("BLADE_PROFILE_DIR")
-            .env_remove("BLADE_LANE")
-            .env_remove("BLADE_INCOGNITO")
             .env("BLADE_PROXY", &proxy.server)
-            .env("BLADE_CHROME_FLAGS", flags)
-            .env_remove("BLADE_LOCALE")
-            .env_remove("BLADE_TZ");
+            .env("BLADE_CHROME_FLAGS", flags);
         // Apply explicit per-call `lang` or `[persona] locale` / `[persona] timezone`
         // when configured so Bladebro keeps Accept-Language, Emulation locale, and navigator aligned.
         let persona = &crate::config::cfg().persona;
@@ -516,60 +648,38 @@ impl Pool {
     /// A daemon can outlive the CLI that launched it. Never entrust it
     /// with a URL until it has reached this process's proxy under the lane lock.
     pub(crate) async fn guard(&self, lease: &Lease<'_>, budget: Duration) -> Result<(), String> {
+        self.flags.as_ref().map_err(Clone::clone)?;
         let proxy = self
             .boundary
             .get_or_try_init(crate::browser::egress::Boundary::start)
             .await?;
-        let stamp = lease.home().join(".donsetch-proxy");
+        // Bladebro fixes its locale at daemon start. Even clearing an explicit
+        // language must restart it, or the previous caller's locale survives.
+        let stamp = lease.home().join(PROXY_STAMP);
+        let expected = format!(
+            "{}:{}",
+            proxy.generation,
+            crate::fetch::layer::active_locale().unwrap_or_default()
+        );
         if tokio::fs::read_to_string(&stamp)
             .await
-            .is_ok_and(|s| s == proxy.generation)
+            .is_ok_and(|s| s == expected)
         {
             return Ok(());
         }
-        self.stop(lease.id()).await;
+        self.set_last_url(lease.id(), None);
+        stop(&self.cfg.binary, &lease.home(), lease.id()).await?;
         let proof = proxy.probe();
         self.run(lease, &["nav", &proof.url(), "--json"], budget)
             .await?;
         proof.verify()?;
-        tokio::fs::write(stamp, &proxy.generation)
+        tokio::fs::write(stamp, expected)
             .await
             .map_err(|e| e.to_string())
     }
 
     pub(crate) async fn ping(&self, lease: &Lease<'_>, budget: Duration) -> Result<String, String> {
         self.text(lease, &["state", "tabs"], budget).await
-    }
-
-    pub(crate) async fn stop(&self, id: usize) {
-        btrace!("stop: bladebro stop in lane{id}");
-        self.set_last_url(id, None);
-        let home = self.cfg.root.join(format!("lane{id}"));
-        if !home.is_dir() {
-            return;
-        }
-        let mut cmd = tokio::process::Command::new(&self.cfg.binary);
-        cmd.arg("stop")
-            .env("BLADE_HOME", &home)
-            .env("BLADE_NO_UPDATE_CHECK", "1")
-            .env("BLADE_PLAIN", "1")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true);
-        let _ = tokio::time::timeout(Duration::from_secs(10), cmd.status()).await;
-        let _ = tokio::fs::remove_file(home.join(STAMP)).await;
-    }
-
-    /// Every lane: stop its browser, and (with `wipe`) delete its data root.
-    pub(crate) async fn shutdown(&self, wipe: bool) {
-        for id in 0..self.lanes() {
-            self.stop(id).await;
-            if wipe {
-                let home = self.cfg.root.join(format!("lane{id}"));
-                let _ = tokio::fs::remove_dir_all(&home).await;
-            }
-        }
     }
 
     /// A lane's data root exists, is private, and starts from the seasoned
@@ -596,6 +706,69 @@ impl Pool {
             .await
             .map_err(|error| format!("seeding the lane profile failed: {error}"))?
     }
+}
+
+async fn stop(binary: &Path, home: &Path, id: usize) -> Result<(), String> {
+    btrace!("stop: bladebro stop in lane{id}");
+    match tokio::fs::remove_file(home.join(PROXY_STAMP)).await {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!(
+                "cannot invalidate browser lane{id} proxy check: {e}"
+            ));
+        }
+        _ => {}
+    }
+    let mut cmd = tokio::process::Command::from(lane_command(binary, home));
+    cmd.arg("stop")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let status = tokio::time::timeout(Duration::from_secs(10), cmd.status())
+        .await
+        .map_err(|_| format!("bladebro stop timed out in lane{id}"))?
+        .map_err(|e| format!("cannot stop bladebro in lane{id}: {e}"))?;
+    if !status.success() {
+        return Err(format!("bladebro stop failed in lane{id} ({status})"));
+    }
+    for name in [STAMP, LAST_URL] {
+        let _ = tokio::fs::remove_file(home.join(name)).await;
+    }
+    Ok(())
+}
+
+/// Stop all existing lanes, including those above a lowered pool size.
+/// A failed stop must leave every profile intact.
+pub(super) async fn shutdown(
+    root: &Path,
+    binary: Option<&Path>,
+    wipe: bool,
+) -> Result<usize, String> {
+    if !root.try_exists().map_err(|e| e.to_string())? {
+        return Ok(0);
+    }
+    let _maintenance = maintenance_lock(root, true)?;
+    let mut stopped = 0;
+    for id in 0..4 {
+        let home = root.join(format!("lane{id}"));
+        if !home.try_exists().map_err(|e| e.to_string())? {
+            continue;
+        }
+        // Older clients only hold the per-lane lock.
+        let _lock = try_lock_lane(root, id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("browser lane{id} is busy"))?;
+        let binary = binary
+            .ok_or("cannot stop browser lanes without Bladebro. Run donsetch browser install")?;
+        stop(binary, &home, id).await?;
+        stopped += 1;
+    }
+    if wipe {
+        tokio::fs::remove_dir_all(root)
+            .await
+            .map_err(|e| format!("cannot clear browser data: {e}"))?;
+    }
+    Ok(stopped)
 }
 
 impl Drop for Lease<'_> {
@@ -728,6 +901,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn inherited_chrome_flags_keep_bladebro_quoting_and_network_guards() {
+        let defaults = chrome_flags(" \t").unwrap();
+        assert!(!defaults.contains("--no-sandbox"));
+        assert_eq!(chrome_flags(&defaults).unwrap(), defaults);
+        for flag in crate::browser::egress::FLAGS {
+            assert_eq!(defaults.matches(&format!("'{flag}'")).count(), 1);
+        }
+        let host = r#"--no-sandbox '--use-mock-keychain' --password-store=basic --user-agent="A B" --log-file='C:\My Logs\log'"#;
+        assert_eq!(chrome_flags(host).unwrap(), format!("{host} {defaults}"));
+    }
+
+    #[test]
+    fn chrome_flags_cannot_replace_the_lane_or_hide_its_guards() {
+        for bad in [
+            "--",
+            "''",
+            "https://secret.test",
+            "-no-proxy-server",
+            "/proxy-server=secret",
+            "--user-agent='secret",
+            "--proxy-'server'=secret",
+            "--NO-PROXY-SERVER",
+            "--proxy-bypass-list=*",
+            "--host-resolver-rules=secret",
+            "--enable-quic",
+            "--remote-debugging-pipe",
+            "--user-data-dir=secret",
+            "--profile-directory=secret",
+            "--load-extension=secret",
+            "--lang=secret",
+            "--incognito",
+        ] {
+            let error = chrome_flags(&format!("--disable-gpu {bad}")).unwrap_err();
+            assert!(error.contains("BLADE_CHROME_FLAGS") && !error.contains("secret"));
+        }
+    }
+
+    #[test]
     fn a_seeded_copy_skips_caches_and_session_data() {
         let root = std::env::temp_dir().join(format!("dst-lane-copy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -774,6 +985,52 @@ mod tests {
             "login vault must never be seeded into donsetch lanes"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reset_preserves_profiles_when_busy_or_stop_fails() {
+        let temp = std::env::temp_dir().join(format!("dst-reset-{}", std::process::id()));
+        let root = temp.join("browser");
+        let home = root.join("lane3");
+        std::fs::create_dir_all(&home).unwrap();
+        let marker = home.join("profile-data");
+        std::fs::write(&marker, "preserve").unwrap();
+        let pool = Pool::new(LaneConfig {
+            binary: temp.join("missing"),
+            root: root.clone(),
+            lanes: 1,
+            idle_secs: 1,
+            seed: SeedMode::Fresh,
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let lease = pool.lease().await;
+            let error = shutdown(&root, Some(pool.binary()), true)
+                .await
+                .unwrap_err();
+            assert!(error.contains("busy"), "{error}");
+            assert!(marker.exists());
+            drop(lease);
+            let error = shutdown(&root, Some(pool.binary()), true)
+                .await
+                .unwrap_err();
+            assert!(error.contains("cannot stop"), "{error}");
+            assert!(marker.exists());
+            #[cfg(unix)]
+            {
+                assert_eq!(
+                    shutdown(&root, Some(Path::new("/usr/bin/true")), true)
+                        .await
+                        .unwrap(),
+                    2
+                );
+                assert!(!root.exists());
+            }
+        });
+        std::fs::remove_dir_all(temp).unwrap();
     }
 
     #[test]

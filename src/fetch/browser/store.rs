@@ -53,20 +53,20 @@ pub fn canonical_url(url: &str) -> &str {
     url.split('#').next().unwrap_or(url)
 }
 
-/// Stable 64-bit URL key (also used by per-host TTL learning to match same-URL
-/// repeat renders without keeping raw URL strings in `GhostState`).
+/// Stable URL and locale key shared by snapshots and per-host TTL learning.
+/// The separator also invalidates old entries of unknown language.
 pub fn url_hash(url: &str) -> u64 {
     let url = canonical_url(url);
+    let locale = crate::fetch::layer::active_locale().unwrap_or_default();
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in url.as_bytes() {
-        hash ^= u64::from(*byte);
+    for byte in url.bytes().chain([0]).chain(locale.bytes()) {
+        hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x100_0000_01b3);
     }
     hash.max(1)
 }
 
-/// A stable file name for a URL: FNV-1a over the whole canonical string, plus
-/// its length, so two URLs that differ only past a collision cannot share a slot.
+/// The stored URL and locale are also checked on read in case of a collision.
 fn name(url: &str) -> String {
     let url = canonical_url(url);
     format!("{:016x}-{:x}.json", url_hash(url), url.len())
@@ -79,12 +79,23 @@ pub fn previous_observation(url: &str) -> Option<(u64, u64)> {
     let canon = canonical_url(url);
     let raw = std::fs::read(root().join(name(canon))).ok()?;
     let value: serde_json::Value = serde_json::from_slice(&raw).ok()?;
-    if value.get("url").and_then(serde_json::Value::as_str) != Some(canon) {
+    if !matches_snapshot(&value, canon) {
         return None;
     }
     let at = value.get("at").and_then(serde_json::Value::as_u64)?;
     let text_hash = value.get("text_hash").and_then(serde_json::Value::as_u64)?;
     (at > 0 && text_hash != 0).then_some((at, text_hash))
+}
+
+fn matches_snapshot(value: &serde_json::Value, url: &str) -> bool {
+    value["schema"] == 3
+        && value["url"] == url
+        && value
+            .get("locale")
+            .is_some_and(|stored| match crate::fetch::layer::active_locale() {
+                Some(locale) => stored.as_str() == Some(locale.as_str()),
+                None => stored.is_null(),
+            })
 }
 
 /// The stored render of `url`, when it is still inside `ttl_secs`.
@@ -96,7 +107,8 @@ pub fn fresh(url: &str, ttl_secs: u64) -> Option<Cached> {
     let path = root().join(name(canon));
     let raw = std::fs::read(&path).ok()?;
     let value: serde_json::Value = serde_json::from_slice(&raw).ok()?;
-    if value.get("url").and_then(serde_json::Value::as_str) != Some(canon) {
+    if !matches_snapshot(&value, canon) {
+        let _ = std::fs::remove_file(&path);
         return None;
     }
     let at = value.get("at").and_then(serde_json::Value::as_u64)?;
@@ -184,7 +196,8 @@ pub fn put_verified(
         return;
     }
     let body = serde_json::json!({
-        "schema": 2,
+        "schema": 3,
+        "locale": crate::fetch::layer::active_locale(),
         "url": canon,
         "final_url": landed,
         "verified_redirect": verified_redirect,
@@ -407,6 +420,27 @@ mod tests {
         // or writes the cache root while this one runs.
         unsafe { std::env::set_var("DONSETCH_CACHE_DIR", &dir) };
         (Sandbox(dir), guard)
+    }
+
+    #[test]
+    fn render_snapshots_and_freshness_observations_are_per_locale() {
+        let (_sandbox, _guard) = sandbox("locale");
+        let url = "https://a.test/news";
+        let lang = &crate::fetch::layer::CALLER_LANG;
+        put(url, None, "default", Some(1), 900);
+        lang.sync_scope(Some("fr-FR".into()), || {
+            assert!(fresh(url, 900).is_none());
+            assert!(previous_observation(url).is_none());
+            put(url, None, "bonjour", Some(2), 900);
+        });
+        lang.sync_scope(Some("de-DE".into()), || assert!(fresh(url, 900).is_none()));
+        assert_eq!(fresh(url, 900).unwrap().html, "default");
+        assert_eq!(previous_observation(url).unwrap().1, 1);
+        lang.sync_scope(Some("fr-FR".into()), || {
+            assert_eq!(fresh(url, 900).unwrap().html, "bonjour");
+            assert_eq!(previous_observation(url).unwrap().1, 2);
+        });
+        assert_eq!(clear_host("a.test"), 2);
     }
 
     #[test]

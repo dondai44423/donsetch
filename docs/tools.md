@@ -35,7 +35,7 @@ Returns clean Markdown (or a requested slice) across HTML, PDFs, feeds, JSON, pl
 | `transcript` | `--transcript` / `--transcript=<lang>` | YouTube videos: fetch and append timestamped transcript (`true` for default/English, or BCP-47 code like `es`); off by default to save tokens, searchable by `focus`, `must_contain`, and `section` |
 | `tier2` | `--tier2` | Per-call browser render control: `auto` (default, escalate only on wall/shell), `force` (render directly in the owned browser), or `off` (stay strictly local HTTP/V8) |
 | `replay_contract` | `--replay-contract` | Saved API request that may be replayed instead of loading the page: `auto` (default), or `off` (load the page; use when a result with `transport: "replay"` looks wrong or incomplete). See "Replayed answers" below |
-| `lang` | `--lang` | Explicit BCP-47 locale (e.g. `en-US`, `de-DE`) for `Accept-Language` and Tier-2 browser locale emulation (overrides `[persona] locale` for this call) |
+| `lang` | `--lang` | BCP-47 locale (e.g. `en-US`, `de-DE`) for `Accept-Language` and browser emulation. Overrides `[persona] locale` for this call. A change of locale restarts the lane. Rendered snapshots are separate for each locale. |
 | `deadline_ms` | `--deadline-ms` | Hard call budget: 500–600,000 ms (per URL in batches) |
 
 - **Robots policy:** `web_fetch` is direct single-URL retrieval and does not fetch or enforce `robots.txt` (unlike `web_crawl`, which enforces `robots.txt` by default via `respect_robots: true`); configure `[rules.url]` for operator-level URL allow/deny policy.

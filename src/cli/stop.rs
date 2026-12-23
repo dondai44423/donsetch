@@ -18,19 +18,25 @@ pub fn help() {
     println!(
         "  {}",
         crate::cli::dim(
-            "Terminates orphaned screenshot browser instances and sweeps stale profile locks\n  and dead-PID temporary directories. Safe to run at any time."
+            "Stops idle browser lanes, cleans up orphaned screenshot browsers and sweeps\n  stale locks and temporary directories. Retry after any active browser read finishes."
         )
     );
     println!();
     crate::cli::print_nav(&[("donsetch status", "check runtime")]);
 }
 
-pub fn run(args: &[String]) {
+pub async fn run(args: &[String]) {
     crate::cli::args::Spec::new("stop", "donsetch stop", &[]).reject(&args[2..]);
 
     // Tier 2 owns browsers too: a lane's daemon outlives an exited donsetch, so
     // stopping means asking every lane to shut down, not just sweeping orphans.
-    let lanes = crate::fetch::browser::stop_lanes_blocking();
+    let lanes = match crate::fetch::browser::stop_all().await {
+        Ok(count) => count,
+        Err(error) => {
+            crate::diag!("[browse] {error}");
+            std::process::exit(1);
+        }
+    };
     if lanes > 0 {
         crate::diag!("[browse] stopped {lanes} tier-2 lane(s)");
     }

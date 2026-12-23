@@ -552,6 +552,50 @@ fn issue_477_search_failure_receipt_reports_byok_census_on_cli() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn browser_start_preserves_host_flags_and_owns_the_lane() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new("browser-flags");
+    let stub = sb.root.join("bladebro");
+    // Stop at the proxy probe, before any request reaches the network.
+    std::fs::write(
+        &stub,
+        r#"#!/bin/sh
+printf '%s|%s|%s|%s\n' "$1" "$BLADE_LANE" "$BLADE_PROFILE_DIR" "$BLADE_CHROME_FLAGS" >> "$LOG"
+exit 0
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let log = sb.root.join("received");
+    let flags =
+        r#"--no-sandbox --use-mock-keychain --password-store=basic --user-agent="Test Agent""#;
+    let out = sb
+        .cmd(&[])
+        .env("DONSETCH_BROWSER__BLADEBRO_PATH", stub)
+        .env("BLADE_CHROME_FLAGS", flags)
+        .env("BLADE_LANE", "real")
+        .env("BLADE_PROFILE_DIR", sb.root.join("personal"))
+        .env("LOG", &log)
+        .args(["browser", "warm"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "the stub never proves proxy use");
+    let received = std::fs::read_to_string(log).unwrap();
+    assert!(received.lines().any(|s| s == "stop|||"), "{received}");
+    let nav = received
+        .lines()
+        .find_map(|s| s.strip_prefix("nav|||"))
+        .unwrap();
+    assert!(nav.starts_with(flags), "{nav}");
+    assert!(nav.contains("'--proxy-bypass-list=<-loopback>'"), "{nav}");
+    assert!(
+        nav.contains("'--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'"),
+        "{nav}"
+    );
+}
+
 #[test]
 fn browser_harvest_cli_toggles_and_documents_tradeoff() {
     let sb = Sandbox::new("browser-harvest-cli");

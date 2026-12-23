@@ -239,7 +239,7 @@ const FETCH_PARAMS: &[ParamSpec] = &[
         kind: ParamKind::Enum(&["auto", "force", "off"]),
         cli: CliKind::Flag,
         required: false,
-        help: "Per-call browser render tier control: auto (default, escalate only when tier 1 hits a wall or unhydrated shell), force (render directly in the owned browser, skipping tier 1), or off (stay strictly local HTTP/V8 with zero browser cost).",
+        help: "Browser rendering: auto (default, on a wall or empty shell), force (skip the local reader), or off (local only). See donsetch browser --help for BLADE_CHROME_FLAGS.",
         mcp_help: Some("Browser render: auto (wall/shell), force, or off (local only)."),
     },
     ParamSpec {

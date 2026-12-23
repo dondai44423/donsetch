@@ -154,10 +154,17 @@ pub fn help() {
         "  reset [host]        stop lanes and clear browser data, learned ledger, and harvested\n",
         "                      cookies/contracts (or pass a host to reset only that host;\n",
         "                      prompts safely on a TTY when cookies would be deleted)\n",
+        "                      If a lane is busy, retry a full reset after the read ends.\n",
         "                        --keep-cookies   keep harvested/session cookies in v5/state.json\n",
         "                        --contracts      clear only mined replay contracts (keeps cookies, renders & warm lanes)\n",
         "                        --yes, -y        skip interactive confirmation prompt (for scripts/automation)\n",
         "                        --interactive,-i open the interactive Browser Settings TUI\n\n",
+        "ENVIRONMENT\n",
+        "  BLADE_CHROME_FLAGS  Extra Chrome switches for browser reads. Use --flag or\n",
+        "                      --flag=value and quote values with spaces. DonSeTch owns\n",
+        "                      the network, profile, debugging and locale settings.\n",
+        "                      Restart MCP after changes. Check with donsetch browser warm\n",
+        "                      or donsetch settings browser.\n\n",
         "EXAMPLES\n",
         "  donsetch browser manage                               # interactive Browser TUI (lanes, hosts, resets)\n",
         "  donsetch browser reset www.reddit.com                 # interactive prompt when cookies exist\n",
@@ -575,7 +582,10 @@ async fn reset(mut opts: ResetOpts) {
     }
 
     let root = crate::paths::cache_dir().join("browser");
-    browser::reset().await;
+    if let Err(error) = browser::reset().await {
+        crate::diag!("browser reset failed: {error}");
+        std::process::exit(1);
+    }
     let mut ghost = crate::state::GhostState::load();
     let affected = ghost.reset_browser_all();
     if opts.keep_cookies {

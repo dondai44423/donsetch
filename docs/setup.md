@@ -176,6 +176,18 @@ Release archives include native [Bladebro](https://github.com/dondai44423/bladeb
 
 Manage tier-2 lanes, Bladebro updates, and learned per-host state (cookies, replay contracts, cached renders) interactively via **`donsetch browser manage`** (or **`donsetch settings browser`**). From scripts, use `donsetch browser reset [host]` with `--contracts` (clear stale replay contracts only), `--keep-cookies` (reset host renders/contracts while keeping cookies), or `--yes` (full reset without an interactive TTY prompt).
 
+Stop and full reset require idle browser lanes. If a read is active, let it finish and retry. A failed stop leaves profiles in place.
+
+### Chrome startup flags for browser reads
+
+DonSeTch passes `BLADE_CHROME_FLAGS` to Bladebro for browser warmup, fetch and crawl. Set it in the process that starts DonSeTch, then restart MCP. Screenshots use a separate browser.
+
+Use `--flag` or `--flag=value`. Single or double quotes group values with spaces. Backslashes are literal. DonSeTch rejects malformed input, positional arguments and switches that take over its proxy, DNS, profile, debugging or locale settings. Use `--lang` for the page language.
+
+If your launcher already isolates Chrome inside a macOS Seatbelt sandbox and requires `--no-sandbox`, it can pass that switch through this variable. It disables Chrome’s own sandbox. DonSeTch never adds it automatically. Test the launcher with `donsetch browser warm` or **Warm Browser Lane** in `donsetch settings browser`.
+
+### Screenshot browser
+
 DonSeTch checks normal install locations, Playwright browser caches, and `PATH`. It does not download a browser. To choose one:
 
 ```toml

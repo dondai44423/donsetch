@@ -3059,9 +3059,13 @@ fn cached_render_outcome(
 fn render_flight_lock(url: &str) -> Arc<tokio::sync::Mutex<()>> {
     use std::collections::HashMap;
     use std::sync::{Mutex as StdMutex, OnceLock, Weak};
-    static FLIGHTS: OnceLock<StdMutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> =
-        OnceLock::new();
-    let key = crate::fetch::browser::store::canonical_url(url).to_string();
+    type RenderKey = (String, Option<String>);
+    type Flights = HashMap<RenderKey, Weak<tokio::sync::Mutex<()>>>;
+    static FLIGHTS: OnceLock<StdMutex<Flights>> = OnceLock::new();
+    let key = (
+        crate::fetch::browser::store::canonical_url(url).to_string(),
+        crate::fetch::layer::active_locale(),
+    );
     let mut map = FLIGHTS
         .get_or_init(Default::default)
         .lock()

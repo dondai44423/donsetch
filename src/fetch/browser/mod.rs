@@ -642,11 +642,6 @@ impl Tier2 {
         }
         cached.clone().flatten()
     }
-
-    /// Stop every lane's browser. `wipe` deletes the lanes' data too.
-    pub async fn shutdown(&self, wipe: bool) {
-        self.pool.shutdown(wipe).await;
-    }
 }
 
 fn tier_slot() -> &'static Mutex<Option<Option<Arc<Tier2>>>> {
@@ -807,53 +802,16 @@ pub(super) fn is_executable(path: &Path) -> bool {
     }
 }
 
-/// `donsetch stop`: shut every lane down without deleting what they learned.
-pub async fn stop_all() {
-    if let Some(tier) = tier() {
-        tier.shutdown(false).await;
-    }
+/// Stop all owned browsers while keeping the profiles and learned state.
+pub async fn stop_all() -> Result<usize, String> {
+    lane::shutdown(&root(), find_installed_binary().as_deref(), false).await
 }
 
-/// The same, synchronously: a crashed or exited donsetch leaves the lane's
-/// daemon holding a Chromium, and `donsetch stop` may not be running on a
-/// runtime. Every lane directory that exists is asked to stop, whether or not
-/// this process ever used it.
-pub fn stop_lanes_blocking() -> usize {
-    let cfg = &crate::config::cfg().browser;
-    let Some(binary) = find_binary(&cfg.bladebro_path) else {
-        return 0;
-    };
-    let mut stopped = 0;
-    for id in 0..4 {
-        let home = root().join(format!("lane{id}"));
-        if !home.is_dir() {
-            continue;
-        }
-        let status = std::process::Command::new(&binary)
-            .arg("stop")
-            .env("BLADE_HOME", &home)
-            .env("BLADE_NO_UPDATE_CHECK", "1")
-            .env("BLADE_PLAIN", "1")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-        if status.map(|s| s.success()).unwrap_or(false) {
-            stopped += 1;
-        }
-    }
-    stopped
-}
-
-/// `donsetch browser reset`: shut every lane down and delete its data (profile,
-/// cookies, artifacts, mined state). Stops all existing lane dirs (`0..4`) even
-/// when `browser.tier == Off` or `browser.lanes` was lowered.
-pub async fn reset() {
-    if let Some(tier) = tier() {
-        tier.shutdown(true).await;
-    }
-    let _ = tokio::task::spawn_blocking(stop_lanes_blocking).await;
-    let _ = tokio::fs::remove_dir_all(root()).await;
+/// Clear browser data only after every existing lane has stopped.
+pub async fn reset() -> Result<(), String> {
+    lane::shutdown(&root(), find_installed_binary().as_deref(), true)
+        .await
+        .map(|_| ())
 }
 
 /// The seed mode, for status output.

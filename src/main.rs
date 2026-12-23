@@ -394,7 +394,7 @@ async fn run() {
             Some("--help" | "-h") => cli::adapters::help(),
             _ => cli::adapters::run(&args),
         },
-        "stop" => cli::stop::run(&args),
+        "stop" => cli::stop::run(&args).await,
         "doctor" | "--doctor" => cli::doctor::run(&args).await,
         "update" | "-u" | "--update" => cli::update::run(&args).await,
         "rollback" | "--rollback" => cli::rollback::run(&args),

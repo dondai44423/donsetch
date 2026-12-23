@@ -967,7 +967,7 @@ pub fn print_top_help() {
         ),
         (
             "browser",
-            "Tier 2: owned browser for walled pages (manage, status, on, off, harvest, install, warm, reset)",
+            "Browser fallback (manage, status, on, off, harvest, install, warm, reset). See browser --help for BLADE_CHROME_FLAGS.",
         ),
         (
             "stop",
