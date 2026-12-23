@@ -240,7 +240,7 @@ jobs:
         if: matrix.suite == 'platform'
         run: |
           cargo nextest run --profile ci --cargo-profile fast --locked ${{ matrix.features }} -p donsetch --lib \
-            -E 'test(mcp::supervisor) | test(profile::) | test(pdf::) | test(extract::) | test(onnx::) | test(ghost::) | test(cli::update) | test(paths::)'
+            -E 'test(mcp::supervisor) | test(profile::) | test(pdf::) | test(extract::) | test(onnx::) | test(ghost::) | test(cli::update) | test(paths::) | test(fetch::browser::lane::) | test(fetch::browser::store::)'
 
       - uses: ./.github/actions/save-cache
         if: success() && github.event_name != 'pull_request' && steps.setup.outputs.cache-hit != 'true'

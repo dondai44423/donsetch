@@ -95,7 +95,7 @@ class TestWorkflow(unittest.TestCase):
                      "docs/one.md\nsrc/a.rs", "new-file", "Justfile"):
             with self.subTest(path=path):
                 self.assertIn("all", classify(["npm/install.js", path]))
-        for path in ("crates/fetch/src/lib.rs", "src/pdf/ocr.rs", "Cargo.lock",
+        for path in ("crates/fetch/src/lib.rs", "src/pdf/ocr.rs", "src/fetch/browser/lane.rs", "Cargo.lock",
                      "rust-toolchain.toml", ".github/workflows/ci.yml"):
             with self.subTest(path=path):
                 self.assertEqual(classify([path]), {"all", "platform"})

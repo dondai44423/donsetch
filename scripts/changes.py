@@ -14,7 +14,7 @@ DOC = re.compile(
     r"|LICENSE|\.github/(?:ISSUE_TEMPLATE/.*|FUNDING\.yml|CODEOWNERS|PULL_REQUEST_TEMPLATE\.md|dependabot\.yml))"
 )
 PLATFORM = re.compile(
-    r"(?:src/(?:mcp|profile|pdf|browser|cli)/|src/(?:paths|onnx|handles|cpu|persona|state_probe|egress/proxy)\."
+    r"(?:src/(?:mcp|profile|pdf|browser|fetch/browser|cli)/|src/(?:paths|onnx|handles|cpu|persona|state_probe|egress/proxy)\."
     r"|crates/|build\.rs|Cargo\.(?:toml|lock)|rust-toolchain\.toml|scripts/|\.github/)"
 )
 

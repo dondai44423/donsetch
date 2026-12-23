@@ -15,6 +15,12 @@ libfuzzer-sys = "0.4"
 # same requirements as the main build.
 donsetch = { path = ".." }
 
+# Cargo ignores patches on dependencies. This standalone workspace needs
+# the same resolver and TLS implementation as the shipped fetch engine.
+[patch.crates-io]
+wreq = { path = "../crates/fetch/vendor/wreq" }
+btls-sys = { path = "../crates/fetch/vendor/btls-sys" }
+
 # Harness names map 1:1 to fuzz_targets/*.rs
 [[bin]]
 name = "extract"
