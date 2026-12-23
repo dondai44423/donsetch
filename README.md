@@ -42,21 +42,6 @@ Find a source, read the useful part, follow a link, check a claim. DonSeTch give
 ## Sponsors
 
 <p align="center">
-  <a href="https://proxys.io/en?utm_source=github&amp;utm_medium=banner&amp;utm_campaign=DonSeTch_ul_en">
-    <img src="assets/sponsors/proxys-io-banner.png" alt="PROXYS.IO | Residential and Datacenter Proxies for Web Scraping and Automation" width="100%">
-  </a>
-</p>
-
-**[PROXYS.IO](https://proxys.io/?refid=462836)** has provided residential, mobile, ISP and datacenter proxies since 2016. Its network covers 240+ countries and supports HTTP(S), SOCKS5, flexible IP rotation and API access for web scraping, data collection and automation.
-
-- **10% off** datacenter proxies with code **`DONSETCH`**
-- **35% off** residential proxies billed per GB with code **`DONSETCH35`**
-
-**[Try PROXYS.IO for free →](https://proxys.io/?refid=462836)** · <sub>I may earn a commission if you buy through this link.</sub>
-
----
-
-<p align="center">
   <a href="https://www.rapidproxy.io/?ref=dons">
     <img src="assets/sponsors/rapidproxy-banner.jpg" alt="RapidProxy — 90M+ residential IPs across 195+ countries, non-expiring traffic, built for web scraping." width="100%">
   </a>
