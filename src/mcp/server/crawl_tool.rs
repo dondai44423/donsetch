@@ -561,6 +561,8 @@ fn seed_failure_error(failure: &crate::crawl::SeedFailure, escalation: Option<Va
     tool_error_structured(text, kind, Some(structured))
 }
 
+const MAX_CRAWL_CHARS: usize = 500_000;
+
 #[allow(clippy::field_reassign_with_default)]
 fn crawl_options(args: &Value) -> CrawlOptions {
     let mut opts = CrawlOptions::default();
@@ -583,7 +585,7 @@ fn crawl_options(args: &Value) -> CrawlOptions {
         opts.max_depth = n.clamp(0, 8) as u32;
     }
     if let Some(n) = args.get("max_total_chars").and_then(Value::as_u64) {
-        opts.max_total_chars = (n as usize).clamp(1, 500_000);
+        opts.max_total_chars = (n as usize).clamp(1, MAX_CRAWL_CHARS);
     }
     if let Some(n) = args.get("per_page_max").and_then(Value::as_u64) {
         opts.per_page_max = (n as usize).clamp(1, 40_000);
@@ -1279,9 +1281,9 @@ fn render_crawl_run_dataset(result: &crate::crawl::CrawlResult) -> Value {
     let mut rows: Vec<Value> = d
         .pages
         .iter()
-        .filter_map(|p| {
-            let page = result.pages.iter().find(|page| page.url == p.url)?;
-            Some(json!({
+        .map(|p| {
+            let page = &result.pages[p.source_index];
+            json!({
                 "schema": "donsetch.crawl.page",
                 "schema_version": 3,
                 "handle": p.handle,
@@ -1304,7 +1306,7 @@ fn render_crawl_run_dataset(result: &crate::crawl::CrawlResult) -> Value {
                 "content_complete": page.next_offset.is_none()
                     && page.partial.is_none()
                     && !page.focus.as_ref().is_some_and(|f| f.omitted),
-            }))
+            })
         })
         .collect();
     rows.sort_by(|a, b| {
@@ -1609,8 +1611,70 @@ fn is_policy_skip(reason: &str) -> bool {
 /// normally (no guidance needed).
 pub(super) fn compute_crawl_next_action(result: &crate::crawl::CrawlResult) -> String {
     use crate::crawl::StopReason;
+    use crate::crawl::executor::{RunStop, attempt_limit};
+
+    // A diff can stop mid-run. Resuming in diff mode would build another plan.
+    if let Some(run) = &result.run {
+        let reserves = result.plan.as_ref().map_or(0, |p| p.reserves.len());
+        let used_chars = result
+            .pages
+            .iter()
+            .filter(|p| !p.duplicate)
+            .map(|p| p.chars)
+            .sum::<usize>();
+        let mut action = match run.stop {
+            RunStop::Walled => {
+                let wall = run.wall.as_ref().map(|w| {
+                    w.vendor.as_ref().map_or_else(|| w.class.clone(), |v| format!("{} {v}", w.class))
+                }).unwrap_or_else(|| "access blocked".into());
+                format!("The host stopped this job ({wall}). Start a new crawl once access is available.")
+            }
+            RunStop::Empty if run.planned == 0 => {
+                "The plan selected no pages. Widen include_paths or remove the focus.".into()
+            }
+            RunStop::Covered => String::new(),
+            RunStop::Budget if run.complete => String::new(),
+            _ if result.queued.is_empty() => {
+                "No planned URLs remain. Check skipped pages before starting a new crawl.".into()
+            }
+            _ if run.attempts >= attempt_limit(run.planned, reserves) => {
+                "The job reached its request limit. Start a new crawl with a narrower scope.".into()
+            }
+            _ if used_chars >= MAX_CRAWL_CHARS => {
+                "The job reached the maximum character budget. Start a new crawl with a narrower scope.".into()
+            }
+            RunStop::Budget => format!(
+                "Use mode=run with resume={} and max_total_chars above {used_chars} to fetch the remaining pages.",
+                run.job
+            ),
+            RunStop::Throttled => format!(
+                "Wait for the host to recover, then use mode=run with resume={}.", run.job
+            ),
+            RunStop::Deadline | RunStop::Cancelled => {
+                format!("Use mode=run with resume={} to continue the job.", run.job)
+            }
+            RunStop::Empty => "No pages were readable. Check access before starting a new crawl.".into(),
+        };
+        if result
+            .pages
+            .iter()
+            .any(|p| !p.duplicate && p.next_offset.is_some())
+        {
+            if !action.is_empty() {
+                action.push(' ');
+            }
+            action.push_str("Use web_fetch on capped page URLs to read beyond the stored text.");
+        }
+        if !action.is_empty() || result.delta.is_none() {
+            return action;
+        }
+    }
 
     if let Some(delta) = &result.delta {
+        if result.stop == StopReason::Walled {
+            return "The host blocked this diff. Start a new crawl once access is available."
+                .into();
+        }
         if delta.new + delta.changed == 0 {
             return if delta.removed.is_empty() {
                 String::new()
@@ -1622,38 +1686,6 @@ pub(super) fn compute_crawl_next_action(result: &crate::crawl::CrawlResult) -> S
             };
         }
         return "diff fetched the changed/new pages; use crawl get for a full page.".into();
-    }
-
-    if let Some(run) = &result.run {
-        return match run.stop {
-            crate::crawl::executor::RunStop::Covered => String::new(),
-            crate::crawl::executor::RunStop::Walled => {
-                let wall = run
-                    .wall
-                    .as_ref()
-                    .map(|w| format!("{} {}", w.class, w.vendor.as_deref().unwrap_or("")))
-                    .unwrap_or_else(|| "a classified wall".into());
-                format!(
-                    "the host is declared walled ({wall}); use another egress or a real browser driver (bladebro), or resume={} later.",
-                    run.job
-                )
-            }
-            crate::crawl::executor::RunStop::Deadline
-            | crate::crawl::executor::RunStop::Cancelled
-            | crate::crawl::executor::RunStop::Throttled => {
-                format!("resume={} to continue the job.", run.job)
-            }
-            crate::crawl::executor::RunStop::Budget if run.complete => String::new(),
-            crate::crawl::executor::RunStop::Budget => {
-                format!(
-                    "page budget spent; raise max_pages or resume={} to continue.",
-                    run.job
-                )
-            }
-            crate::crawl::executor::RunStop::Empty => {
-                "the plan selected no pages; widen include_paths or remove the focus.".into()
-            }
-        };
     }
 
     if let Some(plan) = &result.plan {
@@ -1815,4 +1847,99 @@ fn crawl_complete(result: &crate::crawl::CrawlResult, mode: CrawlMode) -> bool {
                 // were not crawled.
                 && result.denied.is_empty()
         }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crawl::digest::fixtures::{page, result};
+
+    #[test]
+    fn crawl_guidance_distinguishes_remaining_work_from_terminal_jobs() {
+        use crate::crawl::executor::{RunStop, RunSummary, attempt_limit};
+        let url = "https://ex.com/one";
+        let mut r = result(vec![
+            page(url, "Article", "abc", false),
+            page(url, "Article", "abc", true),
+        ]);
+        r.queued.push("https://ex.com/next".into());
+        r.run = Some(RunSummary {
+            job: "job1".into(),
+            planned: 3,
+            fetched: 2,
+            requests: 2,
+            attempts: 2,
+            throttled: 0,
+            complete: false,
+            stop: RunStop::Budget,
+            wall: None,
+            elapsed_ms: 0,
+            page_ms_p50: 0,
+            page_ms: Vec::new(),
+            plan_requests: 0,
+            tier2_renders: 0,
+        });
+        let advice = compute_crawl_next_action(&r);
+        assert!(advice.contains("resume=job1"));
+        assert!(advice.contains("max_total_chars above 3"));
+        assert!(!advice.contains("max_pages"));
+
+        r.delta = Some(crate::crawl::DeltaSummary {
+            new: 3,
+            changed: 0,
+            unchanged: 0,
+            removed: Vec::new(),
+            inventory_changed: true,
+            pages_fetched: 2,
+        });
+        r.pages[0].next_offset = Some(3);
+        let advice = compute_crawl_next_action(&r);
+        assert!(advice.contains("mode=run with resume=job1"));
+        assert!(advice.contains("web_fetch"));
+        r.run.as_mut().unwrap().complete = true;
+        let advice = compute_crawl_next_action(&r);
+        assert!(!advice.contains("resume="));
+        assert!(advice.contains("web_fetch"));
+
+        r.run.as_mut().unwrap().complete = false;
+        r.pages[0].next_offset = None;
+        r.run.as_mut().unwrap().stop = RunStop::Walled;
+        let advice = compute_crawl_next_action(&r);
+        assert!(advice.contains("new crawl"));
+        assert!(!advice.contains("resume="));
+        r.run.as_mut().unwrap().stop = RunStop::Budget;
+        r.run.as_mut().unwrap().attempts = attempt_limit(3, 0);
+        assert!(compute_crawl_next_action(&r).contains("request limit"));
+        r.run.as_mut().unwrap().attempts = 2;
+        r.pages[0].chars = MAX_CRAWL_CHARS;
+        assert!(!compute_crawl_next_action(&r).contains("resume="));
+        r.queued.clear();
+        assert!(compute_crawl_next_action(&r).contains("No planned URLs"));
+    }
+
+    #[test]
+    fn dataset_uses_job_position_when_two_redirects_share_a_url() {
+        let url = "https://ex.com/latest";
+        let mut later = page(url, "Edition", "Article two.", false);
+        later.next_offset = Some(12);
+        let result = result(vec![
+            page(url, "Edition", "Article one.", false),
+            page(url, "Edition", "Article one.", true),
+            later,
+        ]);
+        let rendered = render_crawl_run_dataset(&result);
+        let rows: Vec<Value> = rendered["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["handle"], "p1");
+        assert_eq!(rows[0]["markdown"], "Article one.");
+        assert_eq!(rows[0]["content_complete"], true);
+        assert_eq!(rows[1]["handle"], "p3");
+        assert_eq!(rows[1]["markdown"], "Article two.");
+        assert_eq!(rows[1]["content_complete"], false);
+    }
 }

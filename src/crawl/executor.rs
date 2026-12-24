@@ -1,10 +1,9 @@
 //! The executor: spend a plan through the v5 fetch engine.
 //!
-//! One page at a time per host, one identity, one host budget. A plan is a
-//! durable job: every completed page is written beside the job before the
-//! next request, so a restart resumes without re-fetching a page it already
-//! returned. A classified wall ends the host for this job and is declared
-//! with its class/vendor; there is no per-page retry storm.
+//! Requests start serially and may overlap on a healthy host. Checkpoints
+//! commit completed rows in plan order, individually or in parallel batches.
+//! A restart can retry unsaved work. A classified wall ends the host for this
+//! job and is declared with its class and vendor.
 
 use super::model::ModelSummary;
 use super::model::plan::{Plan, PlanRow, PlanStop};
@@ -29,6 +28,11 @@ const JOB_TTL_SECS: u64 = 7 * 86_400;
 /// Hard ceiling on tier-2 browser escalations across an entire crawl job (at
 /// most one escalation per host, never a render per page).
 const MAX_CRAWL_ESCALATIONS: usize = 2;
+
+/// Attempts are cumulative across resumes, including retries and reserves.
+pub(crate) fn attempt_limit(planned: usize, reserves: usize) -> usize {
+    planned + reserves.min(24) + 4
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -121,6 +125,8 @@ struct StoredPartial {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredPage {
     focus: Option<StoredFocus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    requested_url: Option<String>,
     url: String,
     title: String,
     kind: ContentKind,
@@ -139,31 +145,32 @@ pub struct StoredPage {
 }
 
 impl StoredPage {
-    fn from_page(p: &CrawlPage) -> Self {
+    fn from_page(p: CrawlPage) -> Self {
         Self {
-            focus: p.focus.as_ref().map(|f| StoredFocus {
+            focus: p.focus.map(|f| StoredFocus {
                 omitted: f.omitted,
                 blocks_total: f.blocks_total,
                 blocks_shown: f.blocks_shown,
             }),
-            url: p.url.clone(),
-            title: p.title.clone(),
+            requested_url: p.requested_url,
+            url: p.url,
+            title: p.title,
             kind: p.kind,
-            markdown: p.markdown.clone(),
+            markdown: p.markdown,
             chars: p.chars,
             next_offset: p.next_offset,
-            partial: p.partial.as_ref().map(|p| StoredPartial {
-                reason: p.reason.to_string(),
+            partial: p.partial.map(|p| StoredPartial {
+                reason: p.reason.into_owned(),
                 items_found: p.items_found,
                 items_total: p.items_total,
             }),
             quality: p.quality,
             duplicate: p.duplicate,
-            parent: p.parent.clone(),
+            parent: p.parent,
             score: p.score,
-            lastmod: p.lastmod.clone(),
+            lastmod: p.lastmod,
             fetched_at: p.fetched_at,
-            fingerprint: p.fingerprint.clone(),
+            fingerprint: p.fingerprint,
         }
     }
 
@@ -174,6 +181,7 @@ impl StoredPage {
                 blocks_total: f.blocks_total,
                 blocks_shown: f.blocks_shown,
             }),
+            requested_url: self.requested_url,
             url: self.url,
             title: self.title,
             kind: self.kind,
@@ -309,11 +317,22 @@ impl JobStore {
 
     /// The newest job id, for a bare `crawl get pN` after a run.
     pub fn latest_id(&self) -> Result<String, String> {
-        let entries = std::fs::read_dir(&self.root)
-            .map_err(|_| "no run jobs yet; run a crawl first".to_string())?;
-        let mut best: Option<(u64, String)> = None;
-        for entry in entries.flatten() {
-            let path = entry.path();
+        let entries = std::fs::read_dir(&self.root).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => "no run jobs yet; run a crawl first".to_string(),
+            _ => format!("run job dir: {e}"),
+        })?;
+        Self::latest_in(entries.map(|entry| entry.map(|e| e.path())))
+    }
+
+    fn latest_in(paths: impl Iterator<Item = std::io::Result<PathBuf>>) -> Result<String, String> {
+        // Two small jobs can finish in the same second. Keep filesystem
+        // precision so `p1` resolves to the latest job, not directory order.
+        let mut best: Option<(SystemTime, String)> = None;
+        for path in paths {
+            let path = path.map_err(|e| format!("run job entry: {e}"))?;
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
             let Some(id) = path
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -321,13 +340,12 @@ impl JobStore {
             else {
                 continue;
             };
-            let stamp = entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
+            let stamp = match path.symlink_metadata().and_then(|m| m.modified()) {
+                Ok(stamp) => stamp,
+                // A concurrent save can sweep an expired job after read_dir.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("run job timestamp for {id}: {e}")),
+            };
             if best.as_ref().is_none_or(|(t, _)| stamp > *t) {
                 best = Some((stamp, id.to_string()));
             }
@@ -341,7 +359,10 @@ impl JobStore {
             return Err(format!("run job unknown or expired: {id}"));
         }
         let path = self.path(id);
-        let raw = std::fs::read(&path).map_err(|_| format!("run job unknown or expired: {id}"))?;
+        let raw = std::fs::read(&path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => format!("run job unknown or expired: {id}"),
+            _ => format!("run job read for {id}: {e}"),
+        })?;
         let job: Job =
             serde_json::from_slice(&raw).map_err(|_| format!("run job is corrupt: {id}"))?;
         if job.version != JOB_VERSION {
@@ -386,21 +407,27 @@ impl JobStore {
         let Ok(entries) = std::fs::read_dir(&self.root) else {
             return;
         };
-        let now = unix_now();
-        let mut live: Vec<(u64, PathBuf)> = Vec::new();
+        let now = SystemTime::now();
+        let mut live = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            if path.extension().and_then(|e| e.to_str()) != Some("json")
+                || !path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(is_valid_job_id)
+            {
                 continue;
             }
-            let modified = entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            if now.saturating_sub(modified) > JOB_TTL_SECS {
+            // A missing timestamp cannot establish expiry. Keep filesystem
+            // precision here too so cleanup agrees with latest_id.
+            let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else {
+                continue;
+            };
+            if now
+                .duration_since(modified)
+                .is_ok_and(|age| age > Duration::from_secs(JOB_TTL_SECS))
+            {
                 let _ = std::fs::remove_file(&path);
             } else {
                 live.push((modified, path));
@@ -452,14 +479,52 @@ fn median_ms(mut values: Vec<u64>) -> u64 {
     values[values.len() / 2]
 }
 
-fn page_sig(title: &str, markdown: &str) -> u64 {
-    let mut s = String::with_capacity(240);
-    s.push_str(&title.trim().to_lowercase());
-    s.push('|');
-    s.extend(markdown.chars().filter(|c| !c.is_whitespace()).take(200));
+/// Compare all stored text. Ignore only the source URL line inserted by
+/// the renderer. For capped reads, include the full document fingerprint
+/// so equal excerpts cannot hide different endings.
+pub(super) fn page_sig(
+    url: &str,
+    title: &str,
+    kind: ContentKind,
+    markdown: &str,
+    incomplete: bool,
+    fingerprint: Option<&str>,
+) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    s.hash(&mut h);
+    title.trim().hash(&mut h);
+    incomplete.hash(&mut h);
+    if incomplete {
+        fingerprint.unwrap_or(url).hash(&mut h);
+    }
+    let text = markdown.trim_end();
+    if !matches!(kind, ContentKind::Text | ContentKind::Json)
+        && let Some((head, body)) = text.split_once("\n\n")
+        && head.lines().take(4).any(|line| line == url)
+    {
+        for line in head.lines().filter(|line| *line != url) {
+            line.hash(&mut h);
+        }
+        body.hash(&mut h);
+    } else {
+        text.hash(&mut h);
+    }
     h.finish()
+}
+
+/// Incomplete reads can establish a fingerprint, but their text must never
+/// replace a complete baseline for a later `web_fetch since_last` comparison.
+fn record_page(opts: &CrawlOptions, page: &CrawlPage) {
+    if let Some(on_page) = &opts.on_page {
+        let complete = page.next_offset.is_none()
+            && page.partial.is_none()
+            && !page.focus.as_ref().is_some_and(|f| f.omitted);
+        on_page(
+            &page.url,
+            page.fingerprint.as_deref(),
+            if complete { &page.markdown } else { "" },
+            (!page.title.is_empty()).then_some(page.title.as_str()),
+        );
+    }
 }
 
 fn wall_of(page: &FetchedPage) -> Option<WallReport> {
@@ -793,13 +858,22 @@ pub async fn execute_with_seed(
         .filter(|row| !attempted.contains(&row.url))
         .cloned()
         .collect();
-    let host_budget = target + job.plan.reserves.len().min(24) + 4;
+    let host_budget = attempt_limit(target, job.plan.reserves.len());
     let mut done = job.pages.len();
     let mut seq = job.attempts as u64;
     let mut sigs: HashSet<u64> = job
         .pages
         .iter()
-        .map(|p| page_sig(&p.title, &p.markdown))
+        .map(|p| {
+            page_sig(
+                &p.url,
+                &p.title,
+                p.kind,
+                &p.markdown,
+                p.next_offset.is_some() || p.partial.is_some(),
+                p.fingerprint.as_deref(),
+            )
+        })
         .collect();
     let mut used_chars: usize = job
         .pages
@@ -818,7 +892,7 @@ pub async fn execute_with_seed(
             stop = Some(RunStop::Deadline);
             break;
         }
-        if job.attempts >= host_budget {
+        if job.attempts >= host_budget || used_chars >= opts.max_total_chars {
             stop = Some(RunStop::Budget);
             break;
         }
@@ -875,7 +949,7 @@ pub async fn execute_with_seed(
 
                 let dispatch_more = |rows: &mut VecDeque<PlanRow>,
                                      attempted: &mut HashSet<String>,
-                                     job: &mut Job,
+                                     job: &Job,
                                      prefetched: &mut HashMap<String, FetchedPage>,
                                      in_flight: &mut FuturesUnordered<_>,
                                      inflight_rows: &mut BTreeMap<usize, PlanRow>,
@@ -906,7 +980,6 @@ pub async fn execute_with_seed(
                         if !attempted.insert(row.url.clone()) {
                             continue;
                         }
-                        job.attempted.push(row.url.clone());
                         let slot = *next_slot;
                         *next_slot += 1;
                         inflight_rows.insert(slot, row.clone());
@@ -935,7 +1008,7 @@ pub async fn execute_with_seed(
                 dispatch_more(
                     &mut rows,
                     &mut attempted,
-                    &mut job,
+                    &job,
                     &mut prefetched,
                     &mut in_flight,
                     &mut inflight_rows,
@@ -951,6 +1024,10 @@ pub async fn execute_with_seed(
 
                     while let Some((row, lane, outcome)) = ready.remove(&commit_slot) {
                         commit_slot += 1;
+                        // A checkpoint may run while later slots are still
+                        // in flight. Persist only processed rows so a crash
+                        // never turns unfinished requests into skipped pages.
+                        job.attempted.push(row.url.clone());
                         let (mut page, ms, from_prefetch, pre_extracted) = match outcome {
                             WaveFetchOutcome::Deadline => {
                                 job.attempts += 1;
@@ -1131,7 +1208,14 @@ pub async fn execute_with_seed(
                         let mut chars = md.chars().count();
                         let mut next_offset = r.next_offset;
                         let mut budget_after = false;
-                        let sig = page_sig(r.title.as_deref().unwrap_or(""), &md);
+                        let sig = page_sig(
+                            &page.url,
+                            r.title.as_deref().unwrap_or(""),
+                            r.content_kind,
+                            &md,
+                            r.next_offset.is_some() || r.partial.is_some(),
+                            r.fingerprint.as_deref(),
+                        );
                         let duplicate = sigs.contains(&sig);
                         if !duplicate && r.quality < opts.min_quality {
                             job.skipped.push((
@@ -1143,13 +1227,6 @@ pub async fn execute_with_seed(
                         if !duplicate {
                             sigs.insert(sig);
                             let remaining = opts.max_total_chars.saturating_sub(used_chars);
-                            if remaining == 0 {
-                                job.skipped
-                                    .push((row.url.clone(), "char budget spent".into()));
-                                stop = Some(RunStop::Budget);
-                                wave_halted = true;
-                                break;
-                            }
                             if chars > remaining {
                                 let cut = md
                                     .char_indices()
@@ -1170,6 +1247,7 @@ pub async fn execute_with_seed(
                                 blocks_total: r.blocks_total,
                                 blocks_shown: r.blocks_shown,
                             }),
+                            requested_url: (page.url != row.url).then_some(row.url),
                             url: page.url.clone(),
                             title: r.title.unwrap_or_default(),
                             kind: r.content_kind,
@@ -1185,17 +1263,8 @@ pub async fn execute_with_seed(
                             fetched_at: unix_now(),
                             fingerprint: r.fingerprint,
                         };
-                        if let Some(on_page) = &opts.on_page {
-                            let title =
-                                (!crawled.title.is_empty()).then_some(crawled.title.as_str());
-                            on_page(
-                                &crawled.url,
-                                crawled.fingerprint.as_deref(),
-                                &crawled.markdown,
-                                title,
-                            );
-                        }
-                        job.pages.push(StoredPage::from_page(&crawled));
+                        record_page(opts, &crawled);
+                        job.pages.push(StoredPage::from_page(crawled));
                         done += 1;
                         committed_since_save += 1;
                         if committed_since_save >= opts.concurrency {
@@ -1206,7 +1275,7 @@ pub async fn execute_with_seed(
                         if let Some(cb) = &opts.progress {
                             cb(done, rows.len() + in_flight.len() + ready.len());
                         }
-                        if budget_after {
+                        if budget_after || (done < target && used_chars >= opts.max_total_chars) {
                             stop = Some(RunStop::Budget);
                             wave_halted = true;
                             break;
@@ -1233,7 +1302,7 @@ pub async fn execute_with_seed(
                     dispatch_more(
                         &mut rows,
                         &mut attempted,
-                        &mut job,
+                        &job,
                         &mut prefetched,
                         &mut in_flight,
                         &mut inflight_rows,
@@ -1486,7 +1555,14 @@ pub async fn execute_with_seed(
             let mut chars = md.chars().count();
             let mut next_offset = r.next_offset;
             let mut budget_after = false;
-            let sig = page_sig(r.title.as_deref().unwrap_or(""), &md);
+            let sig = page_sig(
+                &page.url,
+                r.title.as_deref().unwrap_or(""),
+                r.content_kind,
+                &md,
+                r.next_offset.is_some() || r.partial.is_some(),
+                r.fingerprint.as_deref(),
+            );
             let duplicate = sigs.contains(&sig);
             if !duplicate && r.quality < opts.min_quality {
                 job.skipped
@@ -1496,12 +1572,6 @@ pub async fn execute_with_seed(
             if !duplicate {
                 sigs.insert(sig);
                 let remaining = opts.max_total_chars.saturating_sub(used_chars);
-                if remaining == 0 {
-                    job.skipped
-                        .push((row.url.clone(), "char budget spent".into()));
-                    stop = Some(RunStop::Budget);
-                    break 'work;
-                }
                 if chars > remaining {
                     let cut = md
                         .char_indices()
@@ -1522,6 +1592,7 @@ pub async fn execute_with_seed(
                     blocks_total: r.blocks_total,
                     blocks_shown: r.blocks_shown,
                 }),
+                requested_url: (page.url != row.url).then_some(row.url),
                 url: page.url.clone(),
                 title: r.title.unwrap_or_default(),
                 kind: r.content_kind,
@@ -1537,16 +1608,8 @@ pub async fn execute_with_seed(
                 fetched_at: unix_now(),
                 fingerprint: r.fingerprint,
             };
-            if let Some(on_page) = &opts.on_page {
-                let title = (!page.title.is_empty()).then_some(page.title.as_str());
-                on_page(
-                    &page.url,
-                    page.fingerprint.as_deref(),
-                    &page.markdown,
-                    title,
-                );
-            }
-            job.pages.push(StoredPage::from_page(&page));
+            record_page(opts, &page);
+            job.pages.push(StoredPage::from_page(page));
             done += 1;
             job.stop = None;
             store.save(&job)?;
@@ -1554,7 +1617,7 @@ pub async fn execute_with_seed(
                 cb(done, rows.len());
             }
             row_done = true;
-            if budget_after {
+            if budget_after || (done < target && used_chars >= opts.max_total_chars) {
                 stop = Some(RunStop::Budget);
                 break 'work;
             }
@@ -1623,7 +1686,8 @@ fn finish(job: Job, started: Instant) -> CrawlResult {
         .pages
         .iter()
         .map(|p| super::model::dossier::PageUpdate {
-            url: p.url.clone(),
+            // Diff looks up the inventory row, even when it redirected.
+            url: p.requested_url.as_ref().unwrap_or(&p.url).clone(),
             fingerprint: p.fingerprint.clone(),
             lastmod: p.lastmod.clone(),
             chars: p.chars,
@@ -1664,7 +1728,7 @@ fn finish(job: Job, started: Instant) -> CrawlResult {
         .filter(|r| !attempted.contains(r.url.as_str()))
         .map(|r| r.url.clone())
         .collect();
-    let model = job.model.clone();
+    let model = job.model;
     let inventory = InventoryStatus {
         complete: model.as_ref().is_some_and(|m| m.complete),
         source: "run",
@@ -1672,26 +1736,21 @@ fn finish(job: Job, started: Instant) -> CrawlResult {
     };
     CrawlResult {
         inventory,
-        seed: job.seed.clone(),
-        pages: job
-            .pages
-            .iter()
-            .cloned()
-            .map(StoredPage::into_page)
-            .collect(),
+        seed: job.seed,
+        pages: job.pages.into_iter().map(StoredPage::into_page).collect(),
         queued,
         depth_cut: Vec::new(),
         filtered_out: 0,
-        skipped: job.skipped.clone(),
+        skipped: job.skipped,
         stop: stop.as_stop(),
         elapsed: Duration::from_millis(summary.elapsed_ms),
         map: Vec::new(),
         crawl_delay: None,
-        resume: Some(job.id.clone()),
+        resume: Some(job.id),
         denied: Default::default(),
         seed_failure: None,
         model,
-        plan: Some(job.plan.clone()),
+        plan: Some(job.plan),
         run: Some(summary),
         inventory_urls: Vec::new(),
         delta: None,
@@ -1798,6 +1857,251 @@ mod tests {
             unix_now()
         ));
         JobStore::at(root)
+    }
+
+    #[tokio::test]
+    async fn same_intro_retains_distinct_pages_and_caps_do_not_replace_history() {
+        let fetch = mock(Arc::new(Mutex::new(Vec::new())), |url| {
+            let common =
+                "This manual applies to all editions of the reference implementation. ".repeat(8);
+            let suffix = if url.contains("/s0/") {
+                "Article one."
+            } else {
+                "Article two."
+            };
+            let mut p = page(
+                url,
+                200,
+                Verdict::ContentOk,
+                &format!("# Manual\n\n{common}\n\n{suffix}"),
+            );
+            p.headers = vec![("content-type".into(), "text/markdown".into())];
+            p
+        });
+        let store = temp_store("same-intro");
+        for cap in [300, 2_000] {
+            let mut plan = fixture_plan(3);
+            plan.focus = Some("manual".into());
+            plan.pages[0].focus = true;
+            plan.coverage.focus_matches = 1;
+            let job = store.create("https://ex.com/", plan, None).unwrap();
+            let mut opts = options();
+            opts.per_page_max = cap;
+            opts.focus = Some("manual".into());
+            let history = Arc::new(Mutex::new(Vec::new()));
+            let saved = Arc::clone(&history);
+            opts.on_page = Some(Arc::new(move |_, fp, md, _| {
+                saved.lock().unwrap().push((fp.is_some(), !md.is_empty()));
+            }));
+            let result = execute(fetch.clone(), governor(), &opts, &store, job)
+                .await
+                .unwrap();
+            assert_eq!(result.pages.len(), 3);
+            assert!(!result.pages[0].duplicate);
+            assert!(!result.pages[1].duplicate, "different endings");
+            assert!(result.pages[2].duplicate, "identical article");
+            assert_eq!(*history.lock().unwrap(), vec![(true, cap == 2_000); 3]);
+            let d = crate::crawl::digest::build(&result);
+            assert_eq!(d.pages.len(), 2);
+            assert_eq!(d.pages[1].handle, "p2");
+            assert!(d.pages[0].focus);
+            assert!(
+                !d.pages[1].focus,
+                "a nonmatching row should not gain focus by request alone"
+            );
+            assert_eq!(d.focus_matches, 1);
+        }
+    }
+
+    #[test]
+    fn latest_handle_skips_swept_jobs_but_reports_read_errors() {
+        let store = temp_store("latest-sweep");
+        std::fs::create_dir(&store.root).unwrap();
+        let expired = store.path("j0000000000000001");
+        let live = "j0000000000000002";
+        std::fs::File::create(&expired).unwrap();
+        std::fs::File::create(store.path(live)).unwrap();
+        let entries: Vec<_> = std::fs::read_dir(&store.root)
+            .unwrap()
+            .map(|entry| entry.map(|e| e.path()))
+            .collect();
+        std::fs::remove_file(expired).unwrap();
+        assert_eq!(JobStore::latest_in(entries.into_iter()).unwrap(), live);
+        let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        let entries = [Ok(store.path(live)), Err(denied)];
+        assert!(
+            JobStore::latest_in(entries.into_iter())
+                .unwrap_err()
+                .contains("denied")
+        );
+        std::fs::remove_dir_all(&store.root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn redirected_pages_keep_their_own_plan_rows_after_resume() {
+        let store = temp_store("redirect-rows");
+        let mut plan = fixture_plan(3);
+        plan.focus = Some("manual".into());
+        plan.pages[0].focus = true;
+        plan.pages[1].focus = true;
+        plan.pages[0].template = "manual/:id".into();
+        plan.coverage.focus_matches = 2;
+        let destination = plan.pages[2].url.clone();
+        let fetch = mock(Arc::new(Mutex::new(Vec::new())), move |url| {
+            let mut p = page(
+                &destination,
+                200,
+                Verdict::ContentOk,
+                &format!(
+                    "Manual for {url}. Read this article for the complete instructions on updating this module."
+                ),
+            );
+            p.headers = vec![("content-type".into(), "text/plain".into())];
+            p
+        });
+        // The first page is serial. The next two are fetched together.
+        let mut opts = options();
+        opts.concurrency = 2;
+        opts.focus = plan.focus.clone();
+        let job = store.create("https://ex.com/", plan.clone(), None).unwrap();
+        let id = job.id.clone();
+        let initial = execute(fetch.clone(), governor(), &opts, &store, job)
+            .await
+            .unwrap();
+        let saved = store.load(&id).unwrap();
+        assert!(
+            serde_json::to_value(&saved.pages[2])
+                .unwrap()
+                .get("requested_url")
+                .is_none()
+        );
+        let resumed = execute(fetch, governor(), &opts, &store, saved)
+            .await
+            .unwrap();
+        for result in [&initial, &resumed] {
+            let digest = crate::crawl::digest::build(result);
+            assert_eq!(digest.pages.len(), 3);
+            assert_eq!(digest.focus_matches, 2);
+            for (card, row) in digest.pages.iter().zip(&plan.pages) {
+                assert_eq!(card.url, plan.pages[2].url);
+                assert_eq!(card.section, row.section);
+                assert_eq!(card.template, row.template);
+                assert_eq!(card.focus, row.focus);
+            }
+        }
+        std::fs::remove_dir_all(&store.root).unwrap();
+    }
+
+    #[test]
+    fn cleanup_preserves_the_latest_jobs_and_unrelated_files() {
+        let store = temp_store("retention");
+        std::fs::create_dir(&store.root).unwrap();
+        let base = UNIX_EPOCH + Duration::from_secs(unix_now() - 2);
+        for i in 0..=JOB_CAP {
+            std::fs::File::create(store.path(&format!("j{i:016x}")))
+                .unwrap()
+                .set_modified(base + Duration::from_millis(i as u64 * 10))
+                .unwrap();
+        }
+        let other = store.root.join("settings.json");
+        std::fs::File::create(&other)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+            .unwrap();
+        store.sweep();
+        assert!(other.exists());
+        assert!(!store.path("j0000000000000000").exists());
+        assert_eq!(store.latest_id().unwrap(), format!("j{JOB_CAP:016x}"));
+        assert_eq!(std::fs::read_dir(&store.root).unwrap().count(), JOB_CAP + 1);
+        std::fs::remove_dir_all(&store.root).unwrap();
+    }
+
+    #[test]
+    fn latest_handle_resolves_jobs_finished_within_one_second() {
+        let store = temp_store("latest-handle");
+        std::fs::create_dir(&store.root).unwrap();
+        let a = "j0000000000000001";
+        let b = "j0000000000000002";
+        let base = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let stamp = |path: PathBuf, millis| {
+            std::fs::File::create(path)
+                .unwrap()
+                .set_modified(base + Duration::from_millis(millis))
+                .unwrap();
+        };
+        stamp(store.path(a), 100);
+        stamp(store.path(b), 500);
+        assert_eq!(store.latest_id().unwrap(), b);
+        stamp(store.path(a), 800);
+        stamp(store.root.join(format!("{b}.tmp")), 950);
+        assert_eq!(store.latest_id().unwrap(), a);
+        std::fs::remove_dir_all(&store.root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn resume_keeps_inflight_rows_at_a_checkpoint_and_an_exact_char_cap() {
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let fetch = mock(hits.clone(), |url| {
+            let mut p = page(
+                url,
+                200,
+                Verdict::ContentOk,
+                &format!(
+                    "Reference article for {url}. Read this page for the complete instructions on updating this module."
+                ),
+            );
+            p.headers = vec![("content-type".into(), "text/plain".into())];
+            p
+        });
+        let store = temp_store("checkpoint");
+        let plan = fixture_plan(5);
+        let expected: Vec<_> = plan.pages.iter().map(|r| r.url.clone()).collect();
+        let job = store.create("https://ex.com/", plan.clone(), None).unwrap();
+        let id = job.id.clone();
+        let checkpoint = Arc::new(Mutex::new(None));
+        let saved = Arc::clone(&checkpoint);
+        let reader = JobStore::at(store.root.clone());
+        let mut opts = options();
+        opts.concurrency = 2;
+        opts.progress = Some(Arc::new(move |done, _| {
+            // The first request proves the host. Two further pages trigger
+            // the first parallel checkpoint, with later rows still pending.
+            if done == 3 {
+                *saved.lock().unwrap() = Some(reader.load(&id).unwrap());
+            }
+        }));
+        let full = execute(fetch.clone(), governor(), &opts, &store, job)
+            .await
+            .unwrap();
+        let snapshot = checkpoint.lock().unwrap().take().unwrap();
+        assert_eq!(snapshot.attempted, expected[..3]);
+        opts.progress = None;
+        hits.lock().unwrap().clear();
+        let resumed = execute(fetch.clone(), governor(), &opts, &store, snapshot)
+            .await
+            .unwrap();
+        assert_eq!(resumed.pages.len(), 5);
+        assert_eq!(*hits.lock().unwrap(), expected[3..]);
+
+        for n in [1, 3] {
+            let job = store.create("https://ex.com/", plan.clone(), None).unwrap();
+            let id = job.id.clone();
+            opts.max_total_chars = full.pages[..n].iter().map(|p| p.chars).sum();
+            let capped = execute(fetch.clone(), governor(), &opts, &store, job)
+                .await
+                .unwrap();
+            assert_eq!(capped.pages.len(), n);
+            assert!(capped.skipped.is_empty());
+            let snapshot = store.load(&id).unwrap();
+            assert_eq!(snapshot.attempted, expected[..n]);
+            opts.max_total_chars = 100_000;
+            let resumed = execute(fetch.clone(), governor(), &opts, &store, snapshot)
+                .await
+                .unwrap();
+            assert_eq!(resumed.pages.len(), 5);
+            assert_eq!(resumed.pages[n].url, expected[n]);
+        }
+        std::fs::remove_dir_all(&store.root).unwrap();
     }
 
     #[tokio::test]

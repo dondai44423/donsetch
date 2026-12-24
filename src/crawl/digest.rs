@@ -9,8 +9,8 @@ use std::collections::{HashMap, HashSet};
 /// The digest is the evidence document, so its size follows the plan's
 /// page count: a 10-page crawl spends its context on 10 real cards, not on
 /// a fixed 900-character brief that drops what the caller asked to read.
-/// The floor and ceiling keep a 200-page crawl inside one tool result.
-const CARD_MIN_CHARS: usize = 500;
+/// Divide the ceiling across every retained page, including a 200-page
+/// crawl. A fixed minimum would silently discard the last handles.
 const CARD_MAX_CHARS: usize = 3_200;
 const DIGEST_MIN_CHARS: usize = 14_000;
 const DIGEST_MAX_CHARS: usize = 60_000;
@@ -18,6 +18,9 @@ const MAX_HEADINGS: usize = 32;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DigestPage {
+    /// Stable job position. Multiple requests can land on the same URL.
+    #[serde(skip)]
+    pub(crate) source_index: usize,
     pub handle: String,
     pub title: String,
     pub url: String,
@@ -216,27 +219,11 @@ fn url_section(url: &str) -> String {
         .unwrap_or_else(|| "/".to_string())
 }
 
-fn page_sig(title: &str, blocks: &[Block]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let body = blocks
-        .iter()
-        .filter(|b| !b.heading)
-        .map(|b| b.norm.as_str())
-        .collect::<String>();
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    title.to_lowercase().hash(&mut h);
-    body.chars().take(400).collect::<String>().hash(&mut h);
-    h.finish()
-}
-
 /// Build the digest. Handles are `pN` by page position in the job, so they
 /// stay stable when a resumed job appends more pages.
 pub fn build(result: &CrawlResult) -> Digest {
     let plan = result.plan.as_ref();
     let focus = plan.and_then(|p| p.focus.clone());
-    let kept = result.pages.iter().filter(|p| !p.duplicate).count().max(1);
-    let digest_cap = (kept * 2_400).clamp(DIGEST_MIN_CHARS, DIGEST_MAX_CHARS);
-    let card_cap = (digest_cap / kept).clamp(CARD_MIN_CHARS, CARD_MAX_CHARS);
     let focus_terms: Vec<String> = focus
         .as_deref()
         .unwrap_or("")
@@ -247,30 +234,39 @@ pub fn build(result: &CrawlResult) -> Digest {
 
     // Parse and deduplicate pages first so duplicate pages never contaminate
     // cross-page boilerplate counts and strip prose from kept originals.
-    let mut seen = HashMap::<u64, String>::new();
+    let mut seen = HashSet::new();
     let mut collapsed = 0usize;
     let mut unique_pages: Vec<(usize, &CrawlPage, Vec<String>, Vec<Block>)> = Vec::new();
     for (index, page) in result.pages.iter().enumerate() {
-        if page.duplicate {
+        if page.duplicate
+            || !seen.insert(super::executor::page_sig(
+                &page.url,
+                &page.title,
+                page.kind,
+                &page.markdown,
+                page.next_offset.is_some() || page.partial.is_some(),
+                page.fingerprint.as_deref(),
+            ))
+        {
             collapsed += 1;
             continue;
         }
         let (headings, blocks) = parse_blocks(&page.markdown);
-        let sig = page_sig(&page.title, &blocks);
-        if seen.contains_key(&sig) {
-            collapsed += 1;
-            continue;
-        }
-        seen.insert(sig, format!("p{}", index + 1));
         unique_pages.push((index, page, headings, blocks));
     }
+    let kept = unique_pages.len().max(1);
+    let digest_cap = (kept * 2_400).clamp(DIGEST_MIN_CHARS, DIGEST_MAX_CHARS);
+    let card_cap = (digest_cap / kept).min(CARD_MAX_CHARS);
     // Document frequency across unique kept pages (at most +1 per page) so
     // a single page repeating a note twice does not strip itself.
     let mut freq: HashMap<String, usize> = HashMap::new();
     for (_, _, _, blocks) in &unique_pages {
         let mut page_blocks: HashSet<&str> = HashSet::new();
         for b in blocks.iter().filter(|b| !b.heading && !b.code) {
-            if b.text.chars().count() >= 40 && page_blocks.insert(b.norm.as_str()) {
+            if b.text.chars().count() >= 40
+                && !structured_block(&b.text)
+                && page_blocks.insert(b.norm.as_str())
+            {
                 *freq.entry(b.norm.clone()).or_default() += 1;
             }
         }
@@ -283,10 +279,9 @@ pub fn build(result: &CrawlResult) -> Digest {
 
     let mut pages = Vec::new();
     let mut boilerplate_removed = 0usize;
-    let mut used = 0usize;
     for (index, page, headings, blocks) in &unique_pages {
         let index = *index;
-        let row = plan_row(plan, &page.url);
+        let row = plan_row(plan, page.requested_url.as_deref().unwrap_or(&page.url));
         let section = row
             .map(|r| r.section.clone())
             .unwrap_or_else(|| url_section(&page.url));
@@ -298,7 +293,7 @@ pub fn build(result: &CrawlResult) -> Digest {
             .filter(|(_, b)| {
                 if b.code {
                     focus_terms.iter().any(|t| b.norm.contains(t)) || focus_terms.is_empty()
-                } else if boilerplate.contains(&b.norm) {
+                } else if boilerplate.contains(&b.norm) && !structured_block(&b.text) {
                     boilerplate_removed += 1;
                     false
                 } else {
@@ -337,41 +332,28 @@ pub fn build(result: &CrawlResult) -> Digest {
         if !heading_text.is_empty() {
             header.push_str(&format!("H: {heading_text}\n"));
         }
-        let header_chars = header.chars().count();
-        let allowed = card_cap.saturating_sub(header_chars).max(200);
-        let mut chosen: Vec<usize> = Vec::new();
-        let mut body = String::new();
-        for (_, i, b) in candidates {
-            let excerpt = truncate_chars(&b.text, allowed.saturating_sub(body.chars().count()));
+        // Leave space for actual evidence even when a page has a long outline.
+        let mut card = truncate_chars(header.trim_end(), card_cap.saturating_sub(200));
+        let mut remaining = card_cap.saturating_sub(card.chars().count());
+        let mut has_body = false;
+        for (_, _, b) in candidates {
+            let excerpt = truncate_chars(&b.text, remaining.saturating_sub(2));
             if excerpt.is_empty() {
-                break;
+                continue;
             }
-            if !body.is_empty() {
-                body.push_str("\n\n");
-            }
-            body.push_str(&excerpt);
-            chosen.push(i);
-            if body.chars().count() >= allowed {
-                break;
-            }
-        }
-        let _ = chosen;
-        let mut card = header;
-        if body.is_empty() {
-            card.push_str("\n*(headings only)*");
-        } else {
-            card.push('\n');
-            card.push_str(&body);
-        }
-        card = truncate_chars(&card, card_cap);
-        if used + card.chars().count() > digest_cap {
-            card = truncate_chars(&card, digest_cap.saturating_sub(used));
-            if card.chars().count() < 80 {
+            card.push_str("\n\n");
+            card.push_str(&excerpt);
+            has_body = true;
+            remaining -= 2 + excerpt.chars().count();
+            if remaining <= 2 {
                 break;
             }
         }
-        used += card.chars().count();
+        if !has_body {
+            card.push_str("\n\n*(headings only)*");
+        }
         pages.push(DigestPage {
+            source_index: index,
             handle: format!("p{}", index + 1),
             title: page.title.clone(),
             url: page.url.clone(),
@@ -380,15 +362,12 @@ pub fn build(result: &CrawlResult) -> Digest {
             kind: format!("{:?}", page.kind).to_lowercase(),
             lastmod: page.lastmod.clone(),
             headings: headings.iter().take(MAX_HEADINGS).cloned().collect(),
+            chars: card.chars().count(),
             card,
-            chars: 0,
             full_chars: page.markdown.chars().count(),
-            focus: page.focus.is_some() || row.is_some_and(|r| r.focus),
+            focus: row.is_some_and(|r| r.focus),
             duplicate_of: None,
         });
-        if let Some(last) = pages.last_mut() {
-            last.chars = last.card.chars().count();
-        }
     }
 
     // A second pass catches source headers that only become identical at
@@ -396,6 +375,7 @@ pub fn build(result: &CrawlResult) -> Digest {
     // selected into cards).
     dedupe_cards(&mut pages, &mut boilerplate_removed);
     dedupe_lines(&mut pages, &mut boilerplate_removed);
+    let focus_matches = pages.iter().filter(|p| p.focus).count();
 
     let read_chars = result.pages.iter().map(|p| p.chars).sum();
     let digest_chars = pages.iter().map(|p| p.chars).sum();
@@ -428,8 +408,8 @@ pub fn build(result: &CrawlResult) -> Digest {
         inventory_urls: plan.map_or(0, |p| p.coverage.urls_total),
         reserves: plan.map_or(0, |p| p.reserves.len()),
         url_weight: plan.map_or(0.0, |p| p.coverage.url_weight),
-        focus_matches: plan.map_or(0, |p| p.coverage.focus_matches),
-        focus_precision: plan.map_or(0.0, |p| p.coverage.focus_precision),
+        focus_matches,
+        focus_precision: focus_matches as f64 / kept as f64,
         topics_answered: plan.map_or(0, |p| p.coverage.focus_topics_answered),
         topics_total: plan.map_or(0, |p| p.coverage.focus_topics),
         topics_unanswered: plan
@@ -468,8 +448,13 @@ fn fence_closes(line: &str, open_ticks: usize) -> bool {
     n >= open_ticks && t[n..].trim().is_empty()
 }
 
-fn is_fenced_block(block: &str) -> bool {
+/// Repeated steps and table headers can be essential to interpreting the
+/// surrounding rows. Remove boilerplate only from ordinary prose.
+fn structured_block(block: &str) -> bool {
     fence_open_ticks(block.lines().next().unwrap_or("")) >= 3
+        || block.lines().any(|line| {
+            line.trim_start().starts_with('|') || crate::extract::view::list_item(line).is_some()
+        })
 }
 
 /// Remove every prose body block that repeats across cards. Fenced code blocks,
@@ -484,7 +469,7 @@ fn dedupe_cards(pages: &mut [DigestPage], removed: &mut usize) {
         // page never deletes itself.
         let mut seen_on_page: HashSet<String> = HashSet::new();
         for block in card_body(&p.card).1 {
-            if is_fenced_block(&block) {
+            if structured_block(&block) {
                 continue;
             }
             let n = norm(&block);
@@ -506,7 +491,7 @@ fn dedupe_cards(pages: &mut [DigestPage], removed: &mut usize) {
         let before = blocks.len();
         let kept: Vec<String> = blocks
             .into_iter()
-            .filter(|b| is_fenced_block(b) || !repeated.contains(&norm(b)))
+            .filter(|b| structured_block(b) || !repeated.contains(&norm(b)))
             .collect();
         *removed += before.saturating_sub(kept.len());
         p.card = if kept.is_empty() {
@@ -530,7 +515,7 @@ fn dedupe_lines(pages: &mut [DigestPage], removed: &mut usize) {
         let mut seen_on_page: HashSet<String> = HashSet::new();
         let (_, blocks) = card_body(&p.card);
         for block in &blocks {
-            if is_fenced_block(block) {
+            if structured_block(block) {
                 continue;
             }
             for line in block.lines() {
@@ -554,7 +539,7 @@ fn dedupe_lines(pages: &mut [DigestPage], removed: &mut usize) {
         let mut kept: Vec<String> = Vec::new();
         let mut dropped = 0usize;
         for block in blocks {
-            if is_fenced_block(&block) {
+            if structured_block(&block) {
                 kept.push(block);
                 continue;
             }
@@ -659,30 +644,35 @@ fn unclosed_fence_ticks(s: &str) -> usize {
     open
 }
 
+/// Fit a single block, including its ellipsis and closing fence. The page
+/// itself may already have been capped halfway through a code example.
 fn truncate_chars(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
+    let ticks = fence_open_ticks(s.lines().next().unwrap_or(""));
+    if s.chars().nth(max).is_none() && (ticks == 0 || unclosed_fence_ticks(s) == 0) {
         return s.to_string();
     }
-    if max == 0 {
+    let suffix = if ticks > 0 { ticks + 3 } else { 1 };
+    if max <= suffix {
         return String::new();
     }
-    let mut out: String = s.chars().take(max).collect();
-    if let Some(i) = out.rfind('\n').filter(|&i| i > 0) {
-        out.truncate(i);
-    } else if let Some(i) = out.rfind(char::is_whitespace) {
-        out.truncate(i);
-    }
-    let open = unclosed_fence_ticks(&out);
-    if open > 0 {
-        let closing = "`".repeat(open);
-        // If only the opening ```lang line fit, omit the empty stub fence cleanly.
-        if !out.contains('\n') {
+    let mut out: String = s.chars().take(max - suffix).collect();
+    if ticks > 0 {
+        let Some((_, body)) = out.split_once('\n') else {
+            return String::new();
+        };
+        if body.trim().is_empty() {
             return String::new();
         }
-        out.push_str("\n\u{2026}\n");
-        out.push_str(&closing);
+        if out.len() < s.len() && body.contains('\n') {
+            out.truncate(out.rfind('\n').unwrap());
+        }
+        out.push_str("\n…\n");
+        out.push_str(&"`".repeat(ticks));
     } else {
-        out.push('\u{2026}');
+        if let Some(i) = out.rfind(char::is_whitespace).filter(|&i| i > 0) {
+            out.truncate(i);
+        }
+        out.push('…');
     }
     out
 }
@@ -792,15 +782,16 @@ pub fn render(d: &Digest) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod fixtures {
     use super::*;
     use crate::crawl::{CrawlResult, DeniedLog, InventoryStatus, StopReason};
     use crate::extract::ContentKind;
     use std::time::Duration;
 
-    fn page(url: &str, title: &str, body: &str, duplicate: bool) -> CrawlPage {
+    pub(crate) fn page(url: &str, title: &str, body: &str, duplicate: bool) -> CrawlPage {
         CrawlPage {
             focus: None,
+            requested_url: None,
             url: url.into(),
             title: title.into(),
             kind: ContentKind::Page,
@@ -816,6 +807,121 @@ mod tests {
             fetched_at: 0,
             fingerprint: None,
         }
+    }
+
+    pub(crate) fn result(pages: Vec<CrawlPage>) -> CrawlResult {
+        CrawlResult {
+            inventory: InventoryStatus::default(),
+            seed: "https://ex.com/".into(),
+            pages,
+            queued: Vec::new(),
+            depth_cut: Vec::new(),
+            filtered_out: 0,
+            skipped: Vec::new(),
+            stop: StopReason::FrontierEmpty,
+            elapsed: Duration::ZERO,
+            map: Vec::new(),
+            crawl_delay: None,
+            resume: None,
+            denied: DeniedLog::default(),
+            seed_failure: None,
+            model: None,
+            plan: None,
+            run: None,
+            inventory_urls: Vec::new(),
+            delta: None,
+            seed_escalated_hosts: Vec::new(),
+            seed_tier2_renders: 0,
+            prefetched_seed: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixtures::{page, result};
+    use super::*;
+    use crate::crawl::{CrawlResult, DeniedLog, InventoryStatus, StopReason};
+    use std::time::Duration;
+
+    #[test]
+    fn repeated_steps_and_table_headers_are_not_prose_boilerplate() {
+        let step = "7) Verify the previous step before continuing to the next section.";
+        let table = "| Public document name | Issuing authority | Reference number |";
+        let common = "This is the documentation portal of the national archive.";
+        let make = |id: &str| {
+            page(
+                &format!("https://ex.com/{id}"),
+                id,
+                &format!(
+                    "{common}\n\n{step}\n8. See {id}.\n\n{table}\n| --- | --- | --- |\n| {id} | EU | 23 |"
+                ),
+                false,
+            )
+        };
+        let d = build(&result(vec![make("one"), make("two")]));
+        assert_eq!(d.pages.len(), 2);
+        for p in d.pages {
+            assert!(p.card.contains(step), "{}", p.card);
+            assert!(p.card.contains(table), "{}", p.card);
+            assert!(!p.card.contains(common), "{}", p.card);
+        }
+    }
+
+    #[test]
+    fn identical_html_aliases_collapse_but_unique_headings_and_endings_survive() {
+        let make = |id: &str, heading: &str, tail: &str| {
+            let url = format!("https://ex.com/{id}");
+            let md = format!(
+                "# Guide\n{url}\n\n## {heading}\n\n{}\n\n{tail}",
+                "long introduction ".repeat(35)
+            );
+            page(&url, "Guide", &md, false)
+        };
+        let d = build(&result(vec![
+            make("a", "First", "One"),
+            make("alias", "First", "One"),
+            make("b", "Second", "One"),
+            make("c", "First", "Two"),
+        ]));
+        assert_eq!(d.collapsed, 1);
+        assert_eq!(d.pages.len(), 3);
+        assert_eq!(d.pages[1].handle, "p3");
+        assert!(d.pages[2].card.contains("Two"));
+    }
+
+    #[test]
+    fn large_digest_preserves_every_handle_within_budget() {
+        let pages = (1..=200)
+            .map(|i| {
+                page(
+                    &format!("https://ex.com/{i}"),
+                    "Manual",
+                    &format!(
+                        "## Chapter {i}\n\nArticle {i}: {}",
+                        "continuación ".repeat(80)
+                    ),
+                    false,
+                )
+            })
+            .collect();
+        let d = build(&result(pages));
+        assert_eq!(d.pages.len(), 200);
+        assert_eq!(d.pages[199].handle, "p200");
+        assert!(d.pages[199].card.contains("Article 200:"));
+        assert!(d.digest_chars <= DIGEST_MAX_CHARS);
+    }
+
+    #[test]
+    fn capped_code_does_not_swallow_the_next_card() {
+        for src in ["```rs\nlet a = 1;", "````\n☃☃☃☃☃☃\n```\nend\n````"] {
+            for cap in 0..40 {
+                let excerpt = truncate_chars(src, cap);
+                assert!(excerpt.chars().count() <= cap, "{cap}: {excerpt:?}");
+                assert_eq!(unclosed_fence_ticks(&excerpt), 0, "{cap}: {excerpt:?}");
+            }
+        }
+        assert_eq!(truncate_chars("```\nvalid\n```", 30), "```\nvalid\n```");
     }
 
     #[test]

@@ -291,10 +291,10 @@ pub enum CrawlMode {
     Content,
 }
 
-// A popped page can enqueue descendants after a slow fetch. Idle workers
-// must wait for it; every error/continue/cancellation releases this guard.
 pub struct CrawlPage {
     pub focus: Option<FocusStats>,
+    /// Original plan URL when a redirect changed the returned URL.
+    pub requested_url: Option<String>,
     pub url: String,
     pub title: String,
     pub kind: ContentKind,
@@ -746,7 +746,7 @@ impl Crawler {
         job.escalated_hosts = planned.seed_escalated_hosts;
         job.tier2_renders = planned.seed_tier2_renders;
         if job.tier2_renders > 0 || !job.escalated_hosts.is_empty() {
-            let _ = store.save(&job);
+            store.save(&job)?;
         }
         let mut result = executor::execute_with_seed(
             self.fetch.clone(),
@@ -817,7 +817,7 @@ impl Crawler {
             job.stop = Some(executor::RunStop::Walled);
         }
         if job.tier2_renders > 0 || !job.escalated_hosts.is_empty() || job.wall.is_some() {
-            let _ = store.save(&job);
+            store.save(&job)?;
         }
         executor::execute_with_seed(
             self.fetch.clone(),
