@@ -210,8 +210,8 @@ fn classify_page_fused(
 
         // List item run?
         if let Some((marker, rest)) = list_marker(&line.text) {
-            let ordered = marker.0;
-            let mut items = vec![rest.to_string()];
+            let ordered = marker.is_some();
+            let mut items = vec![item_text(marker, rest)];
             let mut j = i + 1;
             // following lines: same list (marker), continuation (indent),
             while j < lines.len() {
@@ -220,8 +220,8 @@ fn classify_page_fused(
                     break;
                 }
                 if let Some((m2, rest2)) = list_marker(&l2.text) {
-                    if m2.0 == ordered {
-                        items.push(rest2.to_string());
+                    if m2.is_some() == ordered {
+                        items.push(item_text(m2, rest2));
                         j += 1;
                         continue;
                     }
@@ -240,6 +240,7 @@ fn classify_page_fused(
             }
             blocks.push(Block::List {
                 ordered,
+                literal_markers: ordered,
                 items,
                 link_density: 0.0,
                 path: Vec::new(),
@@ -374,18 +375,19 @@ fn continue_paragraph(prev: &Line, next: &Line, ctx: &FontCtx, multi_page: bool)
 }
 
 /// Detect a leading list marker (unicode bullet or enum). Returns
-/// (ordered?, rest-text).
-fn list_marker(text: &str) -> Option<((bool,), &str)> {
+/// (enum marker, rest-text). A bullet is typography, so its marker is None;
+/// an enum is the document's own reference ("article 1.2").
+fn list_marker(text: &str) -> Option<(Option<&str>, &str)> {
     let t = text.trim_start();
     let mut ch_it = t.chars();
     let c0 = ch_it.next()?;
     if matches!(c0, '•' | '●' | '‣' | '∙' | '▪' | '·' | '⁃') {
         let rest = ch_it.as_str().trim_start();
-        return Some(((false,), rest));
+        return Some((None, rest));
     }
     // dash bullets only when followed by a space
     if (c0 == '-' || c0 == '*') && ch_it.as_str().starts_with(' ') {
-        return Some(((false,), ch_it.as_str().trim()));
+        return Some((None, ch_it.as_str().trim()));
     }
     // numbered / lettered enums: "1." "1)" "(a)" "a." "(iv)" at start
     for (re, _ord) in [
@@ -397,11 +399,19 @@ fn list_marker(text: &str) -> Option<((bool,), &str)> {
         if let Some(end) = match_prefix(t, re) {
             let rest = t[end..].trim_start();
             if !rest.is_empty() {
-                return Some(((true,), rest));
+                return Some((Some(&t[..end]), rest));
             }
         }
     }
     None
+}
+
+/// The text of a list item, behind the marker the document prints for it.
+fn item_text(marker: Option<&str>, rest: &str) -> String {
+    match marker {
+        Some(marker) => format!("{marker} {rest}"),
+        None => rest.to_string(),
+    }
 }
 
 /// Cheap prefix-match against the tiny enum regex set. Returns the
@@ -728,6 +738,18 @@ fn merge_continuations(blocks: &mut Vec<Block>) {
         } else {
             i += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod list_marker_tests {
+    use super::*;
+
+    /// The views find an item by "2. ", so a printed tab becomes a space.
+    #[test]
+    fn a_tab_after_the_marker_becomes_a_space() {
+        let (marker, rest) = list_marker("2.\tSecond item").unwrap();
+        assert_eq!(item_text(marker, rest), "2. Second item");
     }
 }
 

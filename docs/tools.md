@@ -42,6 +42,7 @@ Returns clean Markdown (or a requested slice) across HTML, PDFs, feeds, JSON, pl
 
 - **Mutually exclusive views:** `must_contain`, `focus`, `toc`, and `since_last` cannot combine with one another (`section` narrows `must_contain`, `focus`, or full reads; `offset` paginates full/section reads).
 - **PDFs** are detected by content type or the `%PDF-` header. PDFium recovers text, tables and forms. Optional OCR reads scans and damaged text layers. Set [size, page and OCR limits](setup.md#configuration) in `donsetch settings fetch`.
+- **PDF lists** keep the number or letter that the document prints: `2. text`, `- (b) text`.
 - **Partial PDFs** report the readable page count in `items_found` and document total in `items_total`. Pages past the cap, pages that failed to load and scans without recovered text all make a missing phrase `unverified`.
 - **Failed PDFs** return `ok: false` for that URL. A file above the size limit returns `content.oversize`. Encrypted, corrupt or mislabeled PDFs return `content.extract`. Check `next_action` before retrying.
 - **Direct raster images:** PNG, JPEG, WebP, and GIF URLs up to 8 MiB (verified by magic bytes) return a native MCP `image` content block plus dimensions (`read_status: "image"`); on the CLI, pass `--out photo.png` to write the image bytes directly to disk. Text views (`focus`, `toc`, `section`, `must_contain`) still fail honestly on raw images.

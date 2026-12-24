@@ -263,6 +263,7 @@ pub fn render(meta: &Meta, url: &str, kept: &[&Block], opts: &super::ExtractOpti
             }
             Block::List {
                 ordered,
+                literal_markers,
                 items,
                 link_density,
                 ..
@@ -277,7 +278,11 @@ pub fn render(meta: &Meta, url: &str, kept: &[&Block], opts: &super::ExtractOpti
                     &mut last_path,
                     &mut last_was_heading,
                 );
-                push_list(&mut out, items, *ordered);
+                if *literal_markers {
+                    push_literal_list(&mut out, items);
+                } else {
+                    push_list(&mut out, items, *ordered);
+                }
             }
             Block::Table {
                 headers,
@@ -526,6 +531,19 @@ pub(crate) fn push_list(out: &mut String, items: &[String], ordered: bool) {
             "- ".to_string()
         };
         out.push_str(&format!("{indent}{bullet}{body}\n"));
+    }
+    out.push('\n');
+}
+
+/// Emit items that carry their own markers. "2." and "7)" already open a
+/// markdown item; "(a)" does not, so it goes behind a bullet.
+fn push_literal_list(out: &mut String, items: &[String]) {
+    for item in items {
+        if !item.starts_with(|c: char| c.is_ascii_digit()) {
+            out.push_str("- ");
+        }
+        out.push_str(item);
+        out.push('\n');
     }
     out.push('\n');
 }

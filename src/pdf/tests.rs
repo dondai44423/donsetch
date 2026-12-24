@@ -1737,3 +1737,66 @@ fn sparse_row_keeps_letterspaced_and_kerned_words_whole() {
         );
     }
 }
+
+/// The markdown of a one-page PDF with one line of 12 pt Helvetica per
+/// `(x, text)`, 16 pt apart.
+fn markdown_of_lines(lines: &[(i32, &str)]) -> String {
+    let mut ops = Vec::new();
+    for (i, (x, text)) in lines.iter().enumerate() {
+        let y = 700 - 16 * i as i32;
+        let text = text.replace('(', "\\(").replace(')', "\\)");
+        ops.push(format!("BT /F1 12 Tf {x} {y} Td ({text}) Tj ET"));
+    }
+    extract_pdf(&audit_pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".into(),
+        audit_stream(&ops.join("\n")),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+    ]))
+    .markdown
+}
+
+/// Modelled on article 1 of the Spanish constitution (BOE-A-1978-31229): a
+/// paragraph whose wrapped line is not indented ends the list, and the next
+/// one is still paragraph 2.
+#[test]
+fn list_items_keep_the_markers_the_document_prints() {
+    let md = markdown_of_lines(&[
+        (90, "1. Spain is established as a democratic"),
+        (72, "State, subject to the rule of law."),
+        (90, "2. Sovereignty belongs to the people."),
+        (90, "3. The form of the State is a monarchy."),
+        (90, "7) An item after a gap in the sequence."),
+        (90, "(b) A lettered item that wraps onto an"),
+        (110, "indented line."),
+        (90, "(iv) A roman item."),
+    ]);
+    for want in [
+        "\n2. Sovereignty belongs to the people.\n",
+        "\n3. The form of the State is a monarchy.\n",
+        "\n7) An item after a gap in the sequence.\n",
+        "\n- (b) A lettered item that wraps onto an indented line.\n",
+        "\n- (iv) A roman item.\n",
+    ] {
+        assert!(md.contains(want), "{want:?} not found in {md:?}");
+    }
+}
+
+/// A bullet still becomes "- ", also before a number, and prose that only
+/// contains or resembles a marker stays prose.
+#[test]
+fn bullets_and_prose_gain_no_marker() {
+    let md = markdown_of_lines(&[
+        (72, "The figures of section 2. were revised in"),
+        (72, "2014. The committee (a) read them all."),
+        (90, "- 2024 was the first bullet"),
+        (90, "* Second bullet"),
+    ]);
+    for want in [
+        "revised in 2014. The committee (a) read them all.\n",
+        "\n- 2024 was the first bullet\n- Second bullet\n",
+    ] {
+        assert!(md.contains(want), "{want:?} not found in {md:?}");
+    }
+}

@@ -32,6 +32,8 @@ pub enum Block {
     },
     List {
         ordered: bool,
+        /// The items keep the markers their source prints: do not number them.
+        literal_markers: bool,
         items: Vec<String>,
         link_density: f32,
         path: Vec<String>,
@@ -357,6 +359,7 @@ fn walk<'a>(
                 push_block(
                     Block::List {
                         ordered: name == "ol",
+                        literal_markers: false,
                         items,
                         link_density: ld,
                         path: current_path(headings),
@@ -496,6 +499,7 @@ fn walk<'a>(
                 push_block(
                     Block::List {
                         ordered: false,
+                        literal_markers: false,
                         items,
                         link_density: 0.0,
                         path: current_path(headings),
