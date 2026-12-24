@@ -1,6 +1,7 @@
 //! The skip predicate: functional pruning. Junk is skipped during
 //! traversal : the tree is never mutated, never re-parsed.
 
+use donsetch_fetch::hydrate::{is_article_detail, is_consent_ui};
 use scraper::ElementRef;
 
 /// Lazily-built `math` selector for the hidden-math exception.
@@ -21,8 +22,8 @@ fn has_math_descendant(el: ElementRef<'_>) -> bool {
 
 const SKIP_TAGS: &[&str] = &[
     "script", "style", "noscript", "template", "svg", "canvas", "iframe", "object", "embed",
-    "button", "input", "select", "textarea", "option", "nav", "aside",
-    "footer",
+    "button", "input", "select", "textarea", "option", "nav",
+    "dialog",
     // NOTE: "form" is NOT here. Old.reddit wraps comment bodies
     // in <form class="usertext"> for the edit feature; skipping
     // <form> nukes all comment text. The form's interactive
@@ -35,10 +36,9 @@ const SKIP_ROLES: &[&str] = &[
     "navigation",
     "banner",
     "contentinfo",
-    "complementary",
     "search",
     "dialog",
-    "alert",
+    "alertdialog",
 ];
 
 /// Class/id fragments that mark boilerplate. Long fragments use
@@ -190,15 +190,14 @@ fn is_negative(el: &scraper::node::Element) -> bool {
     })
 }
 
-/// Hard skip: semantic junk only (tags, hidden, roles).
-/// Class-name heuristics are NOT here : they're too fragile
-/// for hard skips (a "fixed-sidebar" class can sit on the
-/// main container). Use `is_negative` as a score penalty or
-/// a size-gated skip instead.
+/// Skip hidden elements, page controls and known boilerplate. Ambiguous
+/// layout names only affect scoring, never traversal within the article.
 pub fn skip(el: ElementRef<'_>) -> bool {
     let e = el.value();
     let name = e.name();
-    if SKIP_TAGS.contains(&name) {
+    // An alert can be an inline warning. Only a dialog or an identified
+    // consent control is boilerplate on that evidence (#534, #535).
+    if SKIP_TAGS.contains(&name) || is_consent_ui(e) {
         // <svg> can embed MathML-adjacent content, but <math>
         // itself is never junk : the formula is content.
         return true;
@@ -218,6 +217,12 @@ pub fn skip(el: ElementRef<'_>) -> bool {
     if inline_popup(el) {
         return true;
     }
+    let role = e.attr("role").unwrap_or_default().trim();
+    if (matches!(name, "aside" | "footer") || role.eq_ignore_ascii_case("complementary"))
+        && !is_article_detail(e, el.parent().and_then(|n| n.value().as_element()))
+    {
+        return true;
+    }
     // An inactive tab is hidden until its tab is clicked: its panel is
     // the page's content all the same (a pricing page's other plans).
     // A carousel's cloned slide copies a real one and stays skipped.
@@ -231,10 +236,7 @@ pub fn skip(el: ElementRef<'_>) -> bool {
     if e.attr("hidden").is_some() && !has_math_descendant(el) {
         return true;
     }
-    if let Some(role) = e.attr("role")
-        && SKIP_ROLES.contains(&role)
-        && !has_math_descendant(el)
-    {
+    if SKIP_ROLES.iter().any(|r| role.eq_ignore_ascii_case(r)) && !has_math_descendant(el) {
         return true;
     }
     if e.attr("aria-hidden")
@@ -248,6 +250,7 @@ pub fn skip(el: ElementRef<'_>) -> bool {
     if e.attr("class").is_some_and(|c| {
         c.split_whitespace().any(|t| {
             t.eq_ignore_ascii_case("sr-only")
+                || t.eq_ignore_ascii_case("screen-reader-text")
                 || t.eq_ignore_ascii_case("visually-hidden")
                 || t.eq_ignore_ascii_case("visuallyhidden")
         })
@@ -255,17 +258,17 @@ pub fn skip(el: ElementRef<'_>) -> bool {
     {
         return true;
     }
-    if let Some(style) = e.attr("style") {
-        let s: String = style.to_lowercase();
-        if (s.contains("display:none")
-            || s.contains("display: none")
-            || s.contains("visibility:hidden"))
-            && !has_math_descendant(el)
-        {
-            return true;
-        }
-    }
-    false
+    e.attr("style").is_some_and(|style| {
+        style.split(';').any(|decl| {
+            let Some((key, val)) = decl.split_once(':') else {
+                return false;
+            };
+            let value = val.split('!').next().unwrap_or_default().trim();
+            (key.trim().eq_ignore_ascii_case("display") && value.eq_ignore_ascii_case("none"))
+                || (key.trim().eq_ignore_ascii_case("visibility")
+                    && value.eq_ignore_ascii_case("hidden"))
+        })
+    }) && !has_math_descendant(el)
 }
 
 /// A hover popup inside running text: a glossary definition or tooltip
@@ -298,12 +301,8 @@ pub fn negative(el: ElementRef<'_>) -> bool {
     is_negative(el.value())
 }
 
-/// Hard structural negative: the element's ID is a layout-region
-/// name (footer, sidebar, nav...). Unlike classes : where
-/// "fixed-sidebar" may style the main wrapper : an id IS the
-/// region. Such containers are never the main article, at any
-/// size (xkcd's 1000-char id="bottom" link farm outranked the
-/// comic itself).
+/// Region IDs exclude link farms such as xkcd's #bottom unless the
+/// subtree declares a content landmark. #top is just a scroll anchor.
 pub fn structural_negative(el: &scraper::node::Element) -> bool {
     let Some(id) = el.id() else {
         return false;
@@ -320,9 +319,7 @@ pub fn structural_negative(el: &scraper::node::Element) -> bool {
             | "header"
             | "masthead"
             | "breadcrumb"
-            | "top"
             | "topleft"
-            | "topLeft"
             | "leftnav"
             | "rightnav"
             | "sitemap"

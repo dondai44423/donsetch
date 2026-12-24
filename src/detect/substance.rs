@@ -876,6 +876,7 @@ fn region_sizes(doc: &Html) -> (std::collections::HashMap<ego_tree::NodeId, usiz
 
 struct Walk {
     units: Vec<Unit>,
+    has_controls: bool,
     mounts: usize,
     noscript: Vec<String>,
     script_chars: usize,
@@ -893,13 +894,11 @@ fn walk(doc: &Html) -> Walk {
             continue;
         };
         let name = el.name();
-        let is_main = matches!(name, "main" | "article")
-            || el
-                .attr("role")
-                .is_some_and(|r| r.eq_ignore_ascii_case("main"));
-        if is_main {
+        if donsetch_fetch::hydrate::is_content_landmark(el) {
             for anc in node.ancestors() {
-                wraps_main.insert(anc.id());
+                if !wraps_main.insert(anc.id()) {
+                    break;
+                }
             }
             wraps_main.insert(node.id());
         }
@@ -918,6 +917,7 @@ fn walk(doc: &Html) -> Walk {
     let (region_text, body_text) = region_sizes(doc);
     let mut out = Walk {
         units: Vec::new(),
+        has_controls: false,
         mounts: 0,
         noscript: Vec::new(),
         script_chars: 0,
@@ -999,13 +999,21 @@ fn walk(doc: &Html) -> Walk {
                 }
                 Node::Element(el) => {
                     let name = el.name();
+                    // Consent controls can carry paragraphs of real prose
+                    // even when the site's content never arrived (#535).
                     if SKIP.contains(&name) {
+                        continue;
+                    }
+                    if donsetch_fetch::hydrate::is_consent_ui(el) {
+                        out.has_controls = true;
                         continue;
                     }
                     let parent = *ctxs.last().expect("context stack");
                     let mut ctx = parent;
                     next_id += 1;
-                    let role = el.attr("role").unwrap_or("").to_ascii_lowercase();
+                    let role = el.attr("role").unwrap_or("").trim().to_ascii_lowercase();
+                    out.has_controls |=
+                        name == "dialog" || matches!(role.as_str(), "dialog" | "alertdialog");
                     let wraps = wraps_main.contains(&node.id());
                     let class_frame = {
                         let attr = format!(
@@ -1041,7 +1049,7 @@ fn walk(doc: &Html) -> Walk {
                         // prose in it is frame after all.
                         ctx.wrapper = next_id;
                     }
-                    if matches!(name, "main" | "article") || role == "main" {
+                    if donsetch_fetch::hydrate::is_content_landmark(el) {
                         ctx.main = true;
                     }
                     if name == "form" && auth_forms.contains(&node.id()) {
@@ -1360,6 +1368,33 @@ fn label_kind(text: &str) -> Label {
     Label::Entity
 }
 
+// An incident report or a troubleshooting article can quote the exact
+// error a user saw. An independent notice in the same unit still counts.
+fn has_notice(u: &Unit) -> bool {
+    let t = u.text.as_str();
+    let mut notices = NOTICE.find_iter(t).peekable();
+    if notices.peek().is_none() {
+        return false;
+    }
+    if !u.ctx.main || u.ctx.heading != 0 || !is_sentence(t) {
+        return true;
+    }
+    notices.any(|m| {
+        let before = &t[..m.start()];
+        let after = &t[m.end()..];
+        let quoted = before.ends_with(['"', '“', '‘', '\'', '`'])
+            && after.starts_with(['"', '”', '’', '\'', '`'])
+            && before.chars().any(char::is_alphabetic)
+            && after.chars().any(char::is_alphabetic);
+        let past = m.as_str().eq_ignore_ascii_case("temporarily unavailable")
+            && before
+                .split_whitespace()
+                .next_back()
+                .is_some_and(|w| w.eq_ignore_ascii_case("was") || w.eq_ignore_ascii_case("were"));
+        !(quoted || past)
+    })
+}
+
 fn classify(u: &Unit, auth_section: bool, echoes: &HashSet<String>) -> Kind {
     let t = u.text.as_str();
     let lower = t.to_lowercase();
@@ -1383,7 +1418,7 @@ fn classify(u: &Unit, auth_section: bool, echoes: &HashSet<String>) -> Kind {
     if u.ctx.pre && t.split_whitespace().count() >= 2 {
         return Kind::Code;
     }
-    if NOTICE.is_match(t) {
+    if has_notice(u) {
         return Kind::Notice;
     }
     if !t.contains(' ')
@@ -1770,6 +1805,12 @@ pub fn assess(doc: &Html, url: &str) -> Page {
         Verdict::Notice
     } else if (authform || auth >= 3) && auth >= 2 && core <= 1 && listing == 0 {
         Verdict::AuthGate
+    } else if w.has_controls
+        && noscript_text.is_empty()
+        && w.units.iter().all(|u| u.ctx.frame || u.ctx.heading > 0)
+    {
+        // A heading plus a consent panel still has no article or replies.
+        Verdict::Shell
     } else if substance > 0 {
         Verdict::Content
     } else if auth >= 2 && auth >= loading {

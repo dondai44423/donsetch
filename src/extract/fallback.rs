@@ -10,16 +10,6 @@ use super::metadata;
 use super::paginate;
 use super::{ExtractOptions, Extracted};
 
-/// Raw text fallback: strip tags and return visible text as
-/// markdown paragraphs. Used when DonSift's block-based extraction
-/// pipeline fails on complex DOMs. Preserves heading
-/// structure (h1-h6 → # ## ###) and paragraph breaks. Skips
-/// script/style/nav/footer/header/aside/form elements.
-///
-/// Returns None when there's < 200 chars of visible text : the
-/// page is genuinely empty (JS shell or block page).
-// Shared fallback thresholds (E19: duplicated between extract() and
-// text_fallback, guaranteed to drift).
 /// A page below this much extracted text (and no focus query) triggers
 /// the raw-text fallback pass.
 pub const FALLBACK_MIN_TEXT: usize = 200;
@@ -27,6 +17,7 @@ pub const FALLBACK_MIN_TEXT: usize = 200;
 /// (agent signal: this looks like a JS shell).
 pub const FALLBACK_THIN_TEXT: usize = 800;
 
+/// Recover visible paragraphs from an entire document without scoring it.
 pub fn text_fallback(
     html_text: &str,
     meta: &metadata::Meta,
@@ -38,7 +29,19 @@ pub fn text_fallback(
         std::sync::LazyLock::new(|| scraper::Selector::parse("body").expect("static selector"));
     let doc = Html::parse_document(html_text);
     let body = doc.select(&BODY_SEL).next()?;
+    text_from_root(&doc, body, meta, url, opts, max_chars)
+}
 
+/// Keep the selected scope when a short article needs a second pass.
+/// Otherwise a large, unrelated sibling can replace it with page furniture.
+pub(super) fn text_from_root(
+    doc: &Html,
+    body: scraper::ElementRef<'_>,
+    meta: &metadata::Meta,
+    url: &str,
+    opts: &ExtractOptions,
+    max_chars: usize,
+) -> Option<Extracted> {
     let mut paragraphs: Vec<String> = Vec::new();
     let mut current = String::new();
     collect_fallback_text(body, &mut paragraphs, &mut current, 0);
@@ -53,7 +56,7 @@ pub fn text_fallback(
         .collect();
 
     let total_text: usize = paragraphs.iter().map(|p| p.len()).sum();
-    if total_text < 200 {
+    if total_text < FALLBACK_MIN_TEXT {
         return None;
     }
 
@@ -74,7 +77,7 @@ pub fn text_fallback(
     // not serve it as content. Only pages with >= 800 chars of real
     // visible text are non-thin : those are genuinely complex
     // DOMs where block extraction failed but text is real.
-    let lang_info = crate::extract::language::detect(&doc);
+    let lang_info = crate::extract::language::detect(doc);
     Some(Extracted {
         page: None,
         markdown: slice,
@@ -101,17 +104,6 @@ pub fn text_fallback(
         partial: None,
     })
 }
-
-// Non-content tags only. header/footer/nav/aside deliberately
-// NOT skipped: on SPA profile pages (instagram, twitter) the main
-// content lives inside them, and the fallback is the LAST resort
-// - prefer over-collecting (some boilerplate) over failing with
-// "no real content" on a page that renders perfectly (live case:
-// instagram's 972-visible-char profile page, 45 collected).
-const SKIP_FALLBACK_TAGS: &[&str] = &[
-    "script", "style", "noscript", "template", "svg", "canvas", "iframe", "object", "embed",
-    "form", "button", "input", "select", "textarea", "option",
-];
 
 const PARAGRAPH_BREAK_TAGS: &[&str] = &[
     "p",
@@ -147,30 +139,6 @@ fn heading_level(tag: &str) -> Option<usize> {
 /// panic=abort turns into a one-request remote abort.
 const MAX_DEPTH: usize = 300;
 
-fn is_hidden_fallback_el(e: &scraper::node::Element) -> bool {
-    if e.attr("hidden").is_some() || e.attr("aria-hidden") == Some("true") {
-        return true;
-    }
-    if let Some(style) = e.attr("style") {
-        let compact: String = style
-            .chars()
-            .filter(|c| !c.is_ascii_whitespace())
-            .collect::<String>()
-            .to_ascii_lowercase();
-        if compact.contains("display:none") || compact.contains("visibility:hidden") {
-            return true;
-        }
-    }
-    if let Some(class) = e.attr("class")
-        && class
-            .split_whitespace()
-            .any(|c| matches!(c, "sr-only" | "visually-hidden" | "screen-reader-text"))
-    {
-        return true;
-    }
-    false
-}
-
 fn collect_fallback_text(
     el: scraper::ElementRef,
     paragraphs: &mut Vec<String>,
@@ -193,12 +161,14 @@ fn collect_fallback_text(
             }
             Node::Element(e) => {
                 let name = e.name();
-                if SKIP_FALLBACK_TAGS.contains(&name) || is_hidden_fallback_el(e) {
-                    continue;
-                }
                 let Some(child_el) = scraper::ElementRef::wrap(child) else {
                     continue;
                 };
+                // Preserve raw text in profile headers, but never let a short
+                // article pick up a sidebar, ad or dialog the block walk removed.
+                if name == "form" || super::junk::skip(child_el) {
+                    continue;
+                }
                 // Headings: flush, prefix with markdown, recurse
                 if let Some(level) = heading_level(name) {
                     if !current.trim().is_empty() {

@@ -129,7 +129,7 @@ const FETCH_PARAMS: &[ParamSpec] = &[
         kind: ParamKind::StrOrListMax(view::MUST_CONTAIN_MAX_TERMS),
         cli: CliKind::Flag,
         required: false,
-        help: "Check that the page says something, without reading it. A phrase matches case-insensitively, whatever the spacing, line breaks, quote style, dash style or markdown emphasis; /regex/ (flags imsx) matches a pattern. Repeat the flag for up to 8 terms. The answer is one line per term: found, how often, in which sections (sN, as toc numbers them) with short excerpts; or not found, with a hint when the phrase's words are on the page apart. The verdict is MATCH, PARTIAL, NO MATCH, or UNVERIFIED when part of the page could not be read (a missing term may be there). Searches the whole page, or only --section. Not with --focus, --toc, --offset or --since-last.",
+        help: "Check that the page says something, without reading it. A phrase matches case-insensitively, whatever the spacing, line breaks, quote style, dash style or markdown emphasis; /regex/ (flags imsx) matches a pattern. Repeat the flag for up to 8 terms. The answer is one line per term: found, how often, in which sections (sN, as toc numbers them) with short excerpts; or not found, with a hint when the phrase's words are on the page apart. The verdict is MATCH, PARTIAL, NO MATCH, or UNVERIFIED when part of the page could not be read (a missing term may be there). Searches the extracted text, including article notes and forum replies. Use --section to narrow it. Not with --focus, --toc, --offset or --since-last.",
         mcp_help: Some(
             "Presence check: phrase (case/spacing/emphasis ignored), /regex/ (imsx), or up to 8. Returns found ×count, sections (sN), excerpts, or near-miss hint. Verdict match|partial|no_match|unverified. Whole page or section; not with focus/toc/offset/since_last.",
         ),
@@ -929,8 +929,8 @@ pub fn cli_command(tool: &ToolSpec) -> clap::Command {
     let cli_long = match tool.cli_cmd {
         "fetch" => {
             "Read a URL (or several) as clean markdown, or only the part you need. \
---must-contain checks that the page says something without printing it; \
---focus prints only the passages that answer a question; \
+--must-contain checks the text, including notes and replies, without printing the whole page. \
+--focus prints only the passages that answer a question. \
 --toc prints the outline and --section one part of it. \
 Pass a URL from donsetch search to read that result. \
 MCP search handles belong to their server session and cannot be reused \

@@ -1,5 +1,13 @@
 # Changelog
 
+## [5.8.2] - 2026-12-24
+
+### Fixed
+
+- Fetch keeps inline warnings and notes in articles and documentation. Phrase checks find the export instructions on Evoliz and all three callouts in Astro’s environment variables guide (#534).
+- Forum reads include posts, replies and short thread titles on pages such as Proxmox. A cookie panel alone no longer counts as a successful read, including in browser mode (#535).
+- Short pages keep their own text without pulling in hidden notices, ads or sidebar links. Troubleshooting guides and incident reports can quote errors without being mistaken for an outage.
+
 ## [5.8.1] - 2026-12-23
 
 ### Fixed

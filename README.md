@@ -223,7 +223,7 @@ donsetch fetch https://doc.rust-lang.org/std/vec/struct.Vec.html \
   --must-contain with_capacity --must-contain amortized
 ```
 
-Amounts match by value: `15M` can find `EUR 15 000 000`. An unread portion makes an absence check `unverified`; it does not become a false “not found.” Use `--links` when you need citation URLs.
+Phrase checks include visible article notes, warnings and forum replies. Amounts match by value, so `15M` can find `EUR 15 000 000`. If part of the page is unread, a missing phrase stays `unverified`. Use `--links` when you need citation URLs.
 
 [Fetch views, search options, crawl budgets, and result formats →](docs/tools.md)
 

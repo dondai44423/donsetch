@@ -20,6 +20,8 @@ donsetch fetch https://example.com/pricing --must-contain "free tier" --must-con
 
 Returns clean Markdown (or a requested slice) across HTML, PDFs, feeds, JSON, plain text, and site adapters (Reddit, GitHub, Stack Exchange, YouTube, Wikipedia, docs, package registries — marked `via=adapter:…`).
 
+The text searched by `must_contain` and `focus` includes visible article notes, warnings, forum posts and thread titles. A cookie panel alone cannot confirm what a page says, even with `tier2="force"`. Check `content_ok` before treating a missing phrase as evidence.
+
 | MCP argument | CLI flag | Behavior |
 |---|---|---|
 | `url` | Positional URL(s) | 1 to 12 URLs; batch calls apply the same view to each URL |

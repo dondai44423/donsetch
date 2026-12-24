@@ -2260,7 +2260,7 @@ async fn fetch_single_inner(
     // its structure at extraction: authoritative for an HTML read. The text
     // heuristics below stand in only where no verdict exists, and a
     // verdict of content overrides them (a short real page is content).
-    let page_verdict = final_ex.as_ref().and_then(|e| e.page);
+    let mut page_verdict = final_ex.as_ref().and_then(|e| e.page);
     let mut page_content = page_verdict.is_some_and(|v| v.is_content());
     let shell_text = status_2xx
         && !is_pdf_content
@@ -2408,12 +2408,12 @@ async fn fetch_single_inner(
                     }
                     let rendered_login =
                         crate::detect::substance::login_redirect(&url, &rendered_out.url);
-                    let rendered_pv = e.page;
-                    page_content = rendered_pv.is_some_and(|v| v.is_content());
+                    page_verdict = e.page;
+                    page_content = page_verdict.is_some_and(|v| v.is_content());
                     login_redirected = rendered_login;
                     auth_gate = rendered_login
-                        || rendered_pv == Some(crate::detect::substance::Verdict::AuthGate)
-                        || (rendered_pv.is_none()
+                        || page_verdict == Some(crate::detect::substance::Verdict::AuthGate)
+                        || (page_verdict.is_none()
                             && crate::detect::walls::auth_shell(&rendered_out.body));
                     final_fetch = rendered_out.alpn.clone();
                     final_status = rendered_out.status;
@@ -2423,10 +2423,10 @@ async fn fetch_single_inner(
                         daemon.state.lock().await.note_browser_shell_rescue(&host);
                     }
                     out = Some(rendered_out);
+                    shell_like = e.thin;
                     final_ex = Some(e);
                     extraction_wall = None;
                     wall_like = false;
-                    shell_like = false;
                 }
                 Err(extract::ExtractError::Wall(v)) => {
                     extraction_wall = Some(v);

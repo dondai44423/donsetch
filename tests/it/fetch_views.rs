@@ -37,6 +37,27 @@ const OTHER: &str = r#"<html><head><title>Changelog</title></head><body><main><a
 <p>Fixed CVE-2026-12345, a path traversal in the archive extractor that affected every earlier release.</p>
 </article></main></body></html>"#;
 
+// Reduced from Evoliz and Astro (#534). Only the callouts contain the answers.
+const CALLOUTS: &str = r#"<html><body><main><article>
+<h1>Export a file</h1>
+<p>Select the journals to include in your export. After downloading the file, check the list at the end for a description of each journal and the codes used in the report.</p>
+<div class="alert alert-warning" role="alert"><p><strong>Bon à savoir :</strong> Export a partial file.</p><ul><li>Journal de banque</li></ul></div>
+<aside aria-label="Caution" class="starlight-aside starlight-aside--caution"><p aria-hidden="true">Caution</p><p>Configuration files cannot load secrets.</p></aside>
+<aside class="starlight-aside"><p>Install the helper separately.</p></aside>
+<aside class="right-sidebar-container"><p>Sidebar promotion</p></aside>
+<div role="alert" hidden>Invisible toast</div>
+<div role="alertdialog">Dismiss this dialog</div>
+</article></main></body></html>"#;
+
+// XenForo places the consent controls outside the page wrapper (#535).
+const CONSENT: &str = r#"<li class="notice js-notice notice--cookieAdvanced">
+<div class="cookies-main"><p>We use essential cookies to make this site work.</p></div>
+<form id="cookieConsentConfig"><ul class="cookies-options">
+<li>Essential cookies. These cookies are required to enable core functionality such as security, network management, and accessibility.</li>
+<li>Optional cookies. We deliver enhanced functionality for your browsing experience by setting these cookies.</li>
+<li>Third-party cookies. Cookies set by third parties may be required to power functionality in conjunction with our captcha service provider.</li>
+</ul></form></li>"#;
+
 /// The docs site: every request counted, so a refused call can prove it
 /// fetched nothing.
 fn site() -> (String, Arc<AtomicUsize>) {
@@ -58,6 +79,18 @@ fn site() -> (String, Arc<AtomicUsize>) {
                 counter.fetch_add(1, Ordering::SeqCst);
                 let large;
                 let (mime, body) = match path.as_str() {
+                    "/callouts" => ("text/html; charset=utf-8", CALLOUTS),
+                    "/thread" => {
+                        large = format!(
+                            r#"<html><body><div class="p-pageWrapper" id="top">
+                            <article><p>The console stopped working after updating my Mac. Other browsers work fine, and I have checked that all of the certificates are valid.</p></article>
+                            <article><p>Safari 26.1 breaks WebSockets in some cases. Try the latest update and check your network settings.</p></article>
+                            <article><p>The update fixed it.</p></article>
+                            </div><ul>{CONSENT}</ul></body></html>"#
+                        );
+                        ("text/html; charset=utf-8", large.as_str())
+                    }
+                    "/consent" => ("text/html; charset=utf-8", CONSENT),
                     "/valid.pdf" => ("application/pdf", include_str!("../fixtures/worker.pdf")),
                     "/broken.pdf" => ("application/pdf", "%PDF-1.4\ntruncated"),
                     "/large.pdf" => {
@@ -181,6 +214,54 @@ fn temp_dir(tag: &str) -> std::path::PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+#[test]
+fn callout_probes_search_visible_notes_and_ignore_page_controls() {
+    let (base, _) = site();
+    let dir = temp_dir("callouts");
+    let mut s = Session::open(&dir);
+    let url = format!("{base}/callouts");
+    let (meta, text) = s.fetch(json!({
+        "url": url,
+        "must_contain": ["Bon à savoir", "Journal de banque", "Configuration files cannot load secrets", "Install the helper separately"]
+    }));
+    assert_eq!(meta["must_contain"]["verdict"], "match", "{meta} {text}");
+    let (_, text) = s.fetch(json!({"url": url}));
+    assert!(text.contains("**Caution:** Configuration files"), "{text}");
+    for noise in [
+        "Sidebar promotion",
+        "Invisible toast",
+        "Dismiss this dialog",
+    ] {
+        assert!(!text.contains(noise), "{text}");
+    }
+    drop(s);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn thread_posts_survive_page_anchors_and_consent_alone_is_not_an_answer() {
+    let (base, _) = site();
+    let dir = temp_dir("thread");
+    let mut s = Session::open(&dir);
+    let (meta, text) = s.fetch(json!({"url": format!("{base}/thread")}));
+    assert_eq!(meta["content_ok"], true, "{meta}");
+    for post in [
+        "The console stopped",
+        "breaks WebSockets",
+        "The update fixed it",
+    ] {
+        assert!(text.contains(post), "{text}");
+    }
+    assert!(!text.contains("Essential cookies"), "{text}");
+    let (meta, text) = s.fetch(json!({
+        "url": format!("{base}/consent"), "must_contain": "The update fixed it"
+    }));
+    assert_eq!(meta["ok"], false, "{meta} {text}");
+    assert!(!text.contains("NO MATCH"), "{text}");
+    drop(s);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
