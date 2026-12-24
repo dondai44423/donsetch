@@ -16,7 +16,7 @@
 //! prose, never garbage.
 
 use super::fusion::FusionData;
-use super::layout::{Line, Word};
+use super::layout::Line;
 use crate::extract::blocks::Block;
 
 /// (start, len, block) over a slice of lines.
@@ -123,7 +123,7 @@ fn build_table(run: &[Line], fusion: Option<&FusionData>) -> Option<Block> {
     if let Some(f) = fusion {
         for r in &f.rules_v {
             let (x, ry0, ry1) = (r[0], r[1], r[3]);
-            if x > zx0 + 2.0 && x < zx1 - 2.0 && (ry1 - ry0) > zh * 0.4 {
+            if x > zx0 + 2.0 && x < zx1 - 2.0 && ry1.min(zy1) - ry0.max(zy0) > zh * 0.4 {
                 rules_v.push(*r);
             }
         }
@@ -131,7 +131,7 @@ fn build_table(run: &[Line], fusion: Option<&FusionData>) -> Option<Block> {
             let (y, rx0, rx1) = ((r[1] + r[3]) * 0.5, r[0], r[2]);
             // H-rules bounding the zone: generous margins (border rules
             // sit just outside the text bbox).
-            if y > zy0 - zh * 0.2 && y < zy1 + zh * 0.2 && (rx1 - rx0) > zw * 0.5 {
+            if y > zy0 - zh * 0.2 && y < zy1 + zh * 0.2 && rx1.min(zx1) - rx0.max(zx0) > zw * 0.5 {
                 rules_h.push(*r);
             }
         }
@@ -181,11 +181,9 @@ fn build_table(run: &[Line], fusion: Option<&FusionData>) -> Option<Block> {
     for c in chan_centers {
         absorb(&mut cuts, c, None, tol);
     }
-    let mut strong_text = 0usize;
     for (c, n) in &clusters {
         if *n >= need {
             absorb(&mut cuts, *c, None, tol);
-            strong_text += 1;
         } else if let Some(ct) = cuts.iter_mut().find(|ct| (ct.x - *c).abs() <= tol) {
             // Weak text votes can only CONFIRM a pixel-cut.
             ct.votes = ct.votes.saturating_add(1);
@@ -200,7 +198,6 @@ fn build_table(run: &[Line], fusion: Option<&FusionData>) -> Option<Block> {
     if cuts.is_empty() {
         return None;
     }
-    let _ = strong_text;
     let ncols = cuts.len() + 1;
     if ncols > 24 {
         return None;
@@ -228,50 +225,55 @@ fn build_table(run: &[Line], fusion: Option<&FusionData>) -> Option<Block> {
     // ---- assign words into (band, col) -------------------------------------
     // Per band, the active cuts are those whose rule extent COVERS THE
     // WHOLE BAND; a rule that starts/ends mid-band is a colspan there.
-    let active_cuts: Vec<Vec<f32>> = bands
+    // A merged cell occupies the first of its columns. Retain the
+    // original column to the right of each surviving separator.
+    let active_cuts: Vec<Vec<(usize, f32)>> = bands
         .iter()
         .map(|(by0, by1)| {
             cuts.iter()
-                .filter(|c| match c.extent {
+                .enumerate()
+                .filter(|(_, c)| match c.extent {
                     Some((a, b)) => a <= *by0 + 1.0 && b >= *by1 - 1.0,
                     None => true,
                 })
-                .map(|c| c.x)
+                .map(|(i, c)| (i + 1, c.x))
                 .collect()
         })
         .collect();
 
-    let mut table: Vec<Vec<String>> = Vec::with_capacity(bands.len());
+    let mut table = vec![vec![String::new(); ncols]; bands.len()];
     let mut straddle = 0usize;
     let mut total_words = 0usize;
-    for (bi, band) in bands.iter().enumerate() {
-        table.push(vec![String::new(); cuts.len() + 1]);
-        let acuts = &active_cuts[bi];
-        let mut push_line = |l: &Line| {
-            for w in &l.words {
-                total_words += 1;
-                let col = word_col(w, acuts);
-                // Straddle audit only against CUTS THE ROW ACCEPTS.
-                if acuts.iter().any(|&c| w.x0 < c - 0.5 && w.x1 > c + 0.5) {
-                    straddle += 1;
-                }
-                if !table[bi][col].is_empty() {
-                    table[bi][col].push(' ');
-                }
-                table[bi][col].push_str(&w.text);
+    for (i, line) in run.iter().enumerate() {
+        // Grid bands partition the zone. Assign each line once, even
+        // when several physical lines share a row.
+        let bi = if rule_grid {
+            let cy = (line.y0 + line.y1) * 0.5;
+            let index = bands.partition_point(|&(_, end)| end <= cy);
+            let &(start, end) = bands.get(index)?;
+            if !(start..end).contains(&cy) {
+                return None;
             }
-        };
-        if rule_grid {
-            // For band-rows: line belongs to band by center.
-            for l in run {
-                let cy = (l.y0 + l.y1) * 0.5;
-                if cy >= band.0 && cy < band.1 {
-                    push_line(l);
-                }
-            }
+            index
         } else {
-            // For text-rows: one line == one band by construction.
-            push_line(&run[bi]);
+            i
+        };
+        let acuts = &active_cuts[bi];
+        for w in &line.words {
+            total_words += 1;
+            let mid = (w.x0 + w.x1) * 0.5;
+            let col = acuts
+                .iter()
+                .rev()
+                .find(|&&(_, x)| x <= mid)
+                .map_or(0, |&(col, _)| col);
+            if acuts.iter().any(|&(_, c)| w.x0 < c - 0.5 && w.x1 > c + 0.5) {
+                straddle += 1;
+            }
+            if !table[bi][col].is_empty() {
+                table[bi][col].push(' ');
+            }
+            table[bi][col].push_str(&w.text);
         }
     }
 
@@ -286,8 +288,9 @@ fn build_table(run: &[Line], fusion: Option<&FusionData>) -> Option<Block> {
         return None;
     }
 
-    let headers = cells[0].clone();
-    let rows = cells[1..].to_vec();
+    let mut cells = cells.into_iter();
+    let headers = cells.next()?;
+    let rows = cells.collect();
     Some(Block::Table {
         headers,
         rows,
@@ -296,16 +299,9 @@ fn build_table(run: &[Line], fusion: Option<&FusionData>) -> Option<Block> {
     })
 }
 
-fn word_col(w: &Word, cuts: &[f32]) -> usize {
-    let mid = ((w.x0 + w.x1) * 0.5) as f64;
-
-    cuts.iter()
-        .position(|&c| (c as f64) > mid)
-        .unwrap_or(cuts.len())
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::layout::Word;
     use super::*;
     use crate::extract::blocks::Block;
 
@@ -441,6 +437,46 @@ mod tests {
             }
             _ => panic!("expected table"),
         }
+    }
+
+    #[test]
+    fn merged_cells_do_not_shift_later_columns() {
+        let lines = [
+            row(
+                vec![
+                    ("Item", 10.0, 40.0),
+                    ("Count", 90.0, 120.0),
+                    ("Price", 170.0, 200.0),
+                ],
+                10.0,
+                10.0,
+            ),
+            row(
+                vec![
+                    ("Wheel", 10.0, 40.0),
+                    ("2", 90.0, 120.0),
+                    ("100", 170.0, 200.0),
+                ],
+                30.0,
+                10.0,
+            ),
+            row(
+                vec![("Total", 10.0, 120.0), ("100", 170.0, 200.0)],
+                50.0,
+                10.0,
+            ),
+        ];
+        let f = FusionData {
+            rules_h: vec![[5.0, 25.0, 210.0, 26.0], [5.0, 45.0, 210.0, 46.0]],
+            rules_v: vec![[65.0, 5.0, 66.0, 45.0], [145.0, 5.0, 146.0, 65.0]],
+            ..Default::default()
+        };
+        let Block::Table { headers, rows, .. } = build_table(&lines, Some(&f)).unwrap() else {
+            panic!("expected table");
+        };
+        assert_eq!(headers, ["Item", "Count", "Price"]);
+        assert_eq!(rows[0], ["Wheel", "2", "100"]);
+        assert_eq!(rows[1], ["Total", "", "100"]);
     }
 
     #[test]

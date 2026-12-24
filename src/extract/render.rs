@@ -262,7 +262,6 @@ pub fn render(meta: &Meta, url: &str, kept: &[&Block], opts: &super::ExtractOpti
                 out.push_str("\n\n");
             }
             Block::List {
-                ordered,
                 literal_markers,
                 items,
                 link_density,
@@ -278,11 +277,7 @@ pub fn render(meta: &Meta, url: &str, kept: &[&Block], opts: &super::ExtractOpti
                     &mut last_path,
                     &mut last_was_heading,
                 );
-                if *literal_markers {
-                    push_literal_list(&mut out, items);
-                } else {
-                    push_list(&mut out, items, *ordered);
-                }
+                push_list(&mut out, items, *literal_markers);
             }
             Block::Table {
                 headers,
@@ -514,32 +509,10 @@ fn collapse_repeats<'a>(kept: &[&'a Block]) -> (Vec<&'a Block>, Vec<(usize, Stri
     (out, omitted)
 }
 
-/// Emit `list_items` output as markdown: "  " indentation per
-/// nesting level is already in each item; top-level items of an
-/// ordered list are numbered (nested ones get "-"), and the
-/// number counts top-level items only -- nested entries used to
-/// advance it, so "1. First / - Sub / 3. Second".
-pub(crate) fn push_list(out: &mut String, items: &[String], ordered: bool) {
-    let mut n = 0;
+/// List numbers belong to the source and survive filtering and wrapping.
+pub(crate) fn push_list(out: &mut String, items: &[String], literal_markers: bool) {
     for item in items {
-        let indent: String = item.chars().take_while(|c| *c == ' ').collect();
-        let body = item.trim_start();
-        let bullet = if ordered && indent.is_empty() {
-            n += 1;
-            format!("{n}. ")
-        } else {
-            "- ".to_string()
-        };
-        out.push_str(&format!("{indent}{bullet}{body}\n"));
-    }
-    out.push('\n');
-}
-
-/// Emit items that carry their own markers. "2." and "7)" already open a
-/// markdown item; "(a)" does not, so it goes behind a bullet.
-fn push_literal_list(out: &mut String, items: &[String]) {
-    for item in items {
-        if !item.starts_with(|c: char| c.is_ascii_digit()) {
+        if !literal_markers {
             out.push_str("- ");
         }
         out.push_str(item);

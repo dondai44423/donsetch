@@ -3926,3 +3926,122 @@ fn issue_507_image_only_links_and_inline_images_are_preserved() {
         no_links.markdown
     );
 }
+
+#[test]
+fn source_lists_keep_html_counters_and_nested_resets() {
+    let md = extract_html(
+        r#"<article><h1>Procedure</h1>
+        <ol start="7"><li>Check the seals</li><li value="12">Open the hatch
+        <ol type="a" start="26"><li>First check</li><li>Second check</li></ol></li>
+        <li>Finish the procedure</li></ol>
+        <ol reversed><li>Third place</li><li>Second place</li><li>Winner</li></ol>
+        <ol type="I" reversed start="4"><li>First part</li><li>Next part</li></ol>
+        <ul><li value="55">Plain bullet</li></ul></article>"#,
+    )
+    .markdown;
+    for line in [
+        "7. Check the seals",
+        "12. Open the hatch",
+        "  - z. First check",
+        "  - aa. Second check",
+        "13. Finish the procedure",
+        "3. Third place\n2. Second place\n1. Winner",
+        "- IV. First part\n- III. Next part",
+        "- Plain bullet",
+    ] {
+        assert!(md.contains(line), "missing {line:?} in {md}");
+    }
+}
+
+#[test]
+fn source_lists_count_empty_items_but_skip_hidden_content() {
+    let md = extract_html(
+        r#"<article><h1>Steps</h1>
+        <ol start="-1"><li>Minus one</li><li>Zero</li><li></li>
+        <li value="invalid">Two<ul hidden><li>Hidden detail</li></ul></li>
+        <li value="9">Jump</li><li>Next</li></ol></article>"#,
+    )
+    .markdown;
+    assert!(
+        md.contains("- -1. Minus one\n0. Zero\n2. Two\n9. Jump\n10. Next"),
+        "{md}"
+    );
+    assert!(!md.contains("Hidden detail"), "{md}");
+}
+
+#[test]
+fn source_lists_count_suppressed_boxes_but_not_removed_items() {
+    let md = extract_html(
+        r#"<article><h1>Orders</h1>
+        <ol start="4"><li aria-hidden="true" value="8">Hidden reset</li>
+        <li hidden value="33">Hidden step</li><li>Continue here</li>
+        <li style="display: none !important" value="42">Removed step</li>
+        <li>Finish here</li></ol>
+        <ol reversed><li>Third place</li><li style="visibility:hidden">Hidden runner</li>
+        <li hidden>Removed runner</li><li>Winner</li></ol></article>"#,
+    )
+    .markdown;
+    assert!(md.contains("9. Continue here\n10. Finish here"), "{md}");
+    assert!(md.contains("3. Third place\n1. Winner"), "{md}");
+    assert!(!md.contains("Hidden") && !md.contains("Removed"), "{md}");
+}
+
+#[test]
+fn fidelity_hidden_descendants_do_not_leak_into_code_and_indices() {
+    let md = extract_html(
+        r#"<article><h1>Command</h1><p>Use <code>deploy<span hidden>obsolete</span></code>
+        with x<sub>1<span aria-hidden="true">stale</span></sub> as input.</p>
+        <pre>new command<span style="display:none">old command</span></pre></article>"#,
+    )
+    .markdown;
+    for hidden in ["obsolete", "stale", "old command"] {
+        assert!(!md.contains(hidden), "{md}");
+    }
+    for visible in ["deploy", "x_{1}", "new command"] {
+        assert!(md.contains(visible), "{md}");
+    }
+}
+
+#[test]
+fn source_lists_reddit_does_not_repeat_nested_steps() {
+    let html = r#"<html><body><div class="thing link" data-author="a">
+      <a class="title">A real post</a><time class="live-timestamp">1h</time>
+      <div class="usertext-body"><div class="md"><ol start="5"><li>Outer step
+      <ul><li>Nested detail</li></ul></li><li>Final step</li></ol></div></div>
+    </div></body></html>"#;
+    let md = super::reddit::extract(
+        html,
+        "https://old.reddit.com/r/rust/comments/abc/t/",
+        &ExtractOptions::default(),
+    )
+    .unwrap()
+    .markdown;
+    assert_eq!(md.matches("Nested detail").count(), 1, "{md}");
+    assert!(
+        md.contains("5. Outer step\n  - Nested detail\n6. Final step"),
+        "{md}"
+    );
+}
+
+#[test]
+fn fidelity_inline_hidden_markup_cannot_prove_a_claim() {
+    let md = extract_html(
+        r#"<article><h1>Deploy</h1><p>The current package
+        <strong hidden>obsolete build</strong><a href="/old" aria-hidden="true">deprecated link</a>
+        <code style="display:none">hidden command</code><em>works today</em>.</p>
+        <ol><li>Run <b hidden>retired step</b>the installer.</li></ol></article>"#,
+    )
+    .markdown;
+    for absent in [
+        "obsolete build",
+        "deprecated link",
+        "hidden command",
+        "retired step",
+    ] {
+        assert!(!md.contains(absent), "{md}");
+    }
+    assert!(
+        md.contains("works today") && md.contains("Run the installer."),
+        "{md}"
+    );
+}

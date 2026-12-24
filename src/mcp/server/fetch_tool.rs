@@ -2615,7 +2615,7 @@ async fn fetch_single_inner(
     // The document is whole here; the view projects it. OCR text joins the
     // document first, so every view (a probe, focus) searches it too.
     let mut ex = ex;
-    let document = ex.markdown.clone();
+    let original_len = ex.markdown.len();
     let ocr_state = if image_text {
         let (section, state) = image_ocr(daemon, &ex.images).await;
         ex.markdown.push_str(&section);
@@ -2623,18 +2623,7 @@ async fn fetch_single_inner(
     } else {
         None
     };
-    let incomplete = ex
-        .partial
-        .as_ref()
-        .map(|p| match p.items_total {
-            Some(total) => format!("{}: {} of {total} items loaded", p.reason, p.items_found),
-            None => format!("{}: {} items loaded", p.reason, p.items_found),
-        })
-        .or_else(|| {
-            ex.next_offset.map(|_| {
-                format!("the document is longer than the {DOCUMENT_MAX_CHARS}-char read limit")
-            })
-        });
+    let incomplete = incomplete_reason(&ex);
     let replayed = final_fetch == REPLAY;
     let rendered = extract::view::render_with_lang(
         &ex.markdown,
@@ -2643,7 +2632,10 @@ async fn fetch_single_inner(
         Some(&ex.lang),
         replayed,
     );
-    ex.markdown = rendered.text;
+    // History compares the source without optional image OCR. Reuse the
+    // extraction buffer instead of copying the entire page for each view.
+    let mut document = std::mem::replace(&mut ex.markdown, rendered.text);
+    document.truncate(original_len);
     ex.next_offset = rendered.next_offset;
     ex.tokens_est = ex.markdown.len() / 4;
 
@@ -3484,6 +3476,20 @@ fn tier2_reserve_ms(daemon: &Arc<Daemon>, host: &str) -> u64 {
     cfg.deadline_floor_ms + tier.launch_ms_worst()
 }
 
+/// Decide completeness before a reading view replaces the source offset.
+fn incomplete_reason(ex: &extract::Extracted) -> Option<String> {
+    ex.partial
+        .as_ref()
+        .map(|p| match p.items_total {
+            Some(total) => format!("{}: {} of {total} items loaded", p.reason, p.items_found),
+            None => format!("{}: {} items loaded", p.reason, p.items_found),
+        })
+        .or_else(|| {
+            ex.next_offset
+                .map(|_| "the document exceeded the read limit".to_string())
+        })
+}
+
 /// The optional unlocker (Bright Data Web Unlocker): when a local fetch hits a
 /// hard wall (Challenge/Blocked), hand the URL to the paid API once. Opt-in via
 /// `donsetch keys add unlocker <key>`; no key = inert, returns None. A challenge
@@ -3563,9 +3569,15 @@ pub(super) async fn try_bypass(
         trace.step("bypass", "unlocker", &msg, t0.elapsed().as_millis());
         return None;
     }
-    // The unlocker returns the whole page; the caller's view is still the
-    // caller's view. Apply the same projection every local read gets.
-    let rendered = extract::view::render(&ex.markdown, view, None);
+    // The provider may have delivered a full response that extraction
+    // could only read in part. Missing terms then remain unverified.
+    let rendered = extract::view::render_with_lang(
+        &ex.markdown,
+        view,
+        incomplete_reason(&ex).as_deref(),
+        Some(&ex.lang),
+        false,
+    );
     ex.markdown = rendered.text;
     ex.next_offset = rendered.next_offset;
     ex.tokens_est = ex.markdown.len() / 4;
@@ -4108,12 +4120,11 @@ pub(super) fn apply_page_history(
         ),
         Some(p) if complete && p.text.is_some() => {
             let old = p.text.as_deref().unwrap_or("");
-            let kind = crate::pages::history::classify_change(old, ex_markdown);
-            let delta = crate::pages::history::section_delta_report(old, ex_markdown);
-            let excerpt = crate::pages::history::changed_excerpt(old, ex_markdown, 2_000);
+            let (kind, delta, excerpt) =
+                crate::pages::history::compare(old, ex_markdown, since_last);
             (
                 kind.label().to_string(),
-                Some(delta),
+                delta,
                 excerpt,
                 now_unix().saturating_sub(p.at),
             )
@@ -4594,6 +4605,20 @@ mod bypass_content_tests {
                         .unwrap()
                         .contains("Reliable delivery")
                 );
+                // Simulate hitting the document limit before projection. The
+                // phrase is absent in the prefix and present in the complete page.
+                for (limit, verdict) in [(200, "unverified"), (16_000, "match")] {
+                    let (mut opts, view) =
+                        fetch_view(&json!({"must_contain": "stale pending operation"})).unwrap();
+                    opts.max_chars = Some(limit);
+                    let reply = try_bypass(&daemon, &url, &opts, &view, &mut trace)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        reply["structuredContent"]["must_contain"]["verdict"], verdict,
+                        "{reply}"
+                    );
+                }
             } else {
                 // The fixture listener is gone: a stale cache would return Ok.
                 assert!(

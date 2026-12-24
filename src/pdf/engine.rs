@@ -184,7 +184,7 @@ fn decode_utf16_from_byte_count(buf: &[u16], byte_count: usize) -> String {
 pub fn is_dingbat_family(name: &str) -> bool {
     let n = name.to_lowercase();
     n.contains("wingdings")
-        || n.contains("zapf")
+        || n.contains("dingbats")
         || n.contains("webdings")
         || n.contains("marlett")
         || n.contains("monotype sorts")
@@ -199,19 +199,18 @@ pub const DONSETCH_MONO_HINT: u32 = 0x8000_0000;
 
 fn mono_font_name(name: &str) -> bool {
     let n = name.to_lowercase();
-    n.contains("mono")
+    // "Monotype" names the foundry, and "Unicode" describes coverage.
+    // Neither implies a fixed-pitch face.
+    n.split("monotype").any(|part| part.contains("mono"))
         || n.contains("courier")
         || n.contains("consol")
-        || n.contains("code")
+        || n.split("unicode").any(|part| part.contains("code"))
         || n.contains("menlo")
         || n.contains("monaco")
         || n.contains("terminal")
         || n.contains("typewriter")
         || n.contains("mplus1m")
-        || n.contains("source code")
-        || n.contains("inconsolata")
         || n.contains("jetbrains")
-        || n.contains("fira code")
 }
 
 /// Is the glyph's font family a monospace font? `family` is an index
@@ -777,6 +776,30 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_typefaces_are_not_code_or_symbols_by_name_overlap() {
+        for name in [
+            "ArialUnicodeMS",
+            "Lucida Sans Unicode",
+            "Monotype Corsiva",
+            "MonotypeGaramond",
+        ] {
+            assert!(!mono_font_name(name), "{name}");
+        }
+        for name in [
+            "FiraCode",
+            "Source Code Pro",
+            "Monotype Sans Mono",
+            "Consolas",
+        ] {
+            assert!(mono_font_name(name), "{name}");
+        }
+        assert!(!is_dingbat_family("ZapfChancery-MediumItalic"));
+        assert!(!is_dingbat_family("Zapfino"));
+        assert!(is_dingbat_family("ZapfDingbats"));
+        assert!(is_dingbat_family("ITC Zapf Dingbats"));
+    }
 
     // A glyph whose font has no PDFium-reportable name reaches the
     // mono check with family==0 while the interned `fonts` list is

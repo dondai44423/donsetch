@@ -146,7 +146,16 @@ pub fn classify(pages: &[PageLines], ordered_by_page: &[Vec<Line>], ctx: &FontCt
             continue;
         }
         let fusion = pages[pi].fusion.as_ref();
+        let boundary = blocks.len();
         classify_page_fused(lines, ctx, n_pages > 1, &mut blocks, fusion);
+        if pi > 0
+            && pages[pi - 1].index + 1 == pages[pi].index
+            && let Some(prev) = ordered_by_page[pi - 1].last()
+            && prev.font == lines[0].font
+            && (prev.size - lines[0].size).abs() <= 0.9
+        {
+            merge_continuation(&mut blocks, boundary);
+        }
         if crate::config::cfg().debug.pdf {
             crate::diag!(
                 "[classify] page {pi}/{} done ({} blocks)",
@@ -156,8 +165,6 @@ pub fn classify(pages: &[PageLines], ordered_by_page: &[Vec<Line>], ctx: &FontCt
         }
     }
 
-    // Cross-page paragraph continuation.
-    merge_continuations(&mut blocks);
     blocks
 }
 
@@ -216,7 +223,7 @@ fn classify_page_fused(
             // following lines: same list (marker), continuation (indent),
             while j < lines.len() {
                 let l2 = &lines[j];
-                if breaks_band(line, l2) {
+                if breaks_band(line, l2) || l2.mono || is_heading(l2, ctx) {
                     break;
                 }
                 if let Some((m2, rest2)) = list_marker(&l2.text) {
@@ -228,10 +235,11 @@ fn classify_page_fused(
                     break;
                 }
                 // continuation line: indented relative to the marker column
-                if l2.x0 > line.x0 + 0.5 && !l2.mono && gap_ok(&lines[j - 1], l2) {
+                if l2.x0 > line.x0 + 0.5 && gap_ok(&lines[j - 1], l2) {
                     if let Some(last) = items.last_mut() {
-                        last.push(' ');
-                        last.push_str(l2.text.trim());
+                        let next = l2.text.trim();
+                        last.push_str(join_separator(last, next));
+                        last.push_str(next);
                     }
                     j += 1;
                     continue;
@@ -356,7 +364,7 @@ fn continue_paragraph(prev: &Line, next: &Line, ctx: &FontCtx, multi_page: bool)
         return false;
     }
     if multi_page && next.page != prev.page {
-        return false; // page break: merge handled by merge_continuations
+        return false; // page break: merge handled by merge_continuation
     }
     let size_delta = (next.size - prev.size).abs();
     if size_delta > 0.35 * ctx.body_size.max(1.0) {
@@ -406,9 +414,11 @@ fn list_marker(text: &str) -> Option<(Option<&str>, &str)> {
     None
 }
 
-/// The text of a list item, behind the marker the document prints for it.
+/// Emit an enum verbatim, with a Markdown bullet if it cannot open
+/// a list itself. Unordered lists get their bullets from the renderer.
 fn item_text(marker: Option<&str>, rest: &str) -> String {
     match marker {
+        Some(marker) if marker.starts_with('(') => format!("- {marker} {rest}"),
         Some(marker) => format!("{marker} {rest}"),
         None => rest.to_string(),
     }
@@ -648,7 +658,7 @@ fn heading_level(l: &Line, ctx: &FontCtx) -> u8 {
         // rank by position in ladder
         for (rank, &s) in ctx.ladder.iter().enumerate() {
             if (l.size - s).abs() < 0.5 {
-                level = (rank as u8 + 1).min(6);
+                level = (rank + 1).min(6) as u8;
                 break;
             }
         }
@@ -709,35 +719,19 @@ fn numbered_depth(t: &str) -> Option<usize> {
 
 /// Merge a trailing paragraph of a page with a leading paragraph of the
 /// next page when the fonts agree and the text flows.
-fn merge_continuations(blocks: &mut Vec<Block>) {
-    let mut i = 0;
-    while i + 1 < blocks.len() {
-        let merge_md = {
-            let (a, b) = (&blocks[i], &blocks[i + 1]);
-            match (a, b) {
-                (Block::Para { md: ma, .. }, Block::Para { md: mb, .. }) => {
-                    // Heuristic: join when `a` doesn't end like a paragraph
-                    // end (no sentence-final punctuation) OR `mb` starts
-                    // lowercase. (kept conservative)
-                    let a_open = !ma.trim_end().ends_with(['.', '!', '?', ':', ';']);
-                    let b_lower = mb.chars().next().map(|c| c.is_lowercase()).unwrap_or(false);
-                    if a_open || b_lower {
-                        Some(format!("{} {}", ma.trim_end(), mb.trim_start()))
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            }
-        };
-        if let Some(md) = merge_md {
-            if let Some(Block::Para { md: ma, .. }) = blocks.get_mut(i) {
-                *ma = md;
-            }
-            blocks.remove(i + 1);
-        } else {
-            i += 1;
-        }
+fn merge_continuation(blocks: &mut Vec<Block>, boundary: usize) {
+    let (before, after) = blocks.split_at_mut(boundary);
+    let (Some(Block::Para { md: left, .. }), Some(Block::Para { md: right, .. })) =
+        (before.last_mut(), after.first())
+    else {
+        return;
+    };
+    if !left.ends_with(['.', '!', '?', ':', ';', '。', '！', '？'])
+        || right.starts_with(char::is_lowercase)
+    {
+        left.push_str(join_separator(left, right));
+        left.push_str(right);
+        blocks.remove(boundary);
     }
 }
 

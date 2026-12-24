@@ -65,19 +65,18 @@ pub struct FormWidget {
     pub kind: WidgetKind,
     pub name: String,
     pub value: String,
-    /// The export/"on" value for checkboxes and radio buttons ("Off" here
-    /// means unchecked).
+    /// The export label of this checkbox or radio button.
     pub export_value: String,
+    /// Selection is per widget. The field value is shared by the group.
+    pub checked: bool,
     pub read_only: bool,
     pub required: bool,
 }
 
 impl FormWidget {
-    /// Is this checkable widget currently on?
+    /// True only for the selected checkable widget, even in a shared field.
     pub fn checked(&self) -> bool {
-        matches!(self.kind, WidgetKind::Checkbox | WidgetKind::RadioButton)
-            && !self.value.is_empty()
-            && self.value != "Off"
+        self.checked
     }
 
     /// Display name: Acrobat chains field names as
@@ -115,6 +114,10 @@ impl FormWidget {
                     self.export_value.as_str()
                 };
                 s.push_str(&format!("- {marker} {label}"));
+                // Unrelated fields often share an export value such as "Yes".
+                if !name.is_empty() && label != name {
+                    s.push_str(&format!(" ({name})"));
+                }
             }
             WidgetKind::TextField | WidgetKind::ListBox | WidgetKind::ComboBox => {
                 if self.value.is_empty() {
@@ -186,6 +189,19 @@ fn field_string(
 pub(crate) unsafe fn collect_widgets(handle: FpdfFormhandle, page: FpdfPage) -> Vec<FormWidget> {
     let n = unsafe { FPDFPage_GetAnnotCount(page) };
     let mut out = Vec::new();
+    if n <= 0 {
+        return out;
+    }
+    // Per-widget state and export values require a loaded form page view.
+    // Balance its lifetime inside the page and form guards in load_document.
+    struct FormPage(FpdfPage, FpdfFormhandle);
+    impl Drop for FormPage {
+        fn drop(&mut self) {
+            unsafe { FORM_OnBeforeClosePage(self.0, self.1) };
+        }
+    }
+    unsafe { FORM_OnAfterLoadPage(page, handle) };
+    let _view = FormPage(page, handle);
     for i in 0..n {
         let annot = unsafe { FPDFPage_GetAnnot(page, i) };
         if annot.is_null() {
@@ -202,7 +218,15 @@ pub(crate) unsafe fn collect_widgets(handle: FpdfFormhandle, page: FpdfPage) -> 
         let flags = unsafe { FPDFAnnot_GetFormFieldFlags(handle, annot) };
         let name = field_string(handle, annot, FPDFAnnot_GetFormFieldName);
         let value = field_string(handle, annot, FPDFAnnot_GetFormFieldValue);
-        let export_value = field_string(handle, annot, FPDFAnnot_GetFormFieldExportValue);
+        let (export_value, checked) =
+            if matches!(kind, WidgetKind::Checkbox | WidgetKind::RadioButton) {
+                (
+                    field_string(handle, annot, FPDFAnnot_GetFormFieldExportValue),
+                    unsafe { FPDFAnnot_IsChecked(handle, annot) } != 0,
+                )
+            } else {
+                (String::new(), false)
+            };
         if rect_ok {
             out.push(FormWidget {
                 left: rect.left,
@@ -213,6 +237,7 @@ pub(crate) unsafe fn collect_widgets(handle: FpdfFormhandle, page: FpdfPage) -> 
                 name: name.trim().to_string(),
                 value: value.trim().to_string(),
                 export_value: export_value.trim().to_string(),
+                checked,
                 read_only: (flags as u32 & 0x1) != 0,
                 required: (flags as u32 & 0x2) != 0,
             });
@@ -236,9 +261,25 @@ mod tests {
             name: name.to_string(),
             value: String::new(),
             export_value: String::new(),
+            checked: false,
             read_only: false,
             required: false,
         }
+    }
+
+    #[test]
+    fn checkboxes_keep_field_names_when_export_values_repeat() {
+        let mut field = widget("Consent");
+        field.kind = WidgetKind::Checkbox;
+        field.export_value = "Yes".into();
+        field.checked = true;
+        assert_eq!(field.markdown_line(), "- [x] Yes (Consent)");
+        field.name = "Subscribe".into();
+        field.checked = false;
+        assert_eq!(field.markdown_line(), "- [ ] Yes (Subscribe)");
+        // No duplicated field name when it is also the option label.
+        field.export_value = field.name.clone();
+        assert_eq!(field.markdown_line(), "- [ ] Subscribe");
     }
 
     #[test]

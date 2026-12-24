@@ -54,11 +54,33 @@ fn norm_key(t: &str) -> String {
 /// half of its word bigrams are frequent in its band: carried by that band
 /// on at least three of the first six pages. Lines set at 1.18 times the
 /// document's dominant text size or larger are left out of that bigram
-/// test.
+/// test and keep their digits when testing for recurrence.
 pub fn suppress_furniture(pages: &mut [PageLines]) {
     if pages.len() < 4 {
         return;
     }
+    // A running page number can vary. A digit in a title can be the
+    // only distinction between sections ("Article 1", "Article 2").
+    let body = {
+        let interior: Vec<_> = pages
+            .iter()
+            .flat_map(|p| {
+                p.lines
+                    .iter()
+                    .filter(|l| l.y1 > p.height * 0.10 && l.y0 < p.height * 0.92)
+            })
+            .collect();
+        super::blocks::font_ctx(&interior).body_size.max(0.1)
+    };
+    let heading_size = |l: &Line| l.size / body >= 1.18;
+    let key_for = |l: &Line| {
+        let key = norm_key(&l.text);
+        if heading_size(l) && key.contains('#') && !is_page_number(&key) {
+            l.text.trim().to_lowercase()
+        } else {
+            key
+        }
+    };
     let mut hist: std::collections::HashMap<(String, u8), usize> = std::collections::HashMap::new(); // (normtext, 0=top|1=bottom) -> page count
     for p in pages.iter() {
         let mut seen_here: std::collections::HashSet<(String, u8)> =
@@ -71,7 +93,7 @@ pub fn suppress_furniture(pages: &mut [PageLines]) {
             } else {
                 continue;
             };
-            let key = (norm_key(&l.text), band);
+            let key = (key_for(l), band);
             if seen_here.insert(key.clone()) {
                 *hist.entry(key).or_default() += 1;
             }
@@ -90,7 +112,7 @@ pub fn suppress_furniture(pages: &mut [PageLines]) {
             };
             match band {
                 Some(b) => {
-                    let key = (norm_key(&l.text), b);
+                    let key = (key_for(l), b);
                     let recurs = hist.get(&key).map(|n| *n >= need).unwrap_or(false);
                     // Keep: not a page number, not recurring furniture.
                     !is_page_number(&key.0) && !recurs
@@ -124,11 +146,6 @@ pub fn suppress_furniture(pages: &mut [PageLines]) {
     // is 11 pt bold over a 10 pt body. A title that repeats exactly on most
     // pages is still pass 1's to drop.
     if pages.len() >= 4 {
-        let body = {
-            let all: Vec<&Line> = pages.iter().flat_map(|p| p.lines.iter()).collect();
-            super::blocks::font_ctx(&all).body_size.max(0.1)
-        };
-        let heading_size = |l: &Line| l.size / body >= 1.18;
         let mut bfreq: [std::collections::HashMap<String, usize>; 2] = [
             std::collections::HashMap::new(),
             std::collections::HashMap::new(),
@@ -475,6 +492,11 @@ mod furniture_tests {
             "Goals of the Design",
             "Review of the Design",
         ]);
+    }
+
+    #[test]
+    fn titles_that_differ_only_by_number_survive() {
+        assert_titles_survive(&["Q1 Revenue", "Q2 Revenue", "Q3 Revenue", "Q4 Revenue"]);
     }
 
     #[test]

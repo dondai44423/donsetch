@@ -231,7 +231,7 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
                 )
             })
             .count();
-        sample.chars().count() > 0 && cjk * 10 > sample.chars().count()
+        cjk * 10 > sample.chars().count()
     };
     // Rec-space arbitration: FONT NAMES are the honest script signal
     // (they survive broken ToUnicode maps; glyph codepoints don't).
@@ -363,13 +363,21 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
                     // `pi` is a document page index, but `pages` holds only
                     // the pages that loaded: after a page PDFium could not
                     // load, a page's position is no longer its index.
-                    let Some(at) = pages.iter().position(|p| p.index == *pi) else {
+                    let Ok(at) = pages.binary_search_by_key(pi, |p| p.index) else {
                         continue;
                     };
                     let t0 = std::time::Instant::now();
                     let hint = decided_hint.unwrap_or(script_hint);
                     match ocr::ocr_page(&bmp, hint) {
                         Ok((olines, kind)) if !olines.is_empty() => {
+                            let (pw, ph) = (bmp.page_w_pt, bmp.page_h_pt);
+                            let pc = ocr::lines_to_chars(&olines, *pi, pw, ph);
+                            let mut pl = layout::assemble(pc);
+                            // Tiny boxes and unmapped glyphs can leave no readable
+                            // text. Keep the original layer and its partial status.
+                            if pl.lines.is_empty() {
+                                continue;
+                            }
                             // First page of a cascaded doc locks the winner.
                             if decided_hint.is_none() {
                                 decided_hint = Some(kind);
@@ -388,10 +396,7 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
                             ocr_conf_sum += conf;
                             ocr_conf_pages += 1;
                             ocr_page_conf.insert(*pi, conf);
-                            let (pw, ph) = (bmp.page_w_pt, bmp.page_h_pt);
-                            let pc = ocr::lines_to_chars(&olines, *pi, pw, ph);
-                            let mut pl = layout::assemble(pc);
-                            pl.fusion = pages[at].fusion.clone();
+                            pl.fusion = pages[at].fusion.take();
                             if let Some(f) = pl.fusion.as_mut() {
                                 f.garbage_ratio = 1.0;
                             }
@@ -487,7 +492,11 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
             raw.page_count
         ));
     }
-    if pages.iter().all(|p| p.lines.is_empty()) && images == 0 && raw.page_count > 0 {
+    if all_widgets.is_empty()
+        && pages.iter().all(|p| p.lines.is_empty())
+        && images == 0
+        && raw.page_count > 0
+    {
         notes.push("no extractable text found in this PDF".to_string());
     }
     if rotated_pages > 0 {

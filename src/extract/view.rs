@@ -249,7 +249,13 @@ fn heading_of(line: &str) -> Option<(u8, &str)> {
     if !(1..=6).contains(&hashes) || !line[hashes..].starts_with(' ') {
         return None;
     }
-    let text = line[hashes..].trim().trim_end_matches('#').trim();
+    let title = line[hashes..].trim();
+    let before_hashes = title.trim_end_matches('#');
+    let text = if before_hashes.is_empty() || before_hashes.ends_with([' ', '\t']) {
+        before_hashes.trim_end()
+    } else {
+        title
+    };
     (!text.is_empty()).then_some((hashes as u8, text))
 }
 
@@ -684,6 +690,24 @@ fn frontmatter_end(text: &str) -> usize {
     yaml_frontmatter_end(text, at)
 }
 
+/// The intro followed by each heading and its own text, excluding child
+/// sections. History and the reading views must agree on heading boundaries.
+pub(crate) fn section_bodies(text: &str) -> Vec<(u8, String, &str)> {
+    let doc = Doc::parse(text);
+    let mut parts = Vec::with_capacity(doc.headings.len() + 1);
+    let mut at = 0;
+    let mut level = 0;
+    let mut title = "(intro)".to_string();
+    for h in doc.headings {
+        parts.push((level, title, &text[at..h.start]));
+        level = h.level;
+        title = h.text;
+        at = h.heading_end;
+    }
+    parts.push((level, title, &text[at..]));
+    parts
+}
+
 fn size_label(chars: usize) -> String {
     if chars >= 1000 {
         format!("{:.1}k", chars as f64 / 1000.0)
@@ -793,7 +817,7 @@ struct TableRow {
     row: String,
 }
 
-fn list_item(line: &str) -> Option<usize> {
+pub(crate) fn list_item(line: &str) -> Option<usize> {
     let t = line.trim_start();
     let indent = line.len() - t.len();
     let bullet = t.starts_with("- ") || t.starts_with("* ") || t.starts_with("+ ");
@@ -2908,5 +2932,19 @@ Body text.
         assert_eq!(doc.body, 0);
         let names: Vec<&str> = doc.headings.iter().map(|h| h.text.as_str()).collect();
         assert_eq!(names, ["Intro Heading"]);
+    }
+
+    #[test]
+    fn fidelity_headings_keep_trailing_hashes_that_are_part_of_a_word() {
+        assert!(heading_of("## ###").is_none());
+        assert_eq!(heading_of("## #include"), Some((2, "#include")));
+        let doc = Doc::parse("## C#\nText\n## F# ###\nText\n## C ###\nText");
+        assert_eq!(
+            doc.headings
+                .iter()
+                .map(|h| h.text.as_str())
+                .collect::<Vec<_>>(),
+            ["C#", "F#", "C"]
+        );
     }
 }

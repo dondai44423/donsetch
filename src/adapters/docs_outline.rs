@@ -154,7 +154,7 @@ pub fn extract(html: &str, url: &str, opts: &ExtractOptions) -> Option<Extracted
             "ul" | "ol" => {
                 let (items, _) = crate::extract::blocks::list_items(el, url, &body_opts, 0);
                 if !items.is_empty() {
-                    crate::extract::render::push_list(&mut body, &items, el.value().name() == "ol");
+                    crate::extract::render::push_list(&mut body, &items, true);
                 }
             }
             _ => {

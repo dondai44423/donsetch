@@ -294,6 +294,8 @@ unsafe extern "C" {
         form_info: *mut FpdfFormfillInfo,
     ) -> FpdfFormhandle;
     pub fn FPDFDOC_ExitFormFillEnvironment(form_handle: FpdfFormhandle);
+    pub fn FORM_OnAfterLoadPage(page: FpdfPage, handle: FpdfFormhandle);
+    pub fn FORM_OnBeforeClosePage(page: FpdfPage, handle: FpdfFormhandle);
     pub fn FPDFPage_GetAnnotCount(page: FpdfPage) -> c_int;
     pub fn FPDFPage_GetAnnot(page: FpdfPage, index: c_int) -> FpdfAnnotation;
     pub fn FPDFPage_CloseAnnot(annot: FpdfAnnotation);
@@ -301,6 +303,7 @@ unsafe extern "C" {
     pub fn FPDFAnnot_GetRect(annot: FpdfAnnotation, rect: *mut FsRect) -> c_int;
     pub fn FPDFAnnot_GetFormFieldType(handle: FpdfFormhandle, annot: FpdfAnnotation) -> c_int;
     pub fn FPDFAnnot_GetFormFieldFlags(handle: FpdfFormhandle, annot: FpdfAnnotation) -> c_int;
+    pub fn FPDFAnnot_IsChecked(handle: FpdfFormhandle, annot: FpdfAnnotation) -> c_int;
     pub fn FPDFAnnot_GetFormFieldName(
         handle: FpdfFormhandle,
         annot: FpdfAnnotation,

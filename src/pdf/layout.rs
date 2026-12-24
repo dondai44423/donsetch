@@ -54,8 +54,13 @@ pub struct PageLines {
     pub fusion: Option<crate::pdf::fusion::FusionData>,
 }
 
-/// Map unusual glyphs to readable text; returns the number of output
-/// chars (0 = drop).
+/// Logical word boundaries can be explicit even when two advances touch.
+/// Exclude the synthetic CR/LF controls PDFium puts between runs.
+fn word_space(cp: char) -> bool {
+    cp == '\t' || (cp.is_whitespace() && !cp.is_control())
+}
+
+/// Map unusual glyphs to readable text.
 fn normalize_glyph(cp: char, out: &mut String) {
     // Ligatures & friends.
     let repl: &str = match cp {
@@ -70,7 +75,7 @@ fn normalize_glyph(cp: char, out: &mut String) {
         '\u{2018}' | '\u{2019}' => "'",
         '\u{201C}' | '\u{201D}' => "\"",
         '\u{2013}' | '\u{2014}' => "-",
-        '\u{00A0}' | '\u{3000}' => " ",
+        c if word_space(c) => " ",
         _ => "",
     };
     if !repl.is_empty() {
@@ -83,14 +88,13 @@ fn normalize_glyph(cp: char, out: &mut String) {
         || c == 0x200B
         || c == 0xFEFF
         || (0xE000..=0xF8FF).contains(&c)
-        || (c < 0x20 && cp != '\t')
+        || c < 0x20
         || cp == '\u{FFFD}';
     if !drop {
         out.push(cp);
     }
 }
 
-/// Fonts whose glyphs are pictures, not text (checkboxes, logo marks,
 /// Assemble one page's chars into horizontal lines (Rot::Horiz bucket
 /// only for now; vertical lanes arrive with vertical-CJK support).
 pub fn assemble(page: PageChars) -> PageLines {
@@ -308,33 +312,32 @@ fn build_line(cluster: &[&PdfChar], page_index: usize) -> Line {
     // a font-size fraction alone splits numbers and citations apart
     // ("[1 8]", "41 .8") in LaTeX-set PDFs, where a kern gap inside a
     // token is wider than 0.16 em.
-    let dominant_size = {
-        let mut votes: Vec<(u32, f32, usize)> = Vec::new();
-        for c in &reals {
-            let q = (c.size * 4.0).round() as u32;
-            match votes.iter_mut().find(|(v, _, _)| *v == q) {
-                Some(e) => e.2 += 1,
-                None => votes.push((q, c.size, 1)),
-            }
+    let mut size_count: Vec<(u32, f32, usize)> = Vec::new();
+    for c in &reals {
+        let q = (c.size * 4.0).round() as u32;
+        match size_count.iter_mut().find(|(v, _, _)| *v == q) {
+            Some(e) => e.2 += 1,
+            None => size_count.push((q, c.size, 1)),
         }
-        votes
-            .into_iter()
-            .max_by_key(|(_, _, n)| *n)
-            .map(|(_, s, _)| s)
-    };
+    }
+    let dominant_size = size_count
+        .iter()
+        .max_by_key(|(_, _, n)| *n)
+        .map(|(_, s, _)| *s);
     let space_gap = dominant_size.map(|s| word_space_threshold(&g, s));
 
     // Decoration-space x-positions within this line (Chromium prints
     // these at font-run boundaries; used as break evidence for small
     // Latin gaps such as word-boundaries it inserted spacing at).
-    let decor_spaces: Vec<f32> = cluster
+    let mut decor_spaces: Vec<f32> = cluster
         .iter()
         .filter(|c| c.cp == ' ')
         .map(|c| (c.x0 + c.x1) * 0.5)
+        .filter(|x| x.is_finite())
         .collect();
+    decor_spaces.sort_unstable_by(f32::total_cmp);
 
     // Dominant stats by glyph count.
-    let mut size_count: Vec<(u32, f32, usize)> = Vec::new(); // quantized size → count
     let mut weight_votes: Vec<(i32, usize)> = Vec::new();
     let mut font_votes: Vec<(u16, usize)> = Vec::new();
     let mut mono_glyphs = 0usize;
@@ -379,14 +382,16 @@ fn build_line(cluster: &[&PdfChar], page_index: usize) -> Line {
             let pair_cjk = is_han_kana(prev_cp) && is_han_kana(c.cp);
             let pair_deva = is_devanagari(prev_cp) && is_devanagari(c.cp);
             let mix_cjk = is_han_kana(prev_cp) || is_han_kana(c.cp);
+            // The gap's left edge never moves backwards. Skip decorations
+            // to its left without scanning the whole line per glyph.
+            let from = decor_spaces.partition_point(|&sx| sx <= prev_spacing_x1 - 0.5);
             let decor = decor_spaces
-                .iter()
-                .any(|&sx| sx > prev_spacing_x1 - 0.5 && sx < c.spacing_x().0 + 0.5);
-            // A real space glyph reaching this position is a hard break.
-            let real_space = prev_cp == ' ' && space_width_real(reals[i - 1]);
-            let break_here = if real_space {
-                // Loose bounds can touch after an actual space. Its
-                // advance still separates words and their table geometry.
+                .get(from)
+                .is_some_and(|&sx| sx < c.spacing_x().0 + 0.5);
+            // Close the word BEFORE a space so the geometry measures
+            // just the word. Normalization alone loses all but its last
+            // token when a table cell contains a non-breaking space.
+            let break_here = if word_space(c.cp) {
                 true
             } else if pair_cjk {
                 false
@@ -413,11 +418,6 @@ fn build_line(cluster: &[&PdfChar], page_index: usize) -> Line {
         }
         glyph_count += 1;
 
-        let qs = (c.size * 4.0).round() as u32; // quarter-point buckets
-        match size_count.iter_mut().find(|(q, _, _)| *q == qs) {
-            Some(e) => e.2 += 1,
-            None => size_count.push((qs, c.size, 1)),
-        }
         match weight_votes.iter_mut().find(|(w, _)| *w == c.weight) {
             Some(e) => e.1 += 1,
             None => weight_votes.push((c.weight, 1)),
@@ -435,7 +435,7 @@ fn build_line(cluster: &[&PdfChar], page_index: usize) -> Line {
 
         let before = text.len();
         normalize_glyph(c.cp, &mut text);
-        if word_x0.is_nan() && before < text.len() && text.len() > before && !text.ends_with(' ') {
+        if word_x0.is_nan() && before < text.len() && !text.ends_with(' ') {
             word_x0 = c.x0;
         }
         prev_x1 = c.x1.max(prev_x1);

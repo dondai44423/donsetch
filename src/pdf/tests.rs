@@ -17,10 +17,11 @@ fn read(name: &str) -> Option<Vec<u8>> {
     let p = corpus(name);
     match std::fs::read(&p) {
         Ok(b) => Some(b),
-        Err(_) => {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             crate::diag!("SKIP: {} missing (scripts/download-corpus.sh)", p.display());
             None
         }
+        Err(e) => panic!("could not read {}: {e}", p.display()),
     }
 }
 
@@ -612,42 +613,23 @@ fn swin_structure() {
 /// A minimal, well-formed PDF with `n` empty Letter pages and a
 /// correct xref table.
 fn empty_pages_pdf(n: usize) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut offsets = Vec::new();
-    out.extend_from_slice(b"%PDF-1.4\n");
-    let obj = |out: &mut Vec<u8>, offsets: &mut Vec<usize>, body: &str| {
-        offsets.push(out.len());
-        out.extend_from_slice(format!("{} 0 obj\n{}\nendobj\n", offsets.len(), body).as_bytes());
-    };
-    obj(&mut out, &mut offsets, "<< /Type /Catalog /Pages 2 0 R >>");
-    let kids: Vec<String> = (0..n).map(|i| format!("{} 0 R", i + 3)).collect();
-    obj(
-        &mut out,
-        &mut offsets,
-        &format!("<< /Type /Pages /Count {n} /Kids [ {} ] >>", kids.join(" ")),
-    );
-    for _ in 0..n {
-        obj(
-            &mut out,
-            &mut offsets,
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
-        );
+    use std::fmt::Write;
+    let mut pages = format!("<< /Type /Pages /Count {n} /Kids [");
+    for i in 3..n + 3 {
+        write!(pages, " {i} 0 R").unwrap();
     }
-    let xref = out.len();
-    out.extend_from_slice(
-        format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).as_bytes(),
-    );
-    for o in &offsets {
-        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
-    }
-    out.extend_from_slice(
-        format!(
-            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
-            offsets.len() + 1
-        )
-        .as_bytes(),
-    );
-    out
+    pages.push_str(" ] >>");
+    let page = b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>";
+    let header = [
+        b"<< /Type /Catalog /Pages 2 0 R >>".as_slice(),
+        pages.as_bytes(),
+    ];
+    fixture_pdf(
+        header
+            .into_iter()
+            .chain(std::iter::repeat_n(page.as_slice(), n)),
+        None,
+    )
 }
 
 // The size gate admits a document of hundreds of thousands of
@@ -739,30 +721,32 @@ fn pdf_page_cap_propagates_partial_content() {
 
 /// Serialize `objects` (bodies of objects 1..=n; object 1 is the
 /// catalog) into a PDF with a correct xref table.
-fn pdf_of_objects(objects: &[Vec<u8>]) -> Vec<u8> {
+fn fixture_pdf<'a>(objects: impl Iterator<Item = &'a [u8]>, info: Option<&'a [u8]>) -> Vec<u8> {
+    use std::io::Write;
     let mut out = b"%PDF-1.4\n".to_vec();
-    let mut offsets = Vec::new();
-    for (i, body) in objects.iter().enumerate() {
+    let mut offsets = Vec::with_capacity(objects.size_hint().0 + usize::from(info.is_some()));
+    for body in objects.chain(info) {
         offsets.push(out.len());
-        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        writeln!(out, "{} 0 obj", offsets.len()).unwrap();
         out.extend_from_slice(body);
         out.extend_from_slice(b"\nendobj\n");
     }
     let xref = out.len();
-    out.extend_from_slice(
-        format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).as_bytes(),
-    );
-    for o in &offsets {
-        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    let size = offsets.len() + 1;
+    writeln!(out, "xref\n0 {size}\n0000000000 65535 f ").unwrap();
+    for o in offsets {
+        writeln!(out, "{o:010} 00000 n ").unwrap();
     }
-    out.extend_from_slice(
-        format!(
-            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
-            offsets.len() + 1
-        )
-        .as_bytes(),
-    );
+    write!(out, "trailer\n<< /Size {size} /Root 1 0 R").unwrap();
+    if info.is_some() {
+        write!(out, " /Info {} 0 R", size - 1).unwrap();
+    }
+    writeln!(out, " >>\nstartxref\n{xref}\n%%EOF").unwrap();
     out
+}
+
+fn pdf_of_objects(objects: &[Vec<u8>]) -> Vec<u8> {
+    fixture_pdf(objects.iter().map(Vec::as_slice), None)
 }
 
 fn stream_object(dict_entries: &str, data: &[u8]) -> Vec<u8> {
@@ -1010,35 +994,10 @@ fn extract_integration_magic_sniff() {
 /// A well-formed PDF from object bodies (object 1 is the catalog), with
 /// an optional /Info dictionary and a correct xref table.
 fn pdf_from_objects(objects: &[String], info: Option<String>) -> Vec<u8> {
-    let has_info = info.is_some();
-    let mut bodies: Vec<String> = objects.to_vec();
-    bodies.extend(info);
-    let mut out = b"%PDF-1.4\n".to_vec();
-    let mut offsets = Vec::new();
-    for (i, body) in bodies.iter().enumerate() {
-        offsets.push(out.len());
-        out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
-    }
-    let xref = out.len();
-    out.extend_from_slice(
-        format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).as_bytes(),
-    );
-    for o in &offsets {
-        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
-    }
-    let info_ref = if has_info {
-        format!(" /Info {} 0 R", offsets.len())
-    } else {
-        String::new()
-    };
-    out.extend_from_slice(
-        format!(
-            "trailer\n<< /Size {} /Root 1 0 R{info_ref} >>\nstartxref\n{xref}\n%%EOF\n",
-            offsets.len() + 1
-        )
-        .as_bytes(),
-    );
-    out
+    fixture_pdf(
+        objects.iter().map(String::as_bytes),
+        info.as_deref().map(str::as_bytes),
+    )
 }
 
 /// One Letter page whose only content is an image of bars: no text
@@ -1348,27 +1307,7 @@ fn spacing_preserves_digits_and_real_word_gaps() {
 /// Serialize `objects` (bodies of objects 1..=n) into a PDF with a
 /// correct xref table. Object 1 is the catalog.
 fn audit_pdf(objects: &[String]) -> Vec<u8> {
-    let mut out = b"%PDF-1.4\n".to_vec();
-    let mut offsets = Vec::new();
-    for (i, body) in objects.iter().enumerate() {
-        offsets.push(out.len());
-        out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
-    }
-    let xref = out.len();
-    out.extend_from_slice(
-        format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).as_bytes(),
-    );
-    for o in &offsets {
-        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
-    }
-    out.extend_from_slice(
-        format!(
-            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
-            offsets.len() + 1
-        )
-        .as_bytes(),
-    );
-    out
+    pdf_from_objects(objects, None)
 }
 
 fn audit_stream(content: &str) -> String {
@@ -1799,4 +1738,121 @@ fn bullets_and_prose_gain_no_marker() {
     ] {
         assert!(md.contains(want), "{want:?} not found in {md:?}");
     }
+}
+
+/// All widgets in a radio group share the same field value. Only one of
+/// their appearance states is selected.
+#[test]
+fn radio_group_marks_only_the_selected_option() {
+    let bytes = audit_pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>".into(),
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [5 0 R 6 0 R] >>".into(),
+        "<< /FT /Btn /Ff 32768 /T (Delivery) /V /Express /Kids [5 0 R 6 0 R] >>".into(),
+        "<< /Type /Annot /Subtype /Widget /Rect [72 600 84 612] /Parent 4 0 R /AS /Off /AP << /N << /Off 7 0 R /Standard 7 0 R >> >> >>".into(),
+        "<< /Type /Annot /Subtype /Widget /Rect [72 560 84 572] /Parent 4 0 R /AS /Express /AP << /N << /Off 7 0 R /Express 7 0 R >> >> >>".into(),
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 12 12] /Length 0 >>\nstream\n\nendstream".into(),
+    ]);
+    let md = extract_pdf(&bytes).markdown;
+    assert!(md.contains("- [x] Express (Delivery)"), "{md:?}");
+    assert!(md.contains("- [ ] Standard (Delivery)"), "{md:?}");
+    assert_eq!(md.matches("[x]").count(), 1);
+    assert!(!md.contains("no extractable text"), "{md:?}");
+}
+
+#[test]
+fn ocr_without_usable_glyphs_stays_partial() {
+    let _guard = OcrSeamGuard;
+    let mut heights = [1.0, 18.0].into_iter();
+    crate::pdf::ocr::test_ocr::fake(move |_| {
+        vec![crate::pdf::ocr::OcrLine {
+            x0: 72.0,
+            y0: 300.0,
+            x1: 380.0,
+            y1: 300.0 + heights.next().unwrap(),
+            text: "Invoice amount due".into(),
+            confidence: 0.9,
+        }]
+    });
+    let parsed = crate::pdf::parse(&pua_text_pages_pdf(2)).unwrap();
+    assert_eq!(parsed.unread_pages, 1);
+    assert!(!parsed.pages_meta[0].ocr);
+    assert!(parsed.pages_meta[1].ocr);
+    assert!(all_block_text(&parsed.blocks).contains("Invoice amount due"));
+}
+
+/// Exercise the same semantic pass on synthetic lines and page boundaries.
+fn classified_pages(pages: &[crate::pdf::layout::PageLines]) -> Vec<crate::extract::blocks::Block> {
+    use crate::pdf::blocks;
+    let lines: Vec<_> = pages.iter().map(|p| p.lines.clone()).collect();
+    let ctx = blocks::font_ctx(&lines.iter().flatten().collect::<Vec<_>>());
+    blocks::classify(pages, &lines, &ctx)
+}
+
+#[test]
+fn paragraph_continuation_respects_the_actual_page_boundary() {
+    let pages = [
+        band_page(0, &[("Independent label", 100.0), ("First half of", 330.0)]),
+        band_page(1, &[("the paragraph.", 100.0), ("Other half of", 330.0)]),
+        // Page 2 could not load.
+        band_page(3, &[("a different sentence.", 100.0)]),
+    ];
+    let paras: Vec<_> = classified_pages(&pages)
+        .iter()
+        .map(|b| b.body_text())
+        .collect();
+    assert_eq!(
+        paras,
+        [
+            "Independent label",
+            "First half of the paragraph.",
+            "Other half of",
+            "a different sentence."
+        ]
+    );
+}
+
+#[test]
+fn list_continuations_keep_words_and_stop_at_headings() {
+    use crate::extract::blocks::Block;
+    let mut page = band_page(
+        0,
+        &[
+            ("7. A multi-", 100.0),
+            ("stage operation", 114.0),
+            ("(b) 取扱", 128.0),
+            ("説明書", 142.0),
+            ("8. Next section", 156.0),
+        ],
+    );
+    for i in [1, 3] {
+        page.lines[i].x0 += 15.0;
+    }
+    page.lines[4].weight = 700;
+    let blocks = classified_pages(&[page]);
+    assert_eq!(
+        blocks[0].body_text(),
+        "7. A multi-stage operation - (b) 取扱説明書"
+    );
+    assert!(matches!(&blocks[1], Block::Heading { text, .. } if text == "8. Next section"));
+}
+
+#[test]
+fn explicit_word_spaces_survive_in_table_geometry() {
+    use crate::pdf::{layout, ocr};
+    let line = ocr::OcrLine {
+        x0: 0.0,
+        y0: 0.0,
+        x1: 180.0,
+        y1: 12.0,
+        text: "Unit\u{00a0}price  Total".into(),
+        confidence: 1.0,
+    };
+    let page = layout::assemble(ocr::lines_to_chars(&[line], 0, 612.0, 792.0));
+    let words: Vec<_> = page.lines[0]
+        .words
+        .iter()
+        .map(|w| w.text.as_str())
+        .collect();
+    assert_eq!(words, ["Unit", "price", "Total"]);
 }

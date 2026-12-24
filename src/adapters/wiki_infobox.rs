@@ -291,7 +291,7 @@ pub(crate) fn render_markdown_blocks(root: ElementRef, url: &str, opts: &Extract
             "ul" | "ol" => {
                 let (items, _) = crate::extract::blocks::list_items(el, url, opts, 0);
                 if !items.is_empty() {
-                    crate::extract::render::push_list(&mut out, &items, el.value().name() == "ol");
+                    crate::extract::render::push_list(&mut out, &items, true);
                 }
             }
             "pre" => {

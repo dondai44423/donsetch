@@ -141,7 +141,9 @@ fn walk_visible(el: ElementRef<'_>, buf: &mut String, preserve_ws: bool) {
                 }
             }
             Node::Element(e) => {
-                if INVISIBLE_TAGS.contains(&e.name()) {
+                if INVISIBLE_TAGS.contains(&e.name())
+                    || ElementRef::wrap(n).is_some_and(super::junk::hidden)
+                {
                     continue;
                 }
                 let at = stack.len();
@@ -349,6 +351,11 @@ fn render(
                     }
                     continue;
                 }
+                // A hidden link or a bold label is just as invisible as a
+                // hidden span. Apply the same visibility check before dispatch.
+                if super::junk::skip(c) {
+                    continue;
+                }
                 // Markers this element adds over what is already in
                 // force. The element renders into `buf` like any
                 // other; the markers go around what it appended.
@@ -462,9 +469,6 @@ fn render(
                         render(c, base, opts, buf, total, link, depth + 1, false, inner);
                     }
                     _ => {
-                        if crate::extract::junk::skip(c) {
-                            continue;
-                        }
                         render(c, base, opts, buf, total, link, depth + 1, false, inner);
                     }
                 }

@@ -38,11 +38,6 @@ pub struct PageRecord {
     pub text: Option<String>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
-struct Persisted {
-    entries: HashMap<String, PageRecord>,
-}
-
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -55,7 +50,7 @@ fn path() -> PathBuf {
 }
 
 /// The page-history store. Loaded once into the Daemon.
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct PageHistory {
     entries: HashMap<String, PageRecord>,
 }
@@ -66,8 +61,18 @@ impl PageHistory {
             Ok(b) => b,
             Err(_) => return Self::default(),
         };
-        let p: Persisted = serde_json::from_slice(&bytes).unwrap_or_default();
-        Self { entries: p.entries }
+        let mut p: Self = serde_json::from_slice(&bytes).unwrap_or_default();
+        // Older stores could contain only the beginning of a document.
+        for record in p.entries.values_mut() {
+            if record
+                .text
+                .as_ref()
+                .is_some_and(|s| s.len() > PER_TEXT_CAP || s.len() < record.total_chars)
+            {
+                record.text = None;
+            }
+        }
+        p
     }
 
     /// Fingerprint of normalized full markdown: whitespace-tail
@@ -91,7 +96,7 @@ impl PageHistory {
         title: Option<&str>,
         markdown: &str,
     ) -> Option<PageRecord> {
-        let prev = self.entries.get(url).cloned();
+        let prev = self.entries.remove(url);
         // An incomplete read supplies no baseline text. Preserve a complete
         // snapshot only when its neutral page fingerprint still matches.
         let text = if markdown.is_empty() {
@@ -99,7 +104,7 @@ impl PageHistory {
                 .filter(|p| p.fingerprint == fingerprint)
                 .and_then(|p| p.text.clone())
         } else {
-            Some(markdown.chars().take(PER_TEXT_CAP).collect())
+            (markdown.len() <= PER_TEXT_CAP).then(|| markdown.to_owned())
         };
         self.entries.insert(
             url.to_string(),
@@ -174,9 +179,6 @@ impl PageHistory {
     }
 
     pub fn flush(&self) {
-        let p = Persisted {
-            entries: self.entries.clone(),
-        };
         let dir = crate::paths::cache_dir();
         let _ = std::fs::create_dir_all(&dir);
         let tmp = dir.join(".page-history.json.tmp");
@@ -184,7 +186,7 @@ impl PageHistory {
         // store keeps page markdown (up to 64 KB per URL), including
         // pages fetched behind a session, so a umask-default 0644
         // staging window is a leak. doctor tightens a legacy file.
-        if let Ok(bytes) = serde_json::to_vec(&p)
+        if let Ok(bytes) = serde_json::to_vec(self)
             && crate::config::write_private(&tmp, &bytes).is_ok()
         {
             let _ = std::fs::rename(&tmp, path());
@@ -214,64 +216,26 @@ impl ChangeKind {
 }
 
 /// A named section of markdown (split on heading lines).
+#[derive(PartialEq, Eq)]
 struct Section {
+    level: u8,
     title: String,
     body: String,
 }
 
-/// Sections compare by their words: link targets are left out, so a read
-/// that kept links and one that did not see the same page. Fenced code blocks
-/// (` ``` ` / `~~~`) and non-heading `#comment` lines are ignored.
+/// Use the same heading and code-fence boundaries as section reads.
 fn split_sections(md: &str) -> Vec<Section> {
-    let md = crate::extract::view::link_text(md);
-    let mut out: Vec<Section> = Vec::new();
-    let mut cur = Section {
-        title: "(intro)".to_string(),
-        body: String::new(),
-    };
-    let mut in_fence: Option<char> = None;
-    for line in md.lines() {
-        let t = line.trim_start();
-        if let Some(fence) = in_fence {
-            if t.starts_with(&fence.to_string().repeat(3)) {
-                in_fence = None;
-            }
-            cur.body.push_str(line);
-            cur.body.push('\n');
-            continue;
-        }
-        if t.starts_with("```") {
-            in_fence = Some('`');
-            cur.body.push_str(line);
-            cur.body.push('\n');
-            continue;
-        }
-        if t.starts_with("~~~") {
-            in_fence = Some('~');
-            cur.body.push_str(line);
-            cur.body.push('\n');
-            continue;
-        }
-        let hashes = t.bytes().take_while(|&b| b == b'#').count();
-        let is_heading = (1..=6).contains(&hashes)
-            && t.as_bytes()
-                .get(hashes)
-                .is_some_and(|b| b.is_ascii_whitespace());
-        if is_heading {
-            out.push(std::mem::replace(
-                &mut cur,
-                Section {
-                    title: t[hashes..].trim().to_string(),
-                    body: String::new(),
-                },
-            ));
-        } else {
-            cur.body.push_str(line);
-            cur.body.push('\n');
-        }
-    }
-    out.push(cur);
-    out
+    crate::extract::view::section_bodies(md)
+        .into_iter()
+        .map(|(level, title, body)| Section {
+            level,
+            title,
+            body: crate::extract::view::link_text(body)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" "),
+        })
+        .collect()
 }
 
 /// Produce a bounded concrete excerpt of what changed between `old` and `new`.
@@ -282,15 +246,18 @@ fn split_sections(md: &str) -> Vec<Section> {
 /// (which on a dynamic endpoint would return a different value anyway).
 /// Returns `(excerpt, truncated)`.
 pub fn changed_excerpt(old: &str, new: &str, max_chars: usize) -> Option<(String, bool)> {
-    let old_sec = split_sections(old);
-    let new_sec = split_sections(new);
+    let single = split_sections(old).len() == 1 && split_sections(new).len() == 1;
+    excerpt(old, new, max_chars, single)
+}
+
+fn excerpt(old: &str, new: &str, max_chars: usize, single: bool) -> Option<(String, bool)> {
     let new_trimmed = new.trim();
     if new_trimmed.is_empty() {
         return None;
     }
     // Single-block document (no markdown headings): emit bounded new content
     // directly instead of an unactionable "changed: (intro)" label.
-    if new_sec.len() == 1 && old_sec.len() == 1 && new_sec[0].title == "(intro)" {
+    if single {
         let mut out = String::new();
         let mut truncated = false;
         for (count, ch) in new_trimmed.chars().enumerate() {
@@ -304,9 +271,9 @@ pub fn changed_excerpt(old: &str, new: &str, max_chars: usize) -> Option<(String
     }
     // Multi-section document: include concise bounded line-level additions
     // from changed/added sections so small factual edits are immediately visible.
-    let old_lines: std::collections::HashSet<String> = old
+    let old_lines: std::collections::HashSet<&str> = old
         .lines()
-        .map(|l| l.trim().to_string())
+        .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
     let mut added = Vec::new();
@@ -331,28 +298,44 @@ pub fn changed_excerpt(old: &str, new: &str, max_chars: usize) -> Option<(String
     Some((added.join("\n"), truncated))
 }
 
-fn norm_body(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+/// Parse each document once, including for change classification and excerpts.
+pub(crate) fn compare(
+    old: &str,
+    new: &str,
+    want_excerpt: bool,
+) -> (ChangeKind, Option<String>, Option<(String, bool)>) {
+    let a = split_sections(old);
+    let b = split_sections(new);
+    let kind = classify(&a, &b);
+    if kind == ChangeKind::Unchanged {
+        return (kind, None, None);
+    }
+    let sample = if want_excerpt {
+        excerpt(old, new, 2000, a.len() == 1 && b.len() == 1)
+    } else {
+        None
+    };
+    (kind, Some(delta_report(&a, &b)), sample)
 }
 
 /// Classify the overall change between old and new markdown.
 pub fn classify_change(old: &str, new: &str) -> ChangeKind {
-    let old_sec = split_sections(old);
-    let new_sec = split_sections(new);
-    let old_n: Vec<String> = old_sec.iter().map(|s| norm_body(&s.body)).collect();
-    let new_n: Vec<String> = new_sec.iter().map(|s| norm_body(&s.body)).collect();
-    let old_all = old_n.concat();
-    let new_all = new_n.concat();
-    if old_all == new_all {
+    classify(&split_sections(old), &split_sections(new))
+}
+
+fn classify(old: &[Section], new: &[Section]) -> ChangeKind {
+    if old == new {
         return ChangeKind::Unchanged;
     }
-    // Section-level similarity via word-set Jaccard.
-    fn words(s: &str) -> std::collections::HashSet<&str> {
-        s.split_whitespace().collect()
+    fn words(sections: &[Section]) -> std::collections::HashSet<&str> {
+        sections
+            .iter()
+            .flat_map(|s| s.body.split_whitespace())
+            .collect()
     }
-    let (a, b) = (words(&old_all), words(&new_all));
+    let (a, b) = (words(old), words(new));
     let inter = a.intersection(&b).count();
-    let union = a.union(&b).count();
+    let union = a.len() + b.len() - inter;
     let sim = if union == 0 {
         1.0
     } else {
@@ -367,71 +350,54 @@ pub fn classify_change(old: &str, new: &str) -> ChangeKind {
     }
 }
 
-/// Human/agent-readable section-level delta: which sections were
-/// added, removed, or materially changed. Capped : the report must
-/// never outweigh the news it delivers.
+/// A compact summary of the sections affected by a change.
 pub fn section_delta_report(old: &str, new: &str) -> String {
-    let old_sec = split_sections(old);
-    let new_sec = split_sections(new);
-    let norm = |s: &Section| norm_body(&s.body);
-    let mut report = Vec::new();
+    delta_report(&split_sections(old), &split_sections(new))
+}
 
-    let mut new_used = vec![false; new_sec.len()];
-    for o in &old_sec {
-        let on = norm(o);
-        // Exact-section match?
-        let mut matched = false;
-        for (j, n) in new_sec.iter().enumerate() {
-            if new_used[j] {
-                continue;
-            }
-            if norm(n) == on {
-                new_used[j] = true;
-                matched = true;
-                break;
-            }
-        }
-        if matched {
-            continue;
-        }
-        // Fuzzy match (≥60% word overlap) → changed; else removed.
-        let o_words: std::collections::HashSet<_> = on.split_whitespace().collect();
-        let mut best: Option<(f64, usize)> = None;
-        for (j, n) in new_sec.iter().enumerate() {
-            if new_used[j] {
-                continue;
-            }
-            let nn = norm(n);
-            let n_words: std::collections::HashSet<_> = nn.split_whitespace().collect();
-            let inter = o_words.intersection(&n_words).count();
-            let union = o_words.union(&n_words).count();
-            let sim = if union == 0 {
-                0.0
-            } else {
-                inter as f64 / union as f64
-            };
-            if sim >= 0.6 && best.is_none_or(|(b, _)| sim > b) {
-                best = Some((sim, j));
-            }
-        }
-        match best {
-            Some((_, j)) => {
-                new_used[j] = true;
-                report.push(format!("changed: {}", o.title));
-            }
-            None => report.push(format!("removed: {}", o.title)),
+fn delta_report(old: &[Section], new: &[Section]) -> String {
+    fn label(title: &str) -> String {
+        match title.char_indices().nth(120) {
+            Some((at, _)) => format!("{}…", &title[..at]),
+            None => title.to_owned(),
         }
     }
-    for (j, used) in new_used.iter().enumerate() {
-        if !used && !new_sec[j].body.trim().is_empty() {
-            report.push(format!("added: {}", new_sec[j].title));
+    // Pair repeated headings in source order. An identical sentence under
+    // a different clause is not evidence that the original clause survived.
+    let mut positions = HashMap::<&str, Vec<usize>>::new();
+    for (i, s) in new.iter().enumerate().rev() {
+        positions.entry(&s.title).or_default().push(i);
+    }
+    let mut used = vec![false; new.len()];
+    let mut report = Vec::new();
+    for o in old {
+        match positions.get_mut(o.title.as_str()).and_then(Vec::pop) {
+            Some(i) => {
+                used[i] = true;
+                if o != &new[i] {
+                    report.push(format!("changed: {}", label(&o.title)));
+                }
+            }
+            None => report.push(format!("removed: {}", label(&o.title))),
+        }
+        if report.len() == 8 {
+            break;
         }
     }
-    let capped: Vec<String> = report.into_iter().take(8).collect();
-    if capped.is_empty() {
-        "no section-level changes detected".to_string()
+    for (s, _) in new
+        .iter()
+        .zip(used)
+        .filter(|(_, used)| !used)
+        .take(8 - report.len())
+    {
+        report.push(format!("added: {}", label(&s.title)));
+    }
+    if !report.is_empty() {
+        report.join("; ")
+    } else if old.iter().zip(new).any(|(a, b)| a.title != b.title) {
+        "section order changed".into()
     } else {
-        capped.join("; ")
+        "no section-level changes detected".into()
     }
 }
 
@@ -582,5 +548,62 @@ mod tests {
             secs.iter().map(|s| &s.title).collect::<Vec<_>>()
         );
         assert_eq!(secs[1].title, "Setup");
+    }
+
+    #[test]
+    fn fidelity_history_keeps_clause_labels_and_bodies_together() {
+        let old = "# Clause 1\nAllowed\n# Clause 2\nForbidden";
+        let renamed = old.replace("Clause 2", "Clause 7");
+        assert_ne!(classify_change(old, &renamed), ChangeKind::Unchanged);
+        let report = section_delta_report(old, &renamed);
+        assert!(
+            report.contains("Clause 2") && report.contains("Clause 7"),
+            "{report}"
+        );
+        let swapped = "# Clause 1\nForbidden\n# Clause 2\nAllowed";
+        let report = section_delta_report(old, swapped);
+        assert!(
+            report.contains("changed: Clause 1") && report.contains("changed: Clause 2"),
+            "{report}"
+        );
+        assert_eq!(
+            classify_change(old, &old.replace("Allowed", "  Allowed ")),
+            ChangeKind::Unchanged
+        );
+    }
+
+    #[test]
+    fn fidelity_history_does_not_diff_a_prefix_as_a_whole_page() {
+        let mut hist = PageHistory::default();
+        let long = "λ".repeat(PER_TEXT_CAP + 1);
+        hist.record("url", "before", long.len(), None, &long);
+        assert!(hist.matches_fingerprint("url", "before"));
+        assert!(
+            hist.record("url", "after", 1, None, "x")
+                .unwrap()
+                .text
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn fidelity_history_heading_depth_and_bounded_labels() {
+        let title = "界".repeat(500);
+        let old = format!("# {title}\nOK");
+        let new = format!("## {title}\nOK");
+        assert_ne!(classify_change(&old, &new), ChangeKind::Unchanged);
+        assert_eq!(
+            section_delta_report(&old, &new),
+            format!("changed: {}…", "界".repeat(120))
+        );
+    }
+
+    #[test]
+    fn fidelity_history_fences_and_duplicate_titles() {
+        let doc =
+            "# Guide\n````md\n```sh\n# inside code\n```\n````\n## Status\nopen\n## Status\npending";
+        assert_eq!(split_sections(doc).len(), 4);
+        let report = section_delta_report(doc, &doc.replace("pending", "closed"));
+        assert_eq!(report, "changed: Status");
     }
 }

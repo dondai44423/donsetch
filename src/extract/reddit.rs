@@ -229,7 +229,6 @@ fn extract_thread(doc: &Html, url: &str, opts: &ExtractOptions) -> Option<Extrac
     }
 
     // Comments : walk the nested tree.
-    let comment_sel = Selector::parse("div.thing.comment").ok()?;
     let sitetable_sel = Selector::parse("div.sitetable").ok()?;
 
     let mut comment_count = 0usize;
@@ -245,7 +244,6 @@ fn extract_thread(doc: &Html, url: &str, opts: &ExtractOptions) -> Option<Extrac
         }
     }
 
-    let _ = comment_sel; // suppress unused warning
     let total = md.len();
     let (slice, next) = paginate(&md, opts);
     let lang_info = crate::extract::language::detect(doc);
@@ -446,14 +444,11 @@ fn render_md_at(el: ElementRef, url: &str, opts: &ExtractOptions, depth: usize) 
                         }
                         out.push('\n');
                     }
-                    "ul" => {
-                        render_list(c, url, false, depth + 1, &mut out, &md_opts);
-                        out.push('\n');
+                    "ul" | "ol" if !super::junk::skip(c) => {
+                        let (items, _) = super::blocks::list_items(c, url, &md_opts, 0);
+                        super::render::push_list(&mut out, &items, true);
                     }
-                    "ol" => {
-                        render_list(c, url, true, depth + 1, &mut out, &md_opts);
-                        out.push('\n');
-                    }
+                    "ul" | "ol" => {}
                     "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                         let level = c.value().name().as_bytes()[1] - b'0';
                         let (m, _) = inline::markdown(c, url, &md_opts);
@@ -485,53 +480,6 @@ fn render_md_at(el: ElementRef, url: &str, opts: &ExtractOptions, depth: usize) 
     }
 
     out.trim_end().to_string()
-}
-
-fn render_list(
-    el: ElementRef,
-    url: &str,
-    ordered: bool,
-    depth: usize,
-    out: &mut String,
-    opts: &ExtractOptions,
-) {
-    if depth > MAX_DEPTH {
-        return;
-    }
-    // The list's own items: a descendant select also returned every
-    // item of every nested list, rendering each of them once per
-    // ancestor and making a deep nest quadratic.
-    let items = el
-        .children()
-        .filter_map(ElementRef::wrap)
-        .filter(|c| c.value().name() == "li");
-    for (i, li) in items.enumerate() {
-        let prefix = if ordered {
-            format!("{}. ", i + 1)
-        } else {
-            "- ".to_string()
-        };
-        let indent = "  ".repeat(depth);
-        let (m, _) = inline::markdown(li, url, opts);
-        if !m.is_empty() {
-            out.push_str(&format!("{indent}{prefix}{m}\n"));
-        }
-        // Nested lists: the item's own.
-        let nested = li
-            .children()
-            .filter_map(ElementRef::wrap)
-            .filter(|c| matches!(c.value().name(), "ul" | "ol"));
-        for nested in nested {
-            render_list(
-                nested,
-                url,
-                nested.value().name() == "ol",
-                depth + 1,
-                out,
-                opts,
-            );
-        }
-    }
 }
 
 // ── Formatting helpers ────────────────────────────────────────
@@ -568,17 +516,7 @@ fn abbreviate_time(time: &str) -> String {
 /// Apply caller's max_chars/offset to the reddit output.
 fn paginate(full: &str, opts: &ExtractOptions) -> (String, Option<usize>) {
     let max = opts.max_chars.unwrap_or(16_000).max(200);
-    let offset = opts.offset;
-
-    // Char-safe slicing (reddit content can be unicode).
-    let chars: Vec<char> = full.chars().collect();
-    if offset >= chars.len() {
-        return (String::new(), None);
-    }
-    let end = offset.saturating_add(max).min(chars.len());
-    let slice: String = chars[offset..end].iter().collect();
-    let next = if end < chars.len() { Some(end) } else { None };
-    (slice, next)
+    super::paginate_public(full, opts.offset, max)
 }
 
 #[cfg(test)]

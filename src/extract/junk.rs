@@ -223,6 +223,35 @@ pub fn skip(el: ElementRef<'_>) -> bool {
     {
         return true;
     }
+    (SKIP_ROLES.iter().any(|r| role.eq_ignore_ascii_case(r)) && !has_math_descendant(el))
+        || hidden(el)
+}
+
+fn style_is(e: &scraper::node::Element, property: &str, expected: &str) -> bool {
+    e.attr("style").is_some_and(|style| {
+        style.split(';').any(|decl| {
+            let Some((key, val)) = decl.split_once(':') else {
+                return false;
+            };
+            key.trim().eq_ignore_ascii_case(property)
+                && val
+                    .split('!')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .eq_ignore_ascii_case(expected)
+        })
+    })
+}
+
+/// Only these hiding signals suppress the box itself and its list counter.
+pub(super) fn no_box(e: &scraper::node::Element) -> bool {
+    e.attr("hidden").is_some() || style_is(e, "display", "none")
+}
+
+/// Visibility checks shared by Markdown rendering and plain-text walks.
+pub(super) fn hidden(el: ElementRef<'_>) -> bool {
+    let e = el.value();
     // An inactive tab is hidden until its tab is clicked: its panel is
     // the page's content all the same (a pricing page's other plans).
     // A carousel's cloned slide copies a real one and stays skipped.
@@ -233,10 +262,7 @@ pub fn skip(el: ElementRef<'_>) -> bool {
     {
         return false;
     }
-    if e.attr("hidden").is_some() && !has_math_descendant(el) {
-        return true;
-    }
-    if SKIP_ROLES.iter().any(|r| role.eq_ignore_ascii_case(r)) && !has_math_descendant(el) {
+    if no_box(e) && !has_math_descendant(el) {
         return true;
     }
     if e.attr("aria-hidden")
@@ -258,17 +284,7 @@ pub fn skip(el: ElementRef<'_>) -> bool {
     {
         return true;
     }
-    e.attr("style").is_some_and(|style| {
-        style.split(';').any(|decl| {
-            let Some((key, val)) = decl.split_once(':') else {
-                return false;
-            };
-            let value = val.split('!').next().unwrap_or_default().trim();
-            (key.trim().eq_ignore_ascii_case("display") && value.eq_ignore_ascii_case("none"))
-                || (key.trim().eq_ignore_ascii_case("visibility")
-                    && value.eq_ignore_ascii_case("hidden"))
-        })
-    }) && !has_math_descendant(el)
+    style_is(e, "visibility", "hidden") && !has_math_descendant(el)
 }
 
 /// A hover popup inside running text: a glossary definition or tooltip
