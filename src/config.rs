@@ -2056,7 +2056,7 @@ pub(crate) fn fieldbook() -> &'static Fieldbook {
             "resume_ttl_secs",
             FieldKind::Int,
             "7200",
-            "crawl resume-token TTL seconds (clamped 300..86400)",
+            "legacy resume-token lifetime in seconds, unused by saved crawl jobs",
         ),
         (
             "fetch",

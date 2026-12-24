@@ -206,9 +206,9 @@ const FETCH_PARAMS: &[ParamSpec] = &[
         kind: ParamKind::SetTrue,
         cli: CliKind::Flag,
         required: false,
-        help: "Check a page you read before for changes: one line when it is unchanged, else only the sections that changed. Every read records the page, so any earlier fetch of the URL is the baseline; with none, you get the page itself. On its own: not with a view option.",
+        help: "Check for changes since the last read. Returns an unchanged line, a section report, or the page when no complete comparison is available. Use without other views.",
         mcp_help: Some(
-            "Change check against your previous read of this url: an unchanged line, or only the changed sections; with no earlier read, the page itself. Not with view arguments.",
+            "Compare with the previous read. Returns an unchanged line, a section report, or the page without a complete comparison. Use without other views.",
         ),
     },
     ParamSpec {
@@ -627,9 +627,9 @@ const CRAWL_PARAMS: &[ParamSpec] = &[
         kind: ParamKind::Str,
         cli: CliKind::Flag,
         required: false,
-        help: "Resume token from a previous response to continue a stopped crawl. Valid for 30 min.",
+        help: "Continue an unfinished job by ID. Cleanup keeps the newest 50 jobs for up to 7 days. Raise --max-chars if the job spent its character budget.",
         mcp_help: Some(
-            "Opaque token returned by a stopped crawl. Send it instead of url to continue saved progress; do not invent or alter it. A new crawl requires url and omits resume.",
+            "Job ID from a previous run. Send it instead of url to continue unfinished work. Raise max_total_chars if the job spent its character budget. Completed and walled jobs return their saved results.",
         ),
     },
 ];

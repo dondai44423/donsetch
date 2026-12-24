@@ -1,5 +1,19 @@
 # Changelog
 
+## [5.8.3] - 2026-12-25
+
+### Fixed
+
+- PDF lists keep their printed numbers and letters, including legal clauses that start midway through a sequence (#536, thanks @MarcoG57). Wrapped items stop at headings. Tables keep word and column boundaries, and forms identify the selected option.
+- HTML lists respect starting numbers, reversed order, nested counters and item overrides. Hidden text stays out of code, links and list items.
+- Phrase checks distinguish tiny prices from zero. Missing text on an incomplete read stays unverified. Change reports catch renamed, moved and repeated headings and avoid comparing a saved fragment as a whole page.
+- Search keeps descriptions with their own results, preserves publisher URLs and distinguishes quoted code symbols and excluded words.
+- Crawls retain pages with matching introductions, repeated steps and late page handles. Redirects keep the right page and topic. Resuming a saved job no longer skips requests that were still in flight.
+
+### Performance
+
+- PDF layout reuses word positions and narrows table lookups. Fetch compares sections once and avoids copying the full page for each view. Search clips long snippets without building a character array.
+
 ## [5.8.2] - 2026-12-24
 
 ### Fixed

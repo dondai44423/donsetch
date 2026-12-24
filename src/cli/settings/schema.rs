@@ -610,9 +610,9 @@ pub const SETTINGS: &[SettingSpec] = &[
         group: "Crawl Tuning",
         section: "fetch",
         key: "resume_ttl_secs",
-        label: "Crawl Resume TTL",
-        summary: "Seconds a crawl resume token stays valid (300..=86400)",
-        help: "How long persisted crawl job checkpoints remain resumable via `donsetch crawl resume <id>`.",
+        label: "Legacy Resume TTL",
+        summary: "Legacy setting, unused by saved crawl jobs",
+        help: "Kept for older configurations. Job cleanup keeps the newest 50 jobs for up to 7 days.",
         control: ControlKind::SliderInt {
             min: 300,
             max: 86_400,
