@@ -148,25 +148,6 @@ fn unescape(text: &str) -> String {
     out
 }
 
-fn percent_decode(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
-            if let Some(b) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
-                out.push(b);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 /// Bing wraps some items in `apiclick.aspx?…&url=<encoded>`; the publisher URL
 /// is inside. A wrapper we cannot decode is not a result.
 fn decode_link(raw: &str) -> Option<String> {
@@ -175,27 +156,11 @@ fn decode_link(raw: &str) -> Option<String> {
     if !matches!(parsed.scheme(), "http" | "https") {
         return None;
     }
-    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
-    if host == "bing.com" || host.ends_with(".bing.com") {
-        if parsed.path().contains("/news/apiclick") {
-            for (k, v) in parsed.query_pairs() {
-                if k == "url" {
-                    let decoded = percent_decode(&v);
-                    if decoded.starts_with("http://") || decoded.starts_with("https://") {
-                        return Some(decoded);
-                    }
-                }
-            }
-            return None;
-        }
-        if parsed.path().starts_with("/ck/a") {
-            let decoded = super::engines::decode_bing(&link);
-            return if decoded.starts_with("http://") || decoded.starts_with("https://") {
-                Some(decoded)
-            } else {
-                None
-            };
-        }
+    let host = parsed.host_str().unwrap_or_default();
+    if (host == "bing.com" || host.ends_with(".bing.com"))
+        && (parsed.path().starts_with("/news/apiclick") || parsed.path() == "/ck/a")
+    {
+        return super::contract::decode_redirect(&link);
     }
     Some(link)
 }
@@ -298,7 +263,7 @@ fn parse_rss_items(body: &str, limit: usize) -> Vec<Parsed> {
             item.split_once("<link")
                 .and_then(|(_, rest)| rest.split_once("href=\""))
                 .and_then(|(_, rest)| rest.split_once('"'))
-                .map(|(h, _)| h.to_string())
+                .and_then(|(h, _)| decode_link(h))
                 .unwrap_or_default()
         } else {
             let raw = grab(item, "link");
@@ -872,6 +837,19 @@ pub async fn gdelt(query: &str, fetcher: &Fetcher, budget: Duration) -> Answer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_fidelity_news_does_not_split_encoded_fields() {
+        let wrapped = "https://www.bing.com/news/apiclick.aspx?url=https%3A%2F%2Fexample.com%2Fa%252Fb%3Fq%3Dx%2526y";
+        assert_eq!(
+            decode_link(wrapped).as_deref(),
+            Some("https://example.com/a%2Fb?q=x%26y")
+        );
+        assert_eq!(
+            decode_link("https://bing.com/news/apiclick.aspx?url=broken"),
+            None
+        );
+    }
 
     #[test]
     fn a_bing_wrapper_is_decoded_to_the_publisher() {

@@ -297,13 +297,6 @@ fn calendar_year(days: i64) -> i64 {
     era * 400 + yoe + i64::from(mp >= 10)
 }
 
-/// Normalize a query for cache and single-flight keys. Casing,
-/// punctuation and stopwords collapse. These stay distinct: `+` and
-/// `#` as word characters (`c++`, `c#`), a `-` that starts a token (an
-/// exclusion, of a word or of a quoted phrase), a `"…"` phrase with
-/// its stopwords, an uppercase `OR`, and the `site:`, `filetype:` and
-/// `intitle:` operators as [`query::compile`] reads them, appended in
-/// that order after the terms.
 /// The language part of a search cache/single-flight key. Two languages are
 /// two searches: the same words can answer in different source sets.
 fn lang_tag(query: &str, lang: Option<&Lang>) -> String {
@@ -332,6 +325,8 @@ fn local_cache_key(
     )
 }
 
+/// Normalize free words for cache and single-flight keys. Preserve punctuation
+/// in quoted phrases and exclusions, where it can change the requested match.
 fn norm_query(q: &str) -> String {
     const STOP: &[&str] = &[
         "a", "an", "the", "is", "are", "was", "were", "of", "in", "on", "at", "to", "for", "and",
@@ -344,8 +339,9 @@ fn norm_query(q: &str) -> String {
             .map(str::to_string)
             .collect()
     }
-    let compiled = query::compile(q);
-    if query::QueryFacts::new(q).is_identifier() {
+    let facts = query::QueryFacts::new(q);
+    let compiled = facts.compiled();
+    if facts.is_identifier() {
         return format!(
             "identifier:{}",
             q.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -358,10 +354,10 @@ fn norm_query(q: &str) -> String {
     let mut exclude_phrase = false;
     for (i, segment) in segments.iter().enumerate() {
         if i % 2 == 1 {
-            let phrase = words(segment);
+            let phrase = segment.trim().to_lowercase();
             if !phrase.is_empty() {
                 let sign = if exclude_phrase { "-" } else { "" };
-                key.push(format!("{sign}\"{}\"", phrase.join(" ")));
+                key.push(format!("{sign}\"{phrase}\""));
             }
             continue;
         }
@@ -374,9 +370,8 @@ fn norm_query(q: &str) -> String {
             if token == "OR" {
                 key.push(token.to_string());
             } else if let Some(excluded) = token.strip_prefix('-') {
-                let excluded = words(excluded);
                 if !excluded.is_empty() {
-                    key.push(format!("-{}", excluded.join("-")));
+                    key.push(token.to_lowercase());
                 }
             } else {
                 key.extend(
@@ -387,13 +382,13 @@ fn norm_query(q: &str) -> String {
             }
         }
     }
-    if let Some(site) = compiled.site {
+    if let Some(site) = &compiled.site {
         key.push(format!("site:{site}"));
     }
-    if let Some(filetype) = compiled.filetype {
+    if let Some(filetype) = &compiled.filetype {
         key.push(format!("filetype:{filetype}"));
     }
-    if let Some(title) = compiled.intitle {
+    if let Some(title) = &compiled.intitle {
         key.push(format!("intitle:\"{}\"", title.to_lowercase()));
     }
     key.join(" ")
@@ -4817,6 +4812,21 @@ mod tests {
         assert_eq!(lang_tag("rust", None), lang_tag("rust", Some(&en)));
         assert_ne!(lang_tag("Привіт", None), lang_tag("Привіт", Some(&uk)));
         assert_eq!(lang_tag("Привіт", None), String::new());
+    }
+
+    #[test]
+    fn search_fidelity_cache_separates_quoted_code_and_exclusions() {
+        for (a, b) in [
+            (r#"C++ "operator<<""#, r#"C++ "operator>>""#),
+            (r#"rust "spawn_blocking""#, r#"rust "spawn blocking""#),
+            ("rust -spawn_blocking", "rust -spawn-blocking"),
+        ] {
+            assert_ne!(norm_query(a), norm_query(b));
+        }
+        assert_eq!(
+            norm_query(r#"rust "error   code""#),
+            norm_query(r#"rust "ERROR code""#)
+        );
     }
 
     #[test]

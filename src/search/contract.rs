@@ -15,7 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::engines::{Hit, is_serp_url};
+use super::engines::{Hit, is_serp};
 use super::query::QueryFacts;
 
 /// What a URL is, before anything else is judged.
@@ -31,25 +31,28 @@ pub enum UrlClass {
     Invalid,
 }
 
-/// Wrappers and redirectors. A source that returns one of these never returns a
-/// result through it: either the link is decoded by the source's parser, or the
-/// item is dropped (D1: Google News is dropped).
-const REDIRECTORS: &[&str] = &[
-    // The whole of Google News is a script-built app that points elsewhere:
-    // an article, a topic hub or a story cluster, none of it readable by a
-    // fetch. Its articles are found through their publishers instead.
-    "news.google.com/",
-    "google.com/url?",
-    "bing.com/news/apiclick",
-    "bing.com/ck/a",
-    "duckduckgo.com/l/?uddg=",
-    "lite.duckduckgo.com/l/",
-    "search.yahoo.com/",
-    "rd.search.yahoo.com/",
-    "r.search.yahoo.com/",
-    "startpage.com/do/",
-    "webcache.googleusercontent.com/",
-];
+fn host_is(host: &str, domain: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    host == domain
+        || host
+            .strip_suffix(domain)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+/// A publisher may mention a search URL in a path or query. Only the
+/// destination's own host and route can make that URL a redirector.
+fn is_redirector(url: &url::Url) -> bool {
+    let host = url.host_str().unwrap_or_default();
+    let path = url.path().to_ascii_lowercase();
+    host_is(host, "news.google.com")
+        || host_is(host, "search.yahoo.com")
+        || host_is(host, "webcache.googleusercontent.com")
+        || (host_is(host, "google.com") && path == "/url" && url.query().is_some())
+        || (host_is(host, "bing.com") && (path.starts_with("/news/apiclick") || path == "/ck/a"))
+        || (host_is(host, "duckduckgo.com") && path.starts_with("/l/"))
+        || (host_is(host, "startpage.com") && path.starts_with("/do/"))
+        || google_goto(url)
+}
 
 /// Is this query parameter tracking junk rather than part of the page?
 fn is_tracking_param(key: &str) -> bool {
@@ -70,6 +73,23 @@ fn is_tracking_param(key: &str) -> bool {
                 | "_gl"
                 | "yclid"
         )
+}
+
+/// Decode only parameter names for the tracking check. Re-encoding publisher
+/// values would change raw query syntax such as bare flags and escaped spaces.
+pub(super) fn publisher_query(query: &str) -> Option<String> {
+    let kept = query
+        .split('&')
+        .filter(|pair| {
+            let key = pair.split_once('=').map_or(*pair, |(key, _)| key);
+            if key.contains('%') {
+                !is_tracking_param(&percent_decode(key))
+            } else {
+                !is_tracking_param(key)
+            }
+        })
+        .collect::<Vec<_>>();
+    (!kept.is_empty()).then(|| kept.join("&"))
 }
 
 pub(crate) fn percent_decode(text: &str) -> String {
@@ -94,9 +114,10 @@ pub(crate) fn percent_decode(text: &str) -> String {
 /// True when `raw` is one of Google's opaque signed-out `/goto?url=…`
 /// redirector links (`google.com`, `www.google.co.uk`, etc.).
 pub(crate) fn is_google_goto(raw: &str) -> bool {
-    let Ok(u) = url::Url::parse(raw) else {
-        return false;
-    };
+    url::Url::parse(raw).is_ok_and(|u| google_goto(&u))
+}
+
+fn google_goto(u: &url::Url) -> bool {
     if !matches!(u.scheme(), "http" | "https") || u.path() != "/goto" {
         return false;
     }
@@ -126,29 +147,29 @@ pub fn decode_redirect(raw: &str) -> Option<String> {
     let Ok(u) = url::Url::parse(raw) else {
         return None;
     };
-    let host = u.host_str().unwrap_or("").to_ascii_lowercase();
+    let host = u.host_str().unwrap_or_default();
     let mut target: Option<String> = None;
-    if host.ends_with("google.com") && u.path() == "/url" {
+    if host_is(host, "google.com") && u.path() == "/url" {
         target = u
             .query_pairs()
             .find(|(k, _)| k == "q" || k == "url")
             .map(|(_, v)| v.into_owned());
-    } else if host.ends_with("duckduckgo.com") && u.path().starts_with("/l/") {
+    } else if host_is(host, "duckduckgo.com") && u.path().starts_with("/l/") {
         target = u
             .query_pairs()
             .find(|(k, _)| k == "uddg")
             .map(|(_, v)| v.into_owned());
-    } else if host.ends_with("bing.com") && u.path() == "/ck/a" {
+    } else if host_is(host, "bing.com") && u.path() == "/ck/a" {
         let decoded = super::engines::decode_bing(raw);
         if !decoded.is_empty() {
             target = Some(decoded);
         }
-    } else if host.ends_with("bing.com") && u.path().contains("/news/apiclick") {
+    } else if host_is(host, "bing.com") && u.path().starts_with("/news/apiclick") {
         target = u
             .query_pairs()
             .find(|(k, _)| k == "url" || k == "u")
             .map(|(_, v)| v.into_owned());
-    } else if host.contains("search.yahoo.com") {
+    } else if host_is(host, "search.yahoo.com") {
         // Slice the encoded `/RU=` path segment BEFORE percent-decoding:
         // decoding first turns `%2F` inside `https%3A%2F%2F...` into `/`,
         // causing `tail.find('/')` to truncate at `"https:"`.
@@ -159,19 +180,16 @@ pub fn decode_redirect(raw: &str) -> Option<String> {
         let decoded = percent_decode(&tail[..end]);
         target = Some(super::engines::strip_yahoo_tracking(&decoded));
     }
+    // Each branch already removed one layer. Decoding again turns a
+    // publisher's %2F, %26 or %23 into a path, field or fragment boundary.
     let target = target?;
-    let target = percent_decode(&target);
     let target = target.trim();
     let parsed = url::Url::parse(target).ok()?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return None;
     }
     // A wrapper inside a wrapper is not an answer.
-    let lower = target.to_ascii_lowercase();
-    if lower.contains("news.google.com")
-        || REDIRECTORS.iter().any(|p| lower.contains(p))
-        || is_google_goto(target)
-    {
+    if is_redirector(&parsed) {
         return None;
     }
     Some(target.to_string())
@@ -185,23 +203,9 @@ pub fn canonical_url(raw: &str) -> String {
         return raw.to_string();
     };
     u.set_fragment(None);
-    if u.query().is_some() {
-        let kept: Vec<(String, String)> = u
-            .query_pairs()
-            .filter(|(k, _)| !is_tracking_param(k))
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect();
-        if kept.is_empty() {
-            u.set_query(None);
-        } else {
-            u.query_pairs_mut().clear().extend_pairs(kept);
-        }
-    }
-    if let Some(host) = u.host_str() {
-        let lower = host.to_ascii_lowercase();
-        if lower != host {
-            let _ = u.set_host(Some(&lower));
-        }
+    if let Some(query) = u.query() {
+        let kept = publisher_query(query);
+        u.set_query(kept.as_deref());
     }
     u.to_string()
 }
@@ -235,11 +239,10 @@ pub fn url_class(raw: &str) -> UrlClass {
     if !matches!(u.scheme(), "http" | "https") {
         return UrlClass::Invalid;
     }
-    let lower = raw.to_lowercase();
-    if REDIRECTORS.iter().any(|p| lower.contains(p)) || is_google_goto(raw) {
+    if is_redirector(&u) {
         return UrlClass::Redirect;
     }
-    if is_serp_url(raw) {
+    if is_serp(&u) {
         return UrlClass::Serp;
     }
     UrlClass::Page
@@ -395,12 +398,7 @@ pub(super) fn excluded(needle: &str, text: &str) -> bool {
         return super::query::matches(needle, &text)
             || (plural && super::query::matches(&format!("{needle}s"), &text));
     }
-    let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '+' | '#');
-    text.match_indices(needle).any(|(at, _)| {
-        let end = at + needle.len();
-        !text[..at].chars().next_back().is_some_and(word)
-            && !text[end..].chars().next().is_some_and(word)
-    })
+    super::query::literal_matches(needle, &text)
 }
 
 /// The veto list as it applies to a **search engine's** answer.
@@ -1118,6 +1116,40 @@ mod tests {
             Some((ScopeShape::Pypi, "foo-bar".to_string()))
         );
         assert_eq!(scoped_root("https://example.com/x"), None);
+    }
+
+    #[test]
+    fn search_fidelity_wrappers_leave_publisher_escapes_intact() {
+        let encoded = "https%3A%2F%2Fexample.com%2Fa%252Fb%3Fq%3DC%252B%252B%2526rust%2523errors";
+        let target = "https://example.com/a%2Fb?q=C%2B%2B%26rust%23errors";
+        for wrapper in [
+            format!("https://www.google.com/url?q={encoded}"),
+            format!("https://duckduckgo.com/l/?uddg={encoded}"),
+            format!("https://www.bing.com/news/apiclick.aspx?url={encoded}"),
+            format!("https://r.search.yahoo.com/RU={encoded}/RK=2"),
+        ] {
+            assert_eq!(publisher_url(&wrapper), target);
+        }
+        assert_eq!(publisher_url(target), target);
+        assert_eq!(
+            decode_redirect(&format!("https://notgoogle.com/url?q={encoded}")),
+            None
+        );
+    }
+
+    #[test]
+    fn search_fidelity_query_cleanup_keeps_raw_fields_and_order() {
+        let url = "https://example.com/p?q=a%20b&flag&%75tm_source=x&step=one&step=%7Etwo&YCLID=x";
+        let expected = "https://example.com/p?q=a%20b&flag&step=one&step=%7Etwo";
+        assert_eq!(canonical_url(url), expected);
+        assert_eq!(
+            super::super::rank::norm_key(url),
+            super::super::rank::norm_key(expected)
+        );
+        assert_ne!(
+            canonical_url("https://example.com/p?flag"),
+            canonical_url("https://example.com/p?flag=")
+        );
     }
 
     #[test]

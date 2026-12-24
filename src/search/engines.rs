@@ -25,6 +25,10 @@ pub struct Hit {
 /// `proxy_<b>pass</b>` reads `proxy_pass`; a block boundary or a `<br>`
 /// separates words. Script and style subtrees are never text.
 fn text(el: scraper::ElementRef) -> String {
+    text_excluding(el, None)
+}
+
+fn text_excluding(el: scraper::ElementRef, skip: Option<ego_tree::NodeId>) -> String {
     // Engines bold the query's words, and every bold run is its own text
     // node. Joining nodes with a space (the extractor's shape) printed
     // "select ! macro" and "proxy _ pass" into every snippet.
@@ -76,7 +80,7 @@ fn text(el: scraper::ElementRef) -> String {
             Step::Visit(n) => match n.value() {
                 Node::Text(t) => buf.push_str(t),
                 Node::Element(e) => {
-                    if INVISIBLE.contains(&e.name()) {
+                    if INVISIBLE.contains(&e.name()) || Some(n.id()) == skip {
                         continue;
                     }
                     let block = BLOCK.contains(&e.name());
@@ -103,17 +107,37 @@ macro_rules! static_sel {
     }};
 }
 
-/// DDG html endpoint wraps links in /l/?uddg= redirects.
-/// Decode to the real URL : consensus matching depends on
-/// every engine reporting the SAME url.
+/// A relative result link belongs to the engine that supplied it. An absolute
+/// link may just mention the engine in a path or a query parameter.
+fn engine_link(href: &str, domain: &str) -> Option<url::Url> {
+    let url = if href.starts_with("//") {
+        url::Url::parse(&format!("https:{href}"))
+    } else if href.starts_with('/') {
+        url::Url::parse(&format!("https://{domain}{href}"))
+    } else {
+        url::Url::parse(href)
+    }
+    .ok()?;
+    let host = url.host_str()?.trim_end_matches('.');
+    (host == domain
+        || host
+            .strip_suffix(domain)
+            .is_some_and(|prefix| prefix.ends_with('.')))
+    .then_some(url)
+}
+
+/// Decode DuckDuckGo's redirect and the equivalent Lite result link.
 fn decode_ddg(href: &str) -> String {
-    if let Some((_, q)) = href.split_once("uddg=") {
-        let raw = q.split('&').next().unwrap_or(q);
-        if let Ok(decoded) = urlencoding_decode(raw)
-            && decoded.starts_with("http")
-        {
-            return decoded;
-        }
+    if href.contains("uddg=")
+        && let Some(url) = engine_link(href, "duckduckgo.com")
+        && matches!(
+            url.path().trim_end_matches('/'),
+            "/l" | "/lite" | "/html" | ""
+        )
+        && let Some((_, target)) = url.query_pairs().find(|(key, _)| key == "uddg")
+        && (target.starts_with("https://") || target.starts_with("http://"))
+    {
+        return target.into_owned();
     }
     href.to_string()
 }
@@ -142,22 +166,17 @@ fn urlencoding_decode(s: &str) -> Result<String, ()> {
 /// Bing redirect links: /ck/a?...&u=a1aHR0cHM... (base64url
 /// after the "a1" prefix).
 pub(super) fn decode_bing(href: &str) -> String {
-    if href.contains("bing.com/ck/a")
-        && let Some((_, u)) = href.split_once("&u=").or_else(|| href.split_once("?u="))
+    if href.contains("/ck/a")
+        && let Some(url) = engine_link(href, "bing.com")
+        && url.path().trim_end_matches('/') == "/ck/a"
     {
-        let u = u.split('&').next().unwrap_or(u);
-        if let Some(b64) = u.strip_prefix("a1")
-            && let Some(decoded) = base64url_decode(b64)
-            && decoded.starts_with("http")
-        {
-            return decoded;
-        }
-    }
-    // If this is a bing.com/ck/a stub we couldn't decode,
-    // return empty : the is_serp_url filter and the
-    // starts_with("http") check will drop it.
-    if href.contains("bing.com/ck/a") {
-        return String::new();
+        // An undecodable stub is not a result.
+        return url
+            .query_pairs()
+            .find(|(key, _)| key == "u")
+            .and_then(|(_, value)| base64url_decode(value.strip_prefix("a1")?))
+            .filter(|target| target.starts_with("https://") || target.starts_with("http://"))
+            .unwrap_or_default();
     }
     href.to_string()
 }
@@ -182,37 +201,35 @@ fn base64url_decode(s: &str) -> Option<String> {
 /// through parsers when redirect decoding fails or when
 /// broad selectors match pagination/header links.
 pub(crate) fn is_serp_url(url: &str) -> bool {
-    let lower = url.to_lowercase();
-    let serp_patterns = [
-        // General SERPs
-        "search.yahoo.com/search",
-        "r.search.yahoo.com/",
-        "rd.search.yahoo.com/",
-        "search.yahoo.com/yhs/search",
-        "www.google.com/search",
-        "google.com/search",
-        "www.bing.com/search",
-        "bing.com/search",
-        "www.bing.com/ck/a",
-        "bing.com/ck/a",
-        "search.brave.com/search",
-        "lite.duckduckgo.com/",
-        "html.duckduckgo.com/",
-        "duckduckgo.com/?q=",
-        "duckduckgo.com/l/",
-        "duckduckgo.com/search",
-        "duckduckgo.com/html",
-        "duckduckgo.com/lite",
-        "www.mojeek.com/search",
-        "mojeek.com/search",
-        "yandex.com/search",
-        "yandex.ru/search",
-        // Vertical SERPs
-        "www.google.com/scholar",
-        "scholar.google.com/",
-        "news.google.com/search",
-    ];
-    serp_patterns.iter().any(|p| lower.contains(p))
+    url::Url::parse(url).is_ok_and(|url| is_serp(&url))
+}
+
+/// Match the endpoint itself. A publisher such as developers.google.com
+/// also owns pages under /search, and links can name an engine in a query.
+pub(super) fn is_serp(url: &url::Url) -> bool {
+    let host = url.host_str().unwrap_or_default().trim_end_matches('.');
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    let path = url.path().to_ascii_lowercase();
+    let route = path.trim_end_matches('/');
+    match host {
+        "r.search.yahoo.com"
+        | "rd.search.yahoo.com"
+        | "lite.duckduckgo.com"
+        | "html.duckduckgo.com"
+        | "scholar.google.com" => true,
+        "search.yahoo.com" => matches!(route, "/search" | "/yhs/search"),
+        "google.com" => matches!(route, "/search" | "/scholar"),
+        "bing.com" | "cn.bing.com" => matches!(route, "/search" | "/ck/a"),
+        "duckduckgo.com" => {
+            matches!(route, "/l" | "/search" | "/html" | "/lite")
+                || (route.is_empty() && url.query_pairs().any(|(key, _)| key == "q"))
+        }
+        "yandex.com" | "yandex.ru" | "m.yandex.com" | "m.yandex.ru" => {
+            matches!(route, "/search" | "/search/site" | "/search/touch")
+        }
+        "news.google.com" | "search.brave.com" | "mojeek.com" => route == "/search",
+        _ => false,
+    }
 }
 
 pub fn parse(engine: &str, html: &str) -> Vec<Hit> {
@@ -292,18 +309,21 @@ fn parse_brave(doc: &Html) -> Vec<Hit> {
         if !url.starts_with("http") {
             continue;
         }
-        let t = a
+        let Some(heading) = a
             .select(title)
             .next()
-            .map(text)
-            .or_else(|| block.select(title).next().map(text))
+            .or_else(|| block.select(title).next())
+        else {
+            continue;
+        };
+        let t = text(heading);
+        // Exclude the title node itself. Its words can also be part of a
+        // claim and leading punctuation can be the sign of a number.
+        let snip = block
+            .select(snippet)
+            .find(|el| el.id() != heading.id())
+            .map(|el| text_excluding(el, Some(heading.id())))
             .unwrap_or_default();
-        // Snippet: card text minus the title and breadcrumb.
-        let full = block.select(snippet).next().map(text).unwrap_or_default();
-        let snip = full
-            .replace(&t, "")
-            .trim_start_matches(|c: char| !c.is_alphanumeric())
-            .to_string();
         if !t.is_empty() {
             hits.push(Hit {
                 title: t,
@@ -367,35 +387,42 @@ fn parse_bing(doc: &Html) -> Vec<Hit> {
 }
 
 fn parse_ddg(doc: &Html) -> Vec<Hit> {
-    let links = static_sel!("a.result__a");
-    let snippets = static_sel!("a.result__snippet, .result__snippet");
-    let snippet_vec: Vec<String> = doc.select(snippets).map(text).collect();
-    let mut hits = Vec::new();
-    for (rank, a) in doc.select(links).enumerate() {
-        let url = decode_ddg(a.value().attr("href").unwrap_or(""));
-        if !url.starts_with("http") {
-            continue;
-        }
-        let title = text(a);
-        let snippet = snippet_vec.get(rank).cloned().unwrap_or_default();
-        hits.push(Hit {
-            title,
-            url,
-            snippet,
-            rank,
-            published: None,
-        });
-    }
-    hits
+    ddg_rows(
+        doc,
+        static_sel!(".result, .result__body, a.result__a, .result__snippet"),
+        static_sel!("a.result__a"),
+        static_sel!(".result__snippet"),
+    )
 }
 
 fn parse_ddg_lite(doc: &Html) -> Vec<Hit> {
-    // Lite: a table : result-link anchors then snippet tds.
-    let links = static_sel!("a.result-link");
-    let snippets = static_sel!("td.result-snippet");
-    let snippet_vec: Vec<String> = doc.select(snippets).map(text).collect();
+    ddg_rows(
+        doc,
+        static_sel!("table, a.result-link, td.result-snippet"),
+        static_sel!("a.result-link"),
+        static_sel!("td.result-snippet"),
+    )
+}
+
+/// A missing description must leave its own result empty. Pairing separate
+/// arrays by rank would shift all following descriptions onto other URLs.
+fn ddg_rows(doc: &Html, rows: &Selector, link: &Selector, snippet: &Selector) -> Vec<Hit> {
     let mut hits = Vec::new();
-    for (rank, a) in doc.select(links).enumerate() {
+    let mut rank = 0;
+    let mut pending: Option<&mut Hit> = None;
+    for a in doc.select(rows) {
+        if !link.matches(&a) {
+            // Entering a new result container also closes the previous
+            // record, even when this one has no title link.
+            if let Some(hit) = pending.take()
+                && snippet.matches(&a)
+            {
+                hit.snippet = text(a);
+            }
+            continue;
+        }
+        pending = None;
+        rank += 1;
         let url = decode_ddg(a.value().attr("href").unwrap_or(""));
         if !url.starts_with("http") {
             continue;
@@ -403,10 +430,11 @@ fn parse_ddg_lite(doc: &Html) -> Vec<Hit> {
         hits.push(Hit {
             title: text(a),
             url,
-            snippet: snippet_vec.get(rank).cloned().unwrap_or_default(),
-            rank,
+            snippet: String::new(),
+            rank: rank - 1,
             published: None,
         });
+        pending = hits.last_mut();
     }
     hits
 }
@@ -477,14 +505,6 @@ fn parse_mojeek(doc: &Html) -> Vec<Hit> {
     hits
 }
 
-/// Yahoo redirect links: r.search.yahoo.com/...RU=REAL_URL
-/// or r.search.yahoo.com/..._url=REAL_URL. Decode to the
-/// real URL : consensus matching depends on every engine
-/// reporting the SAME url.
-///
-/// Yahoo embeds tracking parameters (/RK=, /RS=, /RV=) inside
-/// the URL-encoded RU= value, so they survive urlencoding_decode
-/// as path suffixes on the real URL. We strip them.
 /// A sponsored result's click-through: Yahoo serves Bing's ads in its list, and
 /// the link is Bing's `/aclick` redirect, not a page. It is not an answer to
 /// anything the user asked, so it is dropped where the redirect is decoded.
@@ -496,18 +516,9 @@ fn is_ad_click(url: &str) -> bool {
     })
 }
 
+/// Yahoo's r.search and rd.search hosts carry the target in RU= or _url=.
 fn decode_yahoo(href: &str) -> String {
-    // Yahoo's redirect host is `r.search.yahoo.com` on some layouts and
-    // `rd.search.yahoo.com` on others; `contains("r.search.yahoo.com")` matched
-    // only the first, so every `rd.` result came back as the redirect itself and
-    // ranked as a page on yahoo.com. Match the suffix of the host instead.
-    let host = href
-        .split_once("://")
-        .map_or(href, |(_, rest)| rest)
-        .split(['/', '?'])
-        .next()
-        .unwrap_or("");
-    if !host.ends_with(".search.yahoo.com") && !href.contains("search.yahoo.com/search") {
+    if engine_link(href, "search.yahoo.com").is_none() {
         return href.to_string();
     }
     // Try RU= parameter (most common). Yahoo uses ; as a
@@ -861,7 +872,7 @@ fn shape_extract_doc(doc: &Html, page_url: &str) -> Vec<Hit> {
         let Ok(parsed) = url::Url::parse(&url) else {
             continue;
         };
-        if !matches!(parsed.scheme(), "http" | "https") || is_serp_url(&url) {
+        if !matches!(parsed.scheme(), "http" | "https") || is_serp(&parsed) {
             continue;
         }
         let host = parsed
@@ -929,19 +940,16 @@ fn shape_extract_doc(doc: &Html, page_url: &str) -> Vec<Hit> {
 /// A result link as the source meant it: engine wrappers decoded, relatives
 /// resolved. Every source must report the SAME url or consensus cannot match.
 fn resolve_result_url(raw: &str, base: &url::Url) -> String {
-    if raw.contains("uddg=") {
-        return decode_ddg(raw);
+    let Ok(url) = base.join(raw) else {
+        return String::new();
+    };
+    let host = url.host_str().unwrap_or_default().trim_end_matches('.');
+    match host {
+        h if h.ends_with("duckduckgo.com") => decode_ddg(url.as_str()),
+        h if h.ends_with("bing.com") => decode_bing(url.as_str()),
+        h if h.ends_with("search.yahoo.com") => decode_yahoo(url.as_str()),
+        _ => url.into(),
     }
-    if raw.contains("bing.com/ck/a") {
-        return decode_bing(raw);
-    }
-    if raw.contains("r.search.yahoo.com")
-        || raw.contains("rd.search.yahoo.com")
-        || raw.contains("search.yahoo.com/search")
-    {
-        return decode_yahoo(raw);
-    }
-    base.join(raw).map(|u| u.to_string()).unwrap_or_default()
 }
 
 /// Navigation and chrome that live in the same list as results.
@@ -1150,6 +1158,110 @@ mod tests {
         // The WML parser must not claim desktop-layout SERP HTML.
         let desktop = r#"<div class="g"><a href="https://example.org/"><h3>Title</h3></a><div class="VwiEFb">Snippet</div></div>"#;
         assert!(parse("google", desktop).is_empty());
+    }
+
+    #[test]
+    fn search_fidelity_missing_descriptions_do_not_shift_citations() {
+        let html = Html::parse_document(
+            r#"
+            <a class="result__a" href="https://one.example/">First</a>
+            <a class="result__a" href="https://two.example/">Second</a>
+            <a class="result__snippet">Only the second source says this.</a>"#,
+        );
+        let lite = Html::parse_document(
+            r#"<table>
+            <tr><td><a class="result-link" href="https://one.example/">First</a></td></tr>
+            <tr><td><a class="result-link" href="https://two.example/">Second</a></td></tr>
+            <tr><td class="result-snippet">Only the second source says this.</td></tr>
+            </table>"#,
+        );
+        for hits in [parse_ddg(&html), parse_ddg_lite(&lite)] {
+            assert_eq!(hits.len(), 2);
+            assert!(hits[0].snippet.is_empty());
+            assert_eq!(hits[1].snippet, "Only the second source says this.");
+        }
+    }
+
+    #[test]
+    fn search_fidelity_orphans_and_title_nodes_supply_no_description() {
+        let doc = Html::parse_document(
+            r#"
+            <div class="result"><a class="result__a" href="https://example.com/">First</a></div>
+            <div class="result"><span class="result__snippet">Other source</span></div>"#,
+        );
+        assert!(parse_ddg(&doc)[0].snippet.is_empty());
+        let doc = Html::parse_document(
+            r#"<div data-type="web">
+            <a href="https://example.com/"><span class="title generic-snippet">Title</span></a>
+            </div>"#,
+        );
+        assert!(parse_brave(&doc)[0].snippet.is_empty());
+    }
+
+    #[test]
+    fn search_fidelity_brave_preserves_signs_and_repeated_names() {
+        let doc = Html::parse_document(
+            r#"<div data-type="web">
+            <a href="https://example.com/weather"><span class="title">Oslo</span></a>
+            <div class="generic-snippet">-12°C in Oslo tonight.</div></div>"#,
+        );
+        assert_eq!(parse_brave(&doc)[0].snippet, "-12°C in Oslo tonight.");
+    }
+
+    #[test]
+    fn search_fidelity_publisher_docs_are_not_search_results_pages() {
+        for url in [
+            "https://developers.google.com/search/docs",
+            "https://blogs.bing.com/search/2026/01/update",
+            "https://example.com/guide?url=google.com/search",
+        ] {
+            assert!(!is_serp_url(url), "{url}");
+        }
+        assert!(is_serp_url("https://www.google.com/search?q=docs"));
+    }
+
+    #[test]
+    fn search_fidelity_wrappers_require_the_engine_host_and_route() {
+        let base = url::Url::parse("https://example.org/guide/").unwrap();
+        for page in [
+            "https://example.org/docs?uddg=https%3A%2F%2Fother.example",
+            "https://example.org/guide?ref=bing.com/ck/a",
+            "https://notbing.com/ck/a?u=a1aHR0cHM6Ly90b2tpby5ycy8",
+            "https://www.bing.com/ck/articles",
+            "https://example.org/links?url=search.yahoo.com/search?p=test",
+            "https://duckduckgo.com/docs?uddg=https%3A%2F%2Fother.example",
+            "https://duckduckgo.com/l/?xuddg=https%3A%2F%2Fother.example",
+        ] {
+            assert_eq!(decode_ddg(page), page);
+            assert_eq!(decode_bing(page), page);
+            assert_eq!(decode_yahoo(page), page);
+            assert_eq!(resolve_result_url(page, &base), page);
+        }
+        let relative = "/l/?uddg=https%3A%2F%2Fexample.org%2Farticle";
+        assert_eq!(
+            resolve_result_url(relative, &base),
+            format!("https://example.org{relative}")
+        );
+        assert_eq!(decode_ddg(relative), "https://example.org/article");
+        assert_eq!(
+            decode_ddg(&format!("//duckduckgo.com{relative}")),
+            "https://example.org/article"
+        );
+        assert_eq!(
+            decode_bing("/ck/a?u=a1aHR0cHM6Ly90b2tpby5ycy8"),
+            "https://tokio.rs/"
+        );
+    }
+
+    #[test]
+    fn search_fidelity_site_and_regional_search_endpoints_are_filtered() {
+        assert!(is_serp_url(&serp_url("yandex", "rust").unwrap()));
+        assert!(is_serp_url("https://m.yandex.ru/search/touch/?text=rust"));
+        assert!(is_serp_url("https://cn.bing.com/search?q=rust"));
+        assert!(!is_serp_url("https://yandex.com/search/docs"));
+        assert!(!is_serp_url(
+            "https://example.org/?url=yandex.com/search/site/"
+        ));
     }
 
     #[test]

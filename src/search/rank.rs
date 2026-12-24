@@ -112,43 +112,11 @@ pub fn norm_key(raw: &str) -> String {
         .to_string();
     let query = u
         .query()
-        .map(|query| {
-            let kept = query
-                .split('&')
-                .filter(|pair| {
-                    url::form_urlencoded::parse(pair.as_bytes())
-                        .next()
-                        .is_none_or(|(key, _)| !is_tracking_query_key(&key))
-                })
-                .collect::<Vec<_>>();
-            if kept.is_empty() {
-                String::new()
-            } else {
-                format!("?{}", kept.join("&"))
-            }
-        })
+        .and_then(super::contract::publisher_query)
+        .map(|query| format!("?{query}"))
         .unwrap_or_default();
     let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
     format!("{host}{port}{path}{query}")
-}
-
-fn is_tracking_query_key(key: &str) -> bool {
-    let key = key.to_ascii_lowercase();
-    key.starts_with("utm_")
-        || matches!(
-            key.as_str(),
-            "fbclid"
-                | "gclid"
-                | "dclid"
-                | "msclkid"
-                | "msockid"
-                | "mc_cid"
-                | "mc_eid"
-                | "igshid"
-                | "ref_src"
-                | "_ga"
-                | "_gl"
-        )
 }
 
 pub fn host_of(raw: &str) -> String {

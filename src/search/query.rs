@@ -928,8 +928,17 @@ impl QueryFacts {
         if self.anchors.is_empty() {
             return (true, true);
         }
-        let hit: Vec<bool> = self.anchors.iter().map(|a| matches(a, text)).collect();
-        (hit.iter().any(|b| *b), hit.iter().all(|b| *b))
+        let mut any = false;
+        let mut all = true;
+        for anchor in &self.anchors {
+            let hit = matches(anchor, text);
+            any |= hit;
+            all &= hit;
+            if any && !all {
+                break;
+            }
+        }
+        (any, all)
     }
 
     /// Whether this text is *the* record the query asked for: it covers the
@@ -942,7 +951,7 @@ impl QueryFacts {
         if self
             .negated
             .iter()
-            .any(|n| matches(n, &text) || text.to_lowercase().contains(n))
+            .any(|n| super::contract::excluded(n, &text))
         {
             return false;
         }
@@ -1011,10 +1020,29 @@ pub(crate) fn matches(term: &str, text: &str) -> bool {
         return phrase_matches(term, text);
     }
     let lower = text.to_lowercase();
+    // Quoted identifiers and error codes arrive as a single term. Splitting
+    // only the candidate at its punctuation made even a verbatim hit miss.
+    if term.contains(|c: char| !c.is_alphanumeric() && c != '+' && c != '#') {
+        return literal_matches(term, &lower);
+    }
+    let allow_prefix = term.chars().nth(4).is_some();
     let words = lower.split(|c: char| !c.is_alphanumeric() && c != '+' && c != '#');
     words
         .into_iter()
-        .any(|w| w == term || (term.chars().count() >= 5 && w.starts_with(term)))
+        .any(|w| w == term || (allow_prefix && w.starts_with(term)))
+}
+
+fn word(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '+' | '#')
+}
+
+/// Match a literal between word boundaries in already lowercased text.
+pub(super) fn literal_matches(needle: &str, text: &str) -> bool {
+    !needle.is_empty()
+        && text.match_indices(needle).any(|(at, _)| {
+            !text[..at].chars().next_back().is_some_and(word)
+                && !text[at + needle.len()..].chars().next().is_some_and(word)
+        })
 }
 
 /// Whole phrase words in order, across punctuation and URL separators. Code
@@ -1025,15 +1053,10 @@ fn phrase_matches(term: &str, text: &str) -> bool {
     if term.chars().any(is_cjk) {
         return text.contains(&term);
     }
-    let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '+' | '#');
     if term.contains(['+', '#', '<', '>', ':', '!', '&']) {
         let needle = term.split_whitespace().collect::<Vec<_>>().join(" ");
         let hay = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        return !needle.is_empty()
-            && hay.match_indices(&needle).any(|(at, _)| {
-                !hay[..at].chars().next_back().is_some_and(word)
-                    && !hay[at + needle.len()..].chars().next().is_some_and(word)
-            });
+        return literal_matches(&needle, &hay);
     }
     let words = |s: &str| {
         s.split(|c| !word(c))
@@ -1197,6 +1220,29 @@ mod tests {
             &url("https://github.com/rust-lang/rust"),
             None
         ));
+    }
+
+    #[test]
+    fn search_fidelity_quoted_identifiers_match_the_literal_symbol() {
+        for (symbol, other) in [
+            ("spawn_blocking", "spawn_blocking_extra"),
+            ("std::mem::take", "std mem take"),
+            ("operator<<", "operator>>"),
+            ("v1.2.3", "v1.2.30"),
+            ("ERR-204", "ERR 204"),
+        ] {
+            let q = QueryFacts::new(&format!("\"{symbol}\""));
+            let text = format!("Using {symbol} here");
+            assert!(q.is_exact(&text, "", ""), "{symbol}");
+            assert!(!q.is_exact(other, "", ""), "{other}");
+        }
+    }
+
+    #[test]
+    fn search_fidelity_exact_hits_use_exclusion_word_boundaries() {
+        let q = QueryFacts::new("jaguar -car");
+        assert!(q.is_exact("Jaguar carpet", "", "https://example.com/jaguar"));
+        assert!(!q.is_exact("Jaguar car", "", "https://example.com/jaguar"));
     }
 
     #[test]

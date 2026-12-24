@@ -199,19 +199,12 @@ pub fn judge(facts: &QueryFacts, hits: Vec<Hit>) -> Judgement {
     }
     // The publisher's own URL before anything else reads it: a wrapper is not a
     // candidate, it is a link to one.
-    let hits: Vec<Hit> = hits
-        .into_iter()
-        .map(|mut h| {
-            h.url = contract::publisher_url(&h.url);
-            h
-        })
-        .collect();
-
     // The veto list, then duplicates. A duplicate is one page wearing two hats:
     // same canonical URL, or the same title with different tracking.
     let mut seen: HashSet<String> = HashSet::new();
     let mut kept: Vec<Hit> = Vec::with_capacity(items);
-    for h in hits {
+    for mut h in hits {
+        h.url = contract::publisher_url(&h.url);
         // This is a **search engine's** answer, so it faces the full lane veto:
         // the universal list plus the two shape vetoes that were measured on
         // this very corpus — the encyclopedia or video a one-identifier query
@@ -222,7 +215,7 @@ pub fn judge(facts: &QueryFacts, hits: Vec<Hit>) -> Judgement {
         if contract::veto_lane(facts, &h).is_some() {
             continue;
         }
-        if !seen.insert(contract::canonical_url(&h.url)) {
+        if !seen.insert(h.url.clone()) {
             continue;
         }
         kept.push(h);

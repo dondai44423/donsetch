@@ -118,36 +118,34 @@ pub fn cut(text: &str, max: usize) -> String {
         return String::new();
     }
     let text = text.trim();
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= max {
+    let Some((limit, _)) = text.char_indices().nth(max) else {
         return text.to_string();
-    }
+    };
     let floor = max * 3 / 5;
-    let window = &chars[..max];
-    if let Some(end) = window
-        .iter()
-        .rposition(|c| matches!(c, '.' | '!' | '?' | '。' | '！' | '？'))
-        .filter(|p| *p >= floor)
-        .filter(|p| {
-            matches!(chars[*p], '。' | '！' | '？')
-                || chars.get(p + 1).is_none_or(|n| n.is_whitespace())
-        })
-    {
-        return window[..=end].iter().collect();
+    let window = &text[..limit];
+    for (i, c) in window.char_indices().rev().take(max - floor) {
+        let end = i + c.len_utf8();
+        let complete = match c {
+            '。' | '！' | '？' => true,
+            '.' => dot_ends(text, i),
+            '!' | '?' => text[end..].starts_with(char::is_whitespace),
+            _ => false,
+        };
+        if complete {
+            return text[..end].to_string();
+        }
     }
     // Reserve the ellipsis too; a word longer than the budget must not make
     // the excerpt exceed it, including for a one-character Unicode window.
-    let window = &window[..max - 1];
-    let space = window
-        .iter()
-        .rposition(|c| c.is_whitespace())
-        .unwrap_or(window.len());
-    let mut head: String = window[..space].iter().collect();
-    while head.ends_with([',', ';', ':', '-', ' ']) {
-        head.pop();
-    }
-    head.push('…');
-    head
+    let space = window.rfind(char::is_whitespace).unwrap_or_else(|| {
+        window
+            .char_indices()
+            .next_back()
+            .expect("positive window")
+            .0
+    });
+    let head = window[..space].trim_end_matches([',', ';', ':', '-', ' ']);
+    format!("{head}…")
 }
 
 /// The best window of `text` for the topic: a sentence, or two adjacent ones, no
@@ -176,7 +174,7 @@ fn best_window(topic: &[String], text: &str, max: usize) -> Option<(f64, String)
             }
         }
     }
-    best.map(|(s, w)| (s, cut(&w, max)))
+    best
 }
 
 /// Share of the query's topic words that `passage` holds: the bench's measure of
@@ -354,12 +352,7 @@ pub fn passage(query: &str, markdown: &str, max: usize) -> Option<String> {
 }
 
 fn list_item(text: &str) -> bool {
-    let text = text.trim_start();
-    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
-    text.starts_with("- ")
-        || text.starts_with("* ")
-        || text.starts_with("+ ")
-        || (digits > 0 && (text[digits..].starts_with(". ") || text[digits..].starts_with(") ")))
+    crate::extract::view::list_item(text).is_some()
 }
 
 /// Console examples mark input with `$ `. For a procedural question, quote
@@ -602,6 +595,17 @@ mod tests {
             dated_passage("No date here", "Actual instructions."),
             "Actual instructions."
         );
+    }
+
+    #[test]
+    fn search_fidelity_clipping_keeps_whole_words_and_dates() {
+        assert_eq!(cut("one two three", 8), "one two…");
+        assert_eq!(
+            cut("Launch on Oct. 7, 2025 in Paris.", 18),
+            "Launch on Oct. 7…"
+        );
+        assert_eq!(cut("Done now. More follows.", 10), "Done now.");
+        assert_eq!(cut("αβ γδ επιπλέον", 6), "αβ γδ…");
     }
 
     #[test]
