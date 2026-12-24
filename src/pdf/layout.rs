@@ -7,6 +7,8 @@
 //! Input coordinates are screen-space (top-left origin, y down, points)
 //! as produced by `engine::PdfChar`.
 
+use std::collections::HashSet;
+
 use super::engine::{PageChars, PdfChar};
 
 #[derive(Clone, Debug)]
@@ -38,6 +40,9 @@ pub struct Line {
     pub glyphs: usize,
     /// Stream order of the first glyph (stable tie-break for sorting).
     pub order: u32,
+    /// Stream order of the hyphen that ends the line. After
+    /// [`confirm_hyphens`], only if the next line finishes the split word.
+    pub hyphen: Option<u32>,
     pub page: usize,
 }
 
@@ -488,6 +493,7 @@ fn build_line(cluster: &[&PdfChar], page_index: usize) -> Line {
         mono: mono_glyphs * 2 >= glyph_count.max(1),
         font: font_votes.first().map(|(f, _)| *f).unwrap_or(0),
         order: reals.first().map(|c| c.order).unwrap_or(0),
+        hyphen: reals.last().filter(|c| c.cp == '\u{2}').map(|c| c.order),
         page: page_index,
         text,
         words,
@@ -495,6 +501,53 @@ fn build_line(cluster: &[&PdfChar], page_index: usize) -> Line {
         y0: ly0,
         x1: lx1,
         y1: ly1,
+    }
+}
+
+/// Keep [`Line::hyphen`] only where the next line finishes the split word.
+///
+/// PDFium reports the hyphen of "defer-ence" and the one of "well-known" as
+/// the same U+0002. The document is the evidence: elsewhere it prints the
+/// word whole, and never with the hyphen.
+///
+/// Failure modes: "re-" / "sign" becomes "resign" in a document that prints
+/// "resign" and never "re-sign". A word stays split when the document never
+/// prints it whole, or splits it across two blocks, columns or table cells.
+pub fn confirm_hyphens(pages: &mut [Vec<Line>]) {
+    let edge = |c: char| !c.is_alphabetic();
+    let words: HashSet<String> = pages
+        .iter()
+        .flatten()
+        .flat_map(|l| l.text.split(' '))
+        .map(|w| w.trim_matches(edge).to_lowercase())
+        .collect();
+    let hyphenated: Vec<&String> = words.iter().filter(|w| w.contains('-')).collect();
+    for lines in pages {
+        for i in 0..lines.len() {
+            let Some(hyphen) = lines[i].hyphen else {
+                continue;
+            };
+            let finished = lines.get(i + 1).is_some_and(|next| {
+                let left = lines[i].text.rsplit(' ').next().unwrap_or_default();
+                let left = left.trim_start_matches(edge);
+                let right = next.text.split(' ').next().unwrap_or_default();
+                let right = right.trim_end_matches(edge);
+                // The next line can belong to another column: the rest of
+                // the word follows its hyphen in the stream. After "UN-", "e-"
+                // or a superscript, the hyphen does not split a word.
+                let whole = format!("{left}{right}").to_lowercase();
+                let split = format!("{left}-{right}").to_lowercase();
+                next.order == hyphen + 1
+                    && left.chars().count() > 1
+                    && left.ends_with(char::is_lowercase)
+                    && right.starts_with(char::is_lowercase)
+                    && words.contains(&whole)
+                    && !hyphenated.iter().any(|w| w.contains(&split))
+            });
+            if !finished {
+                lines[i].hyphen = None;
+            }
+        }
     }
 }
 
