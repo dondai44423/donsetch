@@ -1,16 +1,8 @@
 //! What a rendered page is, judged by what the page and the lane reported.
 //!
-//! There is no "thin shell" in tier 2. A shell is a *tier-1* finding: the local
-//! engine got markup whose content never materialised because no layout or
-//! script ran. A browser ran everything, so a rendered DOM with little text is
-//! one of two honest things — a page whose content really is one line (a landing
-//! page, a hero, a status page), or a bot check that has not cleared yet. The
-//! lane already tells the two apart: it read N characters, and it names a block
-//! when it recognises one (`⚠ blocked: datadome`), so that report — not a size
-//! threshold invented here — is what this judgement uses.
-//!
-//! A rendered challenge page therefore stays a wall (the lane says so, and the
-//! extractor's own wall detector agrees), and a short real page is content.
+//! A short status update can be the whole page. A long cookie panel can
+//! hide an empty one. Check both the lane's wall report and the content
+//! left after controls are removed before trusting or caching the DOM.
 
 use crate::extract::{self, ExtractOptions};
 
@@ -87,8 +79,7 @@ pub async fn judge(rendered: &Rendered, url: &str) -> Judgement {
         };
     }
     // `verified: false` on purpose: nothing has read this page against a
-    // contract yet, so the extractor's own wall detection stays armed. What it
-    // must *not* do is decide substance — that is the lane's report above.
+    // contract yet, so the extractor's own wall detection stays armed.
     let options = ExtractOptions {
         focus: None,
         max_chars: Some(120_000),
@@ -99,22 +90,29 @@ pub async fn judge(rendered: &Rendered, url: &str) -> Judgement {
     };
     let mut cacheable = false;
     let mut text_hash = None;
-    let extractor_walled =
+    let rejected =
         match extract::extract_off_worker(rendered.html.as_bytes(), "text/html", url, &options)
             .await
         {
             Ok(extracted) => {
-                // Guard against caching transient thin shells or soft-404 pages
-                // under a content URL for 15 minutes.
-                let soft_bad = extracted.thin && rendered.read_chars < 120;
-                cacheable = !soft_bad;
-                text_hash = content_hash(&extracted.markdown);
-                false
+                // A lane may read hundreds of characters from a consent
+                // panel. Judge the DOM before caching or learning from it.
+                cacheable = !extracted.thin;
+                if cacheable {
+                    text_hash = content_hash(&extracted.markdown);
+                }
+                matches!(
+                    extracted.page,
+                    Some(
+                        crate::detect::substance::Verdict::Empty
+                            | crate::detect::substance::Verdict::Shell
+                    )
+                )
             }
             Err(extract::ExtractError::Wall(_)) => true,
             Err(_) => false,
         };
-    let ok = lane_says_content && !extractor_walled;
+    let ok = lane_says_content && !rejected;
     Judgement {
         ok,
         cacheable: ok && cacheable,
@@ -179,6 +177,20 @@ mod tests {
             harvest_note: String::new(),
             cold: false,
         }
+    }
+
+    #[test]
+    fn a_consent_form_is_not_a_cacheable_render_even_when_the_browser_read_it() {
+        let page = rendered(
+            &format!(
+                "<html><head><title>Forum</title></head><body><h1>Forum</h1><form id='cookieConsentConfig'>{}</form></body></html>",
+                "These cookies are required for site functionality. ".repeat(20)
+            ),
+            1000,
+            None,
+        );
+        let judged = block_on(judge(&page, "https://a.test/x"));
+        assert!(!judged.ok && !judged.cacheable && judged.text_hash.is_none());
     }
 
     #[test]

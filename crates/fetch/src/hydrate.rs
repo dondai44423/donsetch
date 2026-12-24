@@ -408,18 +408,95 @@ fn is_unhydrated_next_data(raw: &str) -> bool {
     saw_null
 }
 
-/// `<main>`, `<article>` or `role=main`: always content, wherever it stands.
-fn is_content_landmark(el: &scraper::node::Element) -> bool {
-    matches!(el.name(), "main" | "article") || el.attr("role") == Some("main")
+/// An explicit document or article region takes priority over layout names.
+pub fn is_content_landmark(el: &scraper::node::Element) -> bool {
+    matches!(el.name(), "main" | "article")
+        || el.attr("role").is_some_and(|r| {
+            r.trim().eq_ignore_ascii_case("main") || r.trim().eq_ignore_ascii_case("article")
+        })
 }
 
-/// Frame chrome by the page author's own declaration: the tag or the ARIA
-/// role, never an id or class name.
-fn is_declared_chrome(el: &scraper::node::Element) -> bool {
+/// A note or correction belongs to its article. Unlabelled asides and
+/// footers get this treatment only as direct children of an article.
+pub fn is_article_detail(
+    el: &scraper::node::Element,
+    parent: Option<&scraper::node::Element>,
+) -> bool {
+    let role = el.attr("role").unwrap_or_default().trim();
+    if role.eq_ignore_ascii_case("note") || role.eq_ignore_ascii_case("alert") {
+        return true;
+    }
+    if matches!(el.name(), "div" | "section")
+        && el.attr("class").is_some_and(|c| {
+            c.split_ascii_whitespace()
+                .any(|t| matches!(t, "admonition" | "callout" | "notecard" | "alert"))
+        })
+    {
+        return true;
+    }
+    if !matches!(el.name(), "aside" | "footer") && !role.eq_ignore_ascii_case("complementary") {
+        return false;
+    }
+    if role.is_empty()
+        && el.id().is_none()
+        && el.attr("class").is_none()
+        && el.attr("aria-label").is_none()
+        && el.attr("aria-labelledby").is_none()
+        && parent.is_some_and(|p| p.name() == "article" || p.attr("role") == Some("article"))
+    {
+        return true;
+    }
+    const MARKERS: &[&str] = &[
+        "admonition",
+        "callout",
+        "starlight-aside",
+        "notecard",
+        "note",
+        "caution",
+        "warning",
+        "tip",
+        "important",
+        "danger",
+        "info",
+    ];
+    let marked = |s: &str| MARKERS.iter().any(|m| s.eq_ignore_ascii_case(m));
+    el.attr("aria-label").is_some_and(marked) || el.classes().any(marked)
+}
+
+/// Explicit cookie controls, including XenForo's separate preferences form.
+/// A heading, article or ordinary paragraph about cookies is still content.
+pub fn is_consent_ui(el: &scraper::node::Element) -> bool {
+    if !matches!(el.name(), "div" | "li" | "form" | "aside" | "dialog") || is_content_landmark(el) {
+        return false;
+    }
+    const CONTROLS: &[&str] = &[
+        "cookie-banner",
+        "cookie-consent",
+        "cookie-notice",
+        "cookieconsent",
+        "cookieconsentconfig",
+        "notice--cookieadvanced",
+        "onetrust-banner-sdk",
+    ];
+    let control = |s: &str| CONTROLS.iter().any(|c| s.eq_ignore_ascii_case(c));
+    el.id().is_some_and(control)
+        || el
+            .attr("class")
+            .is_some_and(|c| c.split_ascii_whitespace().any(control))
+}
+
+/// Frame regions used by both the shell check and the replay content check.
+fn is_declared_chrome(
+    el: &scraper::node::Element,
+    parent: Option<&scraper::node::Element>,
+) -> bool {
     if is_content_landmark(el) {
         return false;
     }
-    if matches!(el.name(), "nav" | "footer" | "aside" | "dialog" | "header") {
+    if matches!(el.name(), "nav" | "dialog" | "header") || is_consent_ui(el) {
+        return true;
+    }
+    if matches!(el.name(), "aside" | "footer") && !is_article_detail(el, parent) {
         return true;
     }
     if let Some(role) = el.attr("role") {
@@ -429,13 +506,14 @@ fn is_declared_chrome(el: &scraper::node::Element) -> bool {
             "navigation"
                 | "banner"
                 | "contentinfo"
-                | "complementary"
+                | "dialog"
+                | "alertdialog"
                 | "menubar"
                 | "menu"
                 | "search"
                 | "toolbar"
-                | "alert"
-        ) {
+        ) || (r == "complementary" && !is_article_detail(el, parent))
+        {
             return true;
         }
     }
@@ -443,11 +521,11 @@ fn is_declared_chrome(el: &scraper::node::Element) -> bool {
 }
 
 /// Frame chrome by declaration, or by a common id or class name.
-fn is_chrome_element(el: &scraper::node::Element) -> bool {
+fn is_chrome_element(el: &scraper::node::Element, parent: Option<&scraper::node::Element>) -> bool {
     if is_content_landmark(el) {
         return false;
     }
-    if is_declared_chrome(el) {
+    if is_declared_chrome(el, parent) {
         return true;
     }
     let id = el.attr("id").unwrap_or_default().to_ascii_lowercase();
@@ -464,8 +542,6 @@ fn is_chrome_element(el: &scraper::node::Element) -> bool {
                 | "site-header"
                 | "site-footer"
                 | "footer"
-                | "cookie-banner"
-                | "cookie-consent"
                 | "gdpr"
                 | "breadcrumb"
                 | "breadcrumbs"
@@ -612,7 +688,7 @@ pub(crate) fn text_regions(node: ego_tree::NodeRef<'_, Node>) -> TextRegions {
                             Region::Synthesized
                         } else if is_content_landmark(el) {
                             Region::Landmark
-                        } else if is_declared_chrome(el) && !own_banner {
+                        } else if is_declared_chrome(el, node.value().as_element()) && !own_banner {
                             Region::Chrome
                         } else {
                             region
@@ -657,12 +733,10 @@ fn walk_body(node: ego_tree::NodeRef<'_, Node>, in_chrome: bool, out: &mut Shell
                         out.empty_mount_root = true;
                     }
                 }
-                let is_main_landmark =
-                    matches!(tag, "main" | "article") || el.attr("role") == Some("main");
-                let child_chrome = if is_main_landmark {
+                let child_chrome = if is_content_landmark(el) {
                     false
                 } else {
-                    in_chrome || is_chrome_element(el)
+                    in_chrome || is_chrome_element(el, node.value().as_element())
                 };
                 if !child_chrome {
                     // An image grid's content is its labels: a launch calendar
@@ -1586,6 +1660,24 @@ pub(crate) fn escape_attr(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn callouts_contribute_to_the_content_contract_but_consent_and_sidebars_do_not() {
+        let doc = Html::parse_document(
+            r#"<main><div role="alert">Read</div><aside class="starlight-aside">this</aside>
+            <aside role="note">note</aside><aside>Related pages</aside>
+            <div role="alert" class="cookie-banner">Accept cookies</div>
+            <form id="cookieConsentConfig">Required cookies</form></main>"#,
+        );
+        assert_eq!(content_text_chars(&doc), 12);
+        let regions = text_regions(*doc.root_element());
+        assert_eq!(
+            regions.main.split_whitespace().collect::<String>(),
+            "Readthisnote"
+        );
+        assert!(regions.chrome.contains("Related pages"));
+        assert!(regions.chrome.contains("Required cookies"));
+    }
 
     #[test]
     fn static_html_without_app_scripts_is_never_a_shell() {

@@ -142,6 +142,19 @@ pub fn segment(
     fold_code_labels(out);
 }
 
+/// Short titles in forum rows and cards are content even if the entire
+/// title is a link. Match title tokens, never a substring such as subtitle.
+pub(super) fn is_listing_title(el: &scraper::node::Element) -> bool {
+    el.attr("role") == Some("heading")
+        || el.attr("itemprop") == Some("headline")
+        || el.attr("class").is_some_and(|class| {
+            class.split_ascii_whitespace().any(|name| {
+                let last = name.rsplit(['-', '_']).next().unwrap_or_default();
+                last.eq_ignore_ascii_case("title") || last.eq_ignore_ascii_case("headline")
+            })
+        })
+}
+
 /// A code block's language often arrives as its own element: MDN renders
 /// `<span class="language-name">js</span>` in the example header, docs
 /// themes put a lone "Bash" line above the fence. As a paragraph that is a
@@ -606,6 +619,7 @@ fn walk<'a>(
             // paragraph (div-soup), then recurse into children.
             // Inline elements emit nothing themselves : their
             // text was captured by the nearest block ancestor.
+            let start = out.len();
             if !INLINE_TAGS.contains(&name) {
                 let loose = loose_text(el, base, opts);
                 if !loose.0.is_empty() {
@@ -634,6 +648,18 @@ fn walk<'a>(
                 // which is in NEGATIVE_SUBSTR : the gate was
                 // silently dropping all short comments).
                 walk(child_el, base, opts, headings, out, depth + 1, card);
+            }
+            // Starlight puts the visible title in an aria-hidden paragraph
+            // and gives the aside the same accessible name. Keep the label
+            // with its own paragraph even when several notes share it.
+            if name == "aside"
+                && let Some(label) = el.value().attr("aria-label")
+                && let Some(title) = el.children().find_map(ElementRef::wrap)
+                && title.value().attr("aria-hidden") == Some("true")
+                && title.text().any(|s| s.trim() == label)
+                && let Some(Block::Para { md, .. }) = out.get_mut(start)
+            {
+                md.insert_str(0, &format!("**{label}:** "));
             }
         }
     }
@@ -766,7 +792,9 @@ fn loose_text(el: ElementRef<'_>, base: &str, opts: &super::ExtractOptions) -> (
                         }
                         buf.push_str(t);
                         total += t.len();
-                        if n == "a" {
+                        // A linked title identifies the item, however short.
+                        // Only ordinary links count towards navigation noise.
+                        if n == "a" && !is_listing_title(el.value()) {
                             link += t.len();
                         }
                     }

@@ -687,7 +687,8 @@ pub fn extract(
             && (extracted.total_chars < fallback::FALLBACK_MIN_TEXT
                 || extracted.blocks_total == 0));
     if needs_fallback
-        && let Some(mut fb) = fallback::text_fallback(&html_text, &meta, url, opts, max_chars)
+        && let Some(&root) = roots.first()
+        && let Some(mut fb) = fallback::text_from_root(&doc, root, &meta, url, opts, max_chars)
         && (extracted.thin || fb.total_chars > extracted.total_chars)
     {
         // Comic/gallery pages go thin and fall back here; the
@@ -849,6 +850,14 @@ fn downstream(
     }
 
     let blocks_total = all_blocks.len();
+    // The title and URL alone cannot verify a page. The initial verdict
+    // sees the whole document, including regions discarded by extraction.
+    let page = match page {
+        Some(v) if v.is_content() && blocks_total == 0 => {
+            Some(crate::detect::substance::Verdict::Empty)
+        }
+        other => other,
+    };
 
     // Content images for on-demand OCR (v3) : capped, order kept.
     let images: Vec<(String, String)> = all_blocks

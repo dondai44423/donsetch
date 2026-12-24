@@ -1667,6 +1667,117 @@ fn dedup_badge_text() {
 // ════════════════════════════════════════════════════════════
 
 #[test]
+fn layout_names_cannot_hide_a_content_landmark() {
+    let story = "Copy the archive to a different device before you start. Make sure that you can read the backup and check the complete file list before deleting any files.";
+    let other = "We have an outage scheduled next week in the engineering building. All services in other locations will run normally. Contact support if you have any questions.";
+    for (attr, tag) in [
+        ("id='top'", "div"),
+        ("id='header'", "main"),
+        ("id='bottom'", "article"),
+        ("class='fixed-sidebar'", "main"),
+        ("class='shared-layout'", "div role='main'"),
+    ] {
+        let html = format!(
+            "<div {attr}><{tag}><p>{story} {story}</p></{}></div><div><p>{other}</p></div>",
+            tag.split_whitespace().next().unwrap()
+        );
+        let r = extract_html(&html);
+        assert!(r.markdown.contains(story), "{attr}: {}", r.markdown);
+        assert!(!r.markdown.contains(other), "{attr}: {}", r.markdown);
+    }
+    let r = extract_html(&format!(
+        "<article id='legal'><p>{story}</p></article><div id='bottom'>{}</div>",
+        other.repeat(8)
+    ));
+    assert!(r.markdown.contains(story));
+    assert!(!r.markdown.contains(other));
+}
+
+#[test]
+fn notes_next_to_the_content_container_stay_with_the_article() {
+    let html = r#"<article>
+        <aside role="note"><p>Read before upgrading.</p></aside>
+        <div class="content"><p>First export the data to a separate device. Make sure that you can read the backup and check the complete file list before deleting any files.</p></div>
+        <div role="alert">Do not erase your backup.</div>
+        <aside><p>Use a separate key.</p></aside>
+        <aside role="complementary" class="admonition"><p>Store the key securely.</p></aside>
+        <footer><p>Correction added by the author.</p></footer>
+        </article><footer><p>Site terms and conditions.</p></footer>"#;
+    let r = extract_html(html);
+    for part in [
+        "Read before",
+        "First export",
+        "Do not erase",
+        "separate key",
+        "Store the key",
+        "Correction added",
+    ] {
+        assert!(r.markdown.contains(part), "missing {part}: {}", r.markdown);
+    }
+    assert!(!r.markdown.contains("Site terms"));
+}
+
+#[test]
+fn short_linked_titles_survive_without_the_links() {
+    let html = r#"<div id="top"><div class="structItem-title"><a href="/training">Proxmox VE Trainings</a></div>
+        <div class="card-title"><a href="/zfs">ZFS pool question</a></div>
+        <p><a href="/misc">Misc</a></p></div>"#;
+    let r = extract_html(html);
+    assert!(
+        r.markdown.contains("Proxmox VE Trainings"),
+        "{}",
+        r.markdown
+    );
+    assert!(r.markdown.contains("ZFS pool question"));
+    assert!(!r.markdown.contains("Misc"));
+}
+
+#[test]
+fn a_single_paragraph_keeps_its_linked_title() {
+    let html = format!(
+        "<div class='card-title'><a href='/zfs'>ZFS</a></div><p>{}</p>",
+        "A guide to making backups of your home directory. ".repeat(5)
+    );
+    let result = extract_html(&html);
+    assert!(result.markdown.contains("ZFS"));
+    assert!(result.markdown.contains("making backups"));
+}
+
+#[test]
+fn metadata_alone_is_not_a_successful_read() {
+    for extra in [
+        "<p hidden>Hidden answer</p>",
+        "<aside class='sidebar'>No content</aside>",
+        "<div class='ad-container'><p>Buy this product today and claim your discount.</p></div>",
+    ] {
+        let result = extract_html(&format!("<title>Guide to backups</title>{extra}"));
+        assert!(result.thin, "{extra}: {}", result.markdown);
+    }
+}
+
+#[test]
+fn short_page_fallback_does_not_restore_controls_or_hidden_text() {
+    for wrapper in [
+        "aside class='sidebar'",
+        "div role='alertdialog'",
+        "div class='ad-container'",
+        "div role='alert' style='visibility: hidden'",
+    ] {
+        let r = extract_html(&format!(
+            "<article><p>Power is back.</p><{wrapper}>{}</{}></article>",
+            "Unwanted text. ".repeat(24),
+            wrapper.split_whitespace().next().unwrap()
+        ));
+        assert!(r.markdown.contains("Power is back."));
+        assert!(
+            !r.markdown.contains("Unwanted"),
+            "{wrapper}: {}",
+            r.markdown
+        );
+    }
+}
+
+#[test]
 fn junk_nav_stripped() {
     let html = r#"<html><body>
 <nav><a href="/">Home</a><a href="/blog">Blog</a><a href="/about">About</a></nav>

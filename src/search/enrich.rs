@@ -726,9 +726,11 @@ mod tests {
                 RigMode::Wall => "HTTP/1.1 403 Forbidden\r\ncf-mitigated: challenge\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
                 RigMode::Dead => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
             };
+            // Record the request before the client can finish its read
+            // and check the receiver, even on a busy test host.
+            let _ = tx.send(raw);
             let _ = sock.write_all(head.as_bytes());
             let _ = sock.write_all(body.as_bytes());
-            let _ = tx.send(raw);
         });
         (port, rx)
     }

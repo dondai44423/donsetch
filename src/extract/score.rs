@@ -3,6 +3,7 @@
 //! One recursive pass: every element returns its subtree stats
 //! plus the best candidate inside it. O(n), no maps, no mutation.
 
+use donsetch_fetch::hydrate::{is_article_detail, is_content_landmark};
 use scraper::{ElementRef, Html, Node};
 
 const MAX_DEPTH: usize = 300;
@@ -10,6 +11,9 @@ const MAX_DEPTH: usize = 300;
 #[derive(Default, Clone, Copy)]
 struct Stats {
     text_len: usize,
+    text_bytes: usize,
+    landmark: bool,
+    article_detail: bool,
     link_text_len: usize,
     punct: usize,
     paras: usize,
@@ -56,14 +60,6 @@ fn tag_prior(name: &str) -> f64 {
     }
 }
 
-fn class_prior(el: &scraper::node::Element) -> f64 {
-    if crate::extract::junk::is_positive(el) {
-        400.0 // CMS content markers almost always mark the true article
-    } else {
-        0.0
-    }
-}
-
 /// Returns (subtree stats, best candidate (score, element)).
 fn walk<'a>(el: ElementRef<'a>, depth: usize) -> (Stats, Option<(f64, ElementRef<'a>)>) {
     if depth > MAX_DEPTH {
@@ -78,6 +74,7 @@ fn walk<'a>(el: ElementRef<'a>, depth: usize) -> (Stats, Option<(f64, ElementRef
                 let text = t.text.trim();
                 if !text.is_empty() {
                     stats.text_len += text.chars().count();
+                    stats.text_bytes += text.len();
                     stats.punct += text
                         .chars()
                         .filter(|c| matches!(c, ',' | '.' | ';' | ':' | '!' | '?'))
@@ -100,20 +97,19 @@ fn walk<'a>(el: ElementRef<'a>, depth: usize) -> (Stats, Option<(f64, ElementRef
                 if crate::extract::junk::skip(child_el) {
                     continue;
                 }
-                // Structural-region IDs (footer/bottom/sidebar/…):
-                // never main content, at any size.
-                if crate::extract::junk::structural_negative(child_el.value()) {
-                    continue;
-                }
-                // Class-negative subtrees: skip only when small.
-                // Real junk is small; a "negative" class on a
-                // page-sized container is a false positive.
-                if crate::extract::junk::negative(child_el)
-                    && crate::extract::junk::text_size(child_el, 400) < 400
+                // Decide on the way back up. A layout name can wrap the
+                // article itself (#535). Count bytes in this same pass.
+                let (cs, cb) = walk(child_el, depth + 1);
+                stats.text_bytes += cs.text_bytes;
+                if !cs.landmark
+                    && !cs.article_detail
+                    && (crate::extract::junk::structural_negative(child_el.value())
+                        || (cs.text_bytes < 400 && crate::extract::junk::negative(child_el)))
                 {
                     continue;
                 }
-                let (cs, cb) = walk(child_el, depth + 1);
+                stats.landmark |= cs.landmark;
+                stats.article_detail |= cs.article_detail;
                 stats.text_len += cs.text_len;
                 stats.link_text_len += cs.link_text_len;
                 stats.punct += cs.punct;
@@ -130,6 +126,12 @@ fn walk<'a>(el: ElementRef<'a>, depth: usize) -> (Stats, Option<(f64, ElementRef
     }
 
     let name = el.value().name();
+    let landmark = is_content_landmark(el.value());
+    if stats.text_len > 0 {
+        stats.landmark |= landmark;
+        stats.article_detail |=
+            is_article_detail(el.value(), el.parent().and_then(|n| n.value().as_element()));
+    }
     if name == "p" {
         stats.paras += 1;
     }
@@ -141,6 +143,10 @@ fn walk<'a>(el: ElementRef<'a>, depth: usize) -> (Stats, Option<(f64, ElementRef
     // Only a link around a label is navigation.
     if name == "a" && stats.paras == 0 && stats.heads == 0 {
         stats.link_text_len = stats.text_len;
+    }
+    if stats.link_text_len > 0 && super::blocks::is_listing_title(el.value()) {
+        stats.link_text_len = 0;
+        stats.heads += 1;
     }
 
     // Candidate scoring. A positive-marked node must beat
@@ -154,20 +160,25 @@ fn walk<'a>(el: ElementRef<'a>, depth: usize) -> (Stats, Option<(f64, ElementRef
         // Content containers keep ~full weight; nav/sidebar
         // collapse to ~0.
         let content_factor = (1.0 - link_density).clamp(0.0, 1.0).powi(2);
+        // When a note sits beside .content, the enclosing article needs
+        // the same prior or the note disappears from every view (#534).
+        let content_region =
+            (landmark && stats.article_detail) || crate::extract::junk::is_positive(el.value());
         let score = (stats.text_len as f64 + stats.punct as f64 * 15.0 + stats.paras as f64 * 40.0)
             * content_factor
             + tag_prior(name)
-            + class_prior(el.value());
-        // Body is always a wrapper : it includes nav, sidebar,
-        // footer, and content. Without this penalty, large pages
-        // (old.reddit with comments) score body higher than the
-        // real content container, and extraction drowns in
-        // boilerplate. 0.5× lets real content containers (with
-        // positive classes) always win, while on simple pages
-        // without containers, body still beats individual
-        // paragraphs (its total score is higher than any one).
+            + if content_region { 400.0 } else { 0.0 };
+        // Discount the whole page so boilerplate around an article
+        // does not beat the article itself (old.reddit with comments).
         let score = if name == "body" { score * 0.5 } else { score };
-        if best.is_none_or(|(b, _)| score > b) {
+        // With no article wrapper a single long paragraph can outrank
+        // the whole body. Keep its title and notes alongside it.
+        let bare_paragraph = name == "body"
+            && (stats.heads > 0 || stats.article_detail)
+            && best.is_some_and(|(_, child)| {
+                child.value().name() == "p" && child.parent().is_some_and(|p| p.id() == el.id())
+            });
+        if bare_paragraph || best.is_none_or(|(b, _)| score > b) {
             best = Some((score, el));
         }
     }

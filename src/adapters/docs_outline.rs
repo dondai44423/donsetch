@@ -64,11 +64,8 @@ pub fn extract(html: &str, url: &str, opts: &ExtractOptions) -> Option<Extracted
     outline.push('\n');
     let _ = fw;
 
-    // Generic extraction of the MAIN content, with the outline
-    // prepended. We don't re-implement DonSift here : instead the
-    // adapter mutates the HTML: strip the nav/sidebar/footer so
-    // the generic pipeline focuses on content, and prepend the
-    // outline as a leading heading block.
+    // The outline has its own navigation links. Keep page controls out
+    // of the body and render notes with the same rules as a plain read.
     let content_sel = Selector::parse(
         "main, article, .md-content, .theme-doc-markdown, div.document, .doc, body",
     )
@@ -77,7 +74,8 @@ pub fn extract(html: &str, url: &str, opts: &ExtractOptions) -> Option<Extracted
     let mut body_opts = opts.clone();
     body_opts.max_chars = None;
     let mut body = String::new();
-    let block_sel = Selector::parse("h1, h2, h3, h4, p, ul, ol, pre, table, blockquote").unwrap();
+    let block_sel =
+        Selector::parse("h1, h2, h3, h4, p, ul, ol, pre, table, blockquote, aside").unwrap();
     // #293: prose that lives directly in divs (a div-based docs
     // render, a custom content component) is content too. A div
     // joins the walk as a paragraph candidate when nothing
@@ -109,6 +107,20 @@ pub fn extract(html: &str, url: &str, opts: &ExtractOptions) -> Option<Extracted
     // ~104 KB page); this walk visits every node once.
     let mut stack: Vec<ElementRef> = root.children().filter_map(ElementRef::wrap).rev().collect();
     while let Some(el) = stack.pop() {
+        if crate::extract::junk::skip(el) {
+            continue;
+        }
+        if donsetch_fetch::hydrate::is_article_detail(
+            el.value(),
+            el.parent().and_then(|n| n.value().as_element()),
+        ) {
+            let note = crate::extract::element_markdown(el, url, &body_opts);
+            if !note.is_empty() {
+                body.push_str(&note);
+                body.push_str("\n\n");
+            }
+            continue;
+        }
         if !any_sel.matches(&el) {
             // A container the adapter does not render: descend.
             stack.extend(el.children().filter_map(ElementRef::wrap).rev());
@@ -382,6 +394,26 @@ mod tests {
             "extract took {ratio:.1}x the parse ({full:?} vs {parse:?}): the walk is not linear"
         );
         assert!(xs >= 1_000, "the leaf divs are content: {xs} of {n}");
+    }
+
+    #[test]
+    fn docs_notes_survive_without_dialogs_or_consent_panels() {
+        let html = MKDOCS.replace(
+            "</main>",
+            r#"
+            <aside role="note">Save a separate key.</aside>
+            <div role="alert">Export the backup.</div>
+            <div role="alertdialog"><p>Dismiss this dialog.</p></div>
+            <div role="alert" hidden><p>Hidden status.</p></div>
+            <form id="cookieConsentConfig"><p>Cookie preferences.</p></form></main>"#,
+        );
+        let ex = extract(&html, "https://docs.example.com/", &opts()).unwrap();
+        for text in ["Save a separate key.", "Export the backup."] {
+            assert_eq!(ex.markdown.matches(text).count(), 1, "{}", ex.markdown);
+        }
+        for noise in ["Dismiss this dialog", "Hidden status", "Cookie preferences"] {
+            assert!(!ex.markdown.contains(noise), "{}", ex.markdown);
+        }
     }
 
     #[test]

@@ -17,6 +17,25 @@ const FOOTER: &str = r#"<footer><a href="/about">About</a><a href="/help">Help</
 <p>© 2026 Example Inc. All rights reserved.</p></footer>"#;
 
 #[test]
+fn reports_of_past_or_quoted_errors_are_readable_but_active_notices_still_count() {
+    for prose in [
+        "Yesterday the API was temporarily unavailable during maintenance. This report explains how service was restored.",
+        "The browser showed “access denied” because the old installation had the wrong permissions.",
+    ] {
+        assert_eq!(
+            verdict(&format!("<article><p>{prose}</p></article>")),
+            Verdict::Content
+        );
+    }
+    assert_eq!(
+        verdict(
+            "<main><p>The service was temporarily unavailable yesterday. Please try again later.</p></main>"
+        ),
+        Verdict::Notice
+    );
+}
+
+#[test]
 fn an_auth_word_in_a_title_is_the_article_not_a_gate() {
     let prose = "Password managers store credentials behind one master key. ".repeat(12);
     for heading in [
