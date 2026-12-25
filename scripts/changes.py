@@ -10,7 +10,8 @@ from concurrent.futures import ThreadPoolExecutor
 from build_runner import build_runner
 
 DOC = re.compile(
-    r"(?:docs/.*\.md|(?:README|CHANGELOG|SECURITY|CONTRIBUTING|AGENTS|CLAUDE|npm/README|hermes-plugin/README)\.md"
+    r"(?:docs/.*\.md|(?:README|CHANGELOG|SECURITY|CONTRIBUTING|AGENTS|CLAUDE)\.md"
+    r"|(?:npm|hermes-plugin|crates/fetch|bench/improve|assets/readme|fuzz)/README\.md"
     r"|LICENSE|\.github/(?:ISSUE_TEMPLATE/.*|FUNDING\.yml|CODEOWNERS|PULL_REQUEST_TEMPLATE\.md|dependabot\.yml))"
 )
 PLATFORM = re.compile(
@@ -48,9 +49,9 @@ def changed(base, *end):
 
 
 def push_paths():
-    # Unknown base, dirty checkout or pushes of another commit use the full gate.
+    # Unrelated documentation edits don't change the code sent to the builder.
     head = git("rev-parse", "HEAD").decode().strip()
-    if git("status", "--porcelain"):
+    if classify(changed("HEAD")):
         return None
     paths = set()
     for line in sys.stdin:

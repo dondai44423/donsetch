@@ -10,6 +10,7 @@ from unittest import mock
 from build_runner import build_runner
 
 import changes
+import retry_ci
 import ship
 from changes import classify
 from dev import UNITS, select
@@ -73,6 +74,17 @@ class TestRouting(unittest.TestCase):
 
 
 class TestWorkflow(unittest.TestCase):
+    def test_unrelated_readmes_do_not_turn_a_docs_push_into_a_full_build(self):
+        readmes = {"crates/fetch/README.md", "docs/architecture.md", "npm/README.md"}
+        for dirty, expected in [(readmes, {"README.md"}), (readmes | {"src/main.rs"}, None)]:
+            with self.subTest(dirty=dirty), mock.patch.object(changes, "git", return_value=b"abc\n"), \
+                 mock.patch.object(changes, "known", return_value=True), \
+                 mock.patch.object(changes, "changed", side_effect=[dirty, {"README.md"}]), \
+                 mock.patch("sys.stdin", ["refs/heads/master abc refs/heads/master def\n"]):
+                self.assertEqual(changes.push_paths(), expected)
+        self.assertFalse(classify(readmes))
+        self.assertIn("platform", classify({"crates/fetch/src/README.md"}))
+
     def test_pre_push_sends_one_selection_and_propagates_server_failure(self):
         with mock.patch.object(changes, "push_paths", return_value={"src/lib.rs", "npm/install.js"}), \
              mock.patch.object(changes, "build_runner", return_value="/build runner"), \
@@ -125,6 +137,64 @@ class TestGate(unittest.TestCase):
         for job in ("npm", "lint", "test", "build"):
             jobs[job]["result"] = "skipped"
         changes.check_gate(jobs)
+
+
+class TestRunnerRecovery(unittest.TestCase):
+    def setUp(self):
+        self.run = {"id": 42, "head_sha": "abc", "head_branch": "master", "run_attempt": 2,
+                    "path": ".github/workflows/ci.yml", "event": "push",
+                    "status": "completed", "conclusion": "failure"}
+        self.mac = {"id": 10, "name": "build (darwin-arm64)", "runner_id": 0,
+                    "conclusion": "cancelled", "steps": []}
+        self.gate = {"name": "gate", "conclusion": "failure", "steps": [
+            {"name": "Require every planned job to succeed", "conclusion": "failure"}]}
+        self.jobs = [self.mac, self.gate, {"name": "lint", "conclusion": "success"}]
+        self.notes = [{"annotation_level": "failure", "message":
+                       "The job was not acquired by Runner of type hosted even after multiple attempts"}]
+
+    def test_one_request_for_the_same_run_and_only_failed_jobs(self):
+        data = {"actions/runs/42": self.run,
+                "actions/runs/42/attempts/2/jobs?per_page=100": {"total_count": 3, "jobs": self.jobs},
+                "check-runs/10/annotations": self.notes,
+                "branches/master": {"commit": {"sha": "abc"}}}
+        with mock.patch.dict(os.environ, GITHUB_REPOSITORY="owner/project"), \
+             mock.patch.object(retry_ci, "get", side_effect=data.__getitem__), \
+             mock.patch.object(subprocess, "run") as post:
+            retry_ci.retry(self.run)
+            post.assert_called_once_with(["gh", "api", "--method", "POST",
+                                          "repos/owner/project/actions/runs/42/rerun-failed-jobs"],
+                                         check=True)
+            post.reset_mock()
+            retry_ci.retry({**self.run, "run_attempt": 1})
+            data["branches/master"]["commit"]["sha"] = "newer"
+            retry_ci.retry(self.run)
+            post.assert_not_called()
+
+    def test_never_retry_a_real_failure_or_an_ordinary_cancellation(self):
+        with mock.patch.object(retry_ci, "get", return_value=self.notes) as get:
+            for jobs in ([self.gate], [{**self.mac, "runner_id": 7}],
+                         [{**self.mac, "steps": [{"name": "Set up job"}]}],
+                         [*self.jobs, {"name": "test", "conclusion": "failure"}],
+                         [self.mac, {**self.gate, "steps": [{"name": "Checkout", "conclusion": "failure"}]}]):
+                with self.subTest(jobs=jobs):
+                    self.assertFalse(retry_ci.unassigned_jobs(jobs))
+            get.return_value = [{"annotation_level": "failure", "message": "Cancelled by user"}]
+            self.assertFalse(retry_ci.unassigned_jobs(self.jobs))
+
+    def test_stop_after_the_last_attempt_and_ignore_superseded_pull_requests(self):
+        run = {**self.run, "event": "pull_request", "head_branch": "fix/one",
+               "head_repository": {"owner": {"login": "dev"}}, "run_attempt": retry_ci.MAX_ATTEMPTS}
+        data = {"actions/runs/42": run,
+                f"actions/runs/42/attempts/{retry_ci.MAX_ATTEMPTS}/jobs?per_page=100":
+                    {"total_count": 3, "jobs": self.jobs},
+                "check-runs/10/annotations": self.notes,
+                "pulls?state=open&base=master&head=dev%3Afix%2Fone": [{"head": {"sha": "abc"}}]}
+        with mock.patch.object(retry_ci, "get", side_effect=data.__getitem__), \
+             mock.patch.object(subprocess, "run") as post:
+            with self.assertRaisesRegex(SystemExit, "exhausted"):
+                retry_ci.retry(run)
+            self.assertFalse(retry_ci.current_head({**run, "head_sha": "old"}))
+            post.assert_not_called()
 
 
 class TestShip(unittest.TestCase):
