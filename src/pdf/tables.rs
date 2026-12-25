@@ -334,6 +334,7 @@ mod tests {
             font: 0,
             glyphs: 10,
             order: 0,
+            hyphen: None,
             page: 0,
         }
     }

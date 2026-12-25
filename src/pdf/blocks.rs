@@ -238,7 +238,9 @@ fn classify_page_fused(
                 if l2.x0 > line.x0 + 0.5 && gap_ok(&lines[j - 1], l2) {
                     if let Some(last) = items.last_mut() {
                         let next = l2.text.trim();
-                        last.push_str(join_separator(last, next));
+                        if lines[j - 1].hyphen.is_none() {
+                            last.push_str(join_separator(last, next));
+                        }
                         last.push_str(next);
                     }
                     j += 1;
@@ -299,12 +301,12 @@ fn emit_paragraph(run: &[Line], blocks: &mut Vec<Block>) {
         return;
     }
     let mut md = String::new();
-    for l in run.iter() {
+    for (i, l) in run.iter().enumerate() {
         let t = l.text.trim();
         if t.is_empty() {
             continue;
         }
-        if !md.is_empty() {
+        if !md.is_empty() && run[i - 1].hyphen.is_none() {
             md.push_str(join_separator(&md, t));
         }
         md.push_str(t);
@@ -775,6 +777,7 @@ mod diagram_row_tests {
             font: 0,
             glyphs: 20,
             order: 0,
+            hyphen: None,
             page: 0,
         }
     }
@@ -856,6 +859,7 @@ mod earned_heading_tests {
             font,
             glyphs,
             order: 0,
+            hyphen: None,
             page,
         }
     }
