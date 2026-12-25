@@ -1,0 +1,70 @@
+name: Test Rust targets
+description: Compile and run the full workspace or the native platform suite.
+inputs:
+  name:
+    description: Test cache lane
+    required: true
+  features:
+    description: Cargo feature flags for this platform
+    required: true
+  suite:
+    description: full or platform
+    required: true
+runs:
+  using: composite
+  steps:
+    - id: setup
+      uses: ./.github/actions/setup
+      with:
+        lane: test-${{ inputs.name }}
+    - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
+      with:
+        tool: nextest
+
+    # The platform filter selects product library units only. Selecting
+    # the target before compilation also avoids building the CLI, examples
+    # and integration executables on those runners.
+    # Compile once, with one retry for a transient download outage (the v8,
+    # PDFium and ONNX prebuilts come from GitHub release assets), then run.
+    - name: Compile the tests
+      shell: bash
+      env:
+        SUITE: ${{ inputs.suite }}
+      run: |
+        case "$SUITE" in
+          full) targets=(--workspace --tests) ;;
+          platform) targets=(-p donsetch --lib) ;;
+          *) echo '::error::Unknown test suite'; exit 1 ;;
+        esac
+        bash scripts/ci-compile.sh cargo nextest run --cargo-profile fast --locked ${{ inputs.features }} "${targets[@]}" --no-run
+
+    # Linux runs the whole default suite and the budget guard. The other two
+    # run what differs by operating system: process spawn and restart policy,
+    # paths, profile detection, PDF (the C++ static that once crashed an arm64
+    # lane), extraction, ONNX, the updater. A test there is one whose
+    # behaviour differs on this OS; the rest is Linux's job.
+    - name: Test (full suite)
+      if: inputs.suite == 'full'
+      env:
+        NEXTEST_EXPERIMENTAL_LIBTEST_JSON: '1'
+      shell: bash
+      run: |
+        cargo nextest run --profile ci --cargo-profile fast --locked ${{ inputs.features }} --workspace --tests \
+          --message-format libtest-json-plus > nextest.json
+    - name: Test budget
+      if: inputs.suite == 'full'
+      shell: bash
+      run: python3 scripts/test_budget.py --json nextest.json
+    - name: Test (platform suite)
+      if: inputs.suite == 'platform'
+      shell: bash
+      run: |
+        cargo nextest run --profile ci --cargo-profile fast --locked ${{ inputs.features }} -p donsetch --lib \
+          -E 'test(mcp::supervisor) | test(profile::) | test(pdf::) | test(extract::) | test(onnx::) | test(ghost::) | test(cli::update) | test(paths::) | test(fetch::browser::lane::) | test(fetch::browser::store::)'
+
+    - uses: ./.github/actions/save-cache
+      if: success() && github.event_name != 'pull_request' && steps.setup.outputs.cache-hit != 'true'
+      with:
+        lane: test-${{ inputs.name }}
+        key: ${{ steps.setup.outputs.cache-key }}
+        profile: fast

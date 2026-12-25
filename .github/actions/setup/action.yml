@@ -11,9 +11,9 @@ inputs:
   components:
     description: Extra rustup components, space separated (clippy rustfmt).
     default: ""
-  cache:
-    description: "'false' skips the dependency cache entirely."
-    default: "true"
+  reuse-tools:
+    description: Skip tools already installed by the platform suite on this runner.
+    default: "false"
 
 outputs:
   cache-hit:
@@ -30,6 +30,7 @@ runs:
     # spelled in three places and only one of them was the file a developer's
     # own cargo reads.
     - name: Rust toolchain
+      if: inputs.reuse-tools != 'true'
       shell: bash
       env:
         COMPONENTS: ${{ inputs.components }}
@@ -44,20 +45,21 @@ runs:
         RUSTUP_TOOLCHAIN="$ch" rustc -vV
 
     - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+      if: inputs.reuse-tools != 'true'
       with:
         go-version: '1.27.5'
         cache: false
 
     - name: NASM (Linux)
-      if: runner.os == 'Linux'
+      if: inputs.reuse-tools != 'true' && runner.os == 'Linux'
       shell: bash
       run: sudo apt-get update -o Acquire::Retries=5 && sudo apt-get install -y --no-install-recommends nasm
     - name: NASM (macOS)
-      if: runner.os == 'macOS'
+      if: inputs.reuse-tools != 'true' && runner.os == 'macOS'
       shell: bash
       run: brew install nasm
     - name: NASM (Windows)
-      if: runner.os == 'Windows'
+      if: inputs.reuse-tools != 'true' && runner.os == 'Windows'
       shell: cmd
       run: choco install nasm -y
 
@@ -73,12 +75,11 @@ runs:
     # The Ubuntu 22.04 release image defaults to Python 3.10. dep-hash
     # reads Cargo manifests with tomllib, available since Python 3.11.
     - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
-      if: inputs.cache == 'true'
+      if: inputs.reuse-tools != 'true'
       with:
         python-version: '3.12'
     - name: Cache key
       id: key
-      if: inputs.cache == 'true'
       shell: bash
       run: |
         dep=$(python3 scripts/dep-hash.py)
@@ -98,7 +99,6 @@ runs:
         echo "key=$key" >> "$GITHUB_OUTPUT"
     - name: Restore dependency cache
       id: restore
-      if: inputs.cache == 'true'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
       with:
         path: |
@@ -109,7 +109,7 @@ runs:
         key: ${{ steps.key.outputs.key }}
         restore-keys: ${{ steps.key.outputs.prefix }}
     - name: Reuse unchanged dependencies
-      if: inputs.cache == 'true' && steps.restore.outputs.cache-matched-key != ''
+      if: steps.restore.outputs.cache-matched-key != ''
       shell: bash
       env:
         RESTORED_KEY: ${{ steps.restore.outputs.cache-matched-key }}

@@ -1,5 +1,4 @@
-# DonSeTch pipeline: test, build, gate, tag, publish. One workflow, one place
-# to read, no hand-offs between workflows.
+# DonSeTch pipeline: test, build, gate, tag, publish.
 #
 #   plan      what this event needs (seconds). Docs-only pushes run nothing.
 #   lint      fmt, cargo-deny, the test budget, clippy on both feature sets.
@@ -21,8 +20,8 @@
 # alone (`gh run rerun <id> --failed`); the npm run retries on its own
 # (`gh workflow run npm-publish.yml -f tag=v<version>`).
 #
-# Cache the three test lanes, lint and the four slow release targets.
-# Nightly tests read the Linux x64 release cache. Linux ARM builds cold.
+# Cache the three test lanes, lint and all five release targets.
+# Nightly tests read the Linux x64 release cache.
 # Exact and partial restores match the compiler and both vendored forks.
 # Release builds also reuse an unchanged fetch library.
 #
@@ -36,7 +35,7 @@ on:
   pull_request:
     branches: [master]
   schedule:
-    - cron: '0 6 * * *'
+    - cron: '23 6 * * *'
   workflow_dispatch:
     inputs:
       platforms:
@@ -84,6 +83,7 @@ jobs:
       build: ${{ steps.p.outputs.build }}
       version: ${{ steps.p.outputs.version }}
       tests: ${{ steps.p.outputs.tests }}
+      platforms: ${{ steps.p.outputs.platforms }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -125,17 +125,20 @@ jobs:
             release=true platforms=true build=true code=true rust=true
           fi
 
-          # The test matrix: Linux always; the other two when asked for.
+          # The ARM build runs the same Mac suite on its own runner when both
+          # are requested. A platform-only check still needs a standalone Mac.
           tests='[{"name":"linux-x86_64","os":"ubuntu-latest","features":"--features ocr,http","suite":"full"}'
           if [ "$platforms" = true ]; then
-            tests="$tests"',{"name":"macos-arm64","os":"macos-latest","features":"--features ocr","suite":"platform"}'
+            if [ "$build" != true ]; then
+              tests="$tests"',{"name":"macos-arm64","os":"macos-latest","features":"--features ocr","suite":"platform"}'
+            fi
             tests="$tests"',{"name":"windows-x86_64","os":"windows-latest","features":"","suite":"platform"}'
           fi
           tests="$tests]"
 
           {
             echo "code=$code"; echo "rust=$rust"; echo "release=$release"; echo "build=$build"
-            echo "version=$ver"; echo "tests=$tests"
+            echo "version=$ver"; echo "tests=$tests"; echo "platforms=$platforms"
           } >> "$GITHUB_OUTPUT"
           echo "event=$EVENT code=$code platforms=$platforms build=$build release=$release version=$ver"
 
@@ -202,52 +205,11 @@ jobs:
         include: ${{ fromJSON(needs.plan.outputs.tests) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - id: setup
-        uses: ./.github/actions/setup
+      - uses: ./.github/actions/test
         with:
-          lane: test-${{ matrix.name }}
-      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
-        with:
-          tool: nextest
-
-      # The platform filter selects product library units only. Selecting
-      # the target before compilation also avoids building the CLI, examples
-      # and integration executables on those runners.
-      # Compile once, with one retry for a transient download outage (the v8,
-      # PDFium and ONNX prebuilts come from GitHub release assets), then run.
-      - name: Compile the tests
-        run: |
-          targets=(--workspace --tests)
-          if [[ "${{ matrix.suite }}" == platform ]]; then targets=(-p donsetch --lib); fi
-          bash scripts/ci-compile.sh cargo nextest run --cargo-profile fast --locked ${{ matrix.features }} "${targets[@]}" --no-run
-
-      # Linux runs the whole default suite and the budget guard. The other two
-      # run what differs by operating system: process spawn and restart policy,
-      # paths, profile detection, PDF (the C++ static that once crashed an arm64
-      # lane), extraction, ONNX, the updater. A test there is one whose
-      # behaviour differs on this OS; the rest is Linux's job.
-      - name: Test (full suite)
-        if: matrix.suite == 'full'
-        env:
-          NEXTEST_EXPERIMENTAL_LIBTEST_JSON: '1'
-        run: |
-          cargo nextest run --profile ci --cargo-profile fast --locked ${{ matrix.features }} --workspace --tests \
-            --message-format libtest-json-plus > nextest.json
-      - name: Test budget
-        if: matrix.suite == 'full'
-        run: python3 scripts/test_budget.py --json nextest.json
-      - name: Test (platform suite)
-        if: matrix.suite == 'platform'
-        run: |
-          cargo nextest run --profile ci --cargo-profile fast --locked ${{ matrix.features }} -p donsetch --lib \
-            -E 'test(mcp::supervisor) | test(profile::) | test(pdf::) | test(extract::) | test(onnx::) | test(ghost::) | test(cli::update) | test(paths::) | test(fetch::browser::lane::) | test(fetch::browser::store::)'
-
-      - uses: ./.github/actions/save-cache
-        if: success() && github.event_name != 'pull_request' && steps.setup.outputs.cache-hit != 'true'
-        with:
-          lane: test-${{ matrix.name }}
-          key: ${{ steps.setup.outputs.cache-key }}
-          profile: fast
+          name: ${{ matrix.name }}
+          features: ${{ matrix.features }}
+          suite: ${{ matrix.suite }}
 
   # ── The five shipped binaries ──────────────────────────────────────────────
   build:
@@ -255,7 +217,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.build == 'true'
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: ${{ matrix.name == 'darwin-arm64' && 75 || 45 }}
     strategy:
       fail-fast: false
       matrix:
@@ -267,7 +229,6 @@ jobs:
             os: ubuntu-22.04
             features: --features ocr,http
             rustflags: -C target-cpu=x86-64
-            cache: 'true'
           - name: linux-arm64
             os: ubuntu-22.04-arm
             # PDF is in; OCR is off: the official ONNX aarch64
@@ -277,29 +238,37 @@ jobs:
             # relocations and yields a binary that segfaults before main.
             features: ''
             rustflags: ''
-            cache: 'false'
           - name: darwin-arm64
             os: macos-latest
             features: --features ocr,http
             rustflags: ''
-            cache: 'true'       # cold is 12-14 minutes
           - name: darwin-x64
             os: macos-15-intel
             features: --features ocr,http
             rustflags: ''
-            cache: 'true'       # cold is 15-25 minutes
           - name: win32-x64
             os: windows-latest
             features: --features ocr,http
             rustflags: ''
-            cache: 'true'       # cold is 16 minutes
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Test macOS on the Apple Silicon build runner
+        id: mac_tests
+        if: matrix.name == 'darwin-arm64' && needs.plan.outputs.platforms == 'true'
+        uses: ./.github/actions/test
+        with:
+          name: macos-arm64
+          features: --features ocr
+          suite: platform
+      # Keep the two caches independent and free space before restoring dist-thin.
+      - name: Clear test output
+        if: steps.mac_tests.outcome == 'success'
+        run: cargo clean --profile fast
       - id: setup
         uses: ./.github/actions/setup
         with:
           lane: build-${{ matrix.name }}
-          cache: ${{ matrix.cache }}
+          reuse-tools: ${{ steps.mac_tests.outcome == 'success' }}
       - name: Build (dist-thin)
         shell: bash
         env:
@@ -372,7 +341,7 @@ jobs:
         timeout-minutes: 10
 
       - uses: ./.github/actions/save-cache
-        if: success() && matrix.cache == 'true' && github.event_name != 'pull_request' && steps.setup.outputs.cache-hit != 'true'
+        if: success() && github.event_name != 'pull_request' && steps.setup.outputs.cache-hit != 'true'
         with:
           lane: build-${{ matrix.name }}
           key: ${{ steps.setup.outputs.cache-key }}
