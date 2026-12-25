@@ -19,10 +19,10 @@ use std::sync::Arc;
 
 use donsetch::fetch::client::Fetcher;
 use donsetch::profile::BrowserProfile;
-use rustls_pki_types::PrivateKeyDer;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio_rustls::TlsAcceptor;
+#[path = "../../src/test_tls.rs"]
+mod test_tls;
 
 /// Env vars are process-global and tokio runs tests in parallel:
 /// two tests setting HTTPS_PROXY concurrently would race each
@@ -46,16 +46,7 @@ async fn run_mitm() -> Mitm {
     let certified = rcgen::generate_simple_self_signed(vec!["console.example".to_string()])
         .expect("self signed");
 
-    // rustls crypto provider: installed once here.
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
-    let key_der = PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
-    let mut server_config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![certified.cert.der().clone()], key_der)
-        .expect("server config");
-    server_config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let acceptor = TlsAcceptor::from(Arc::new(server_config));
+    let acceptor = test_tls::acceptor(&certified, &[b"http/1.1"]);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");

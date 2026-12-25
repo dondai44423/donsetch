@@ -267,6 +267,22 @@ fn cache_ttl(intent: Intent, query: &str) -> Duration {
     }
 }
 
+/// A new merge must not restart the clock on cached evidence. Keep each
+/// source's recorded age intact for reporting, including after a restart.
+fn merged_ttl(intent: Intent, query: &str, reports: &[EngineReport]) -> Duration {
+    let limit = if news::wants_news(query, intent) {
+        lane_cache::NEWS_TTL
+    } else {
+        cache_ttl(intent, query)
+    };
+    let oldest = reports
+        .iter()
+        .filter_map(|r| r.cache_age_ms)
+        .max()
+        .unwrap_or(0);
+    limit.saturating_sub(Duration::from_millis(oldest))
+}
+
 /// Year mentions inside the [current-2, current+1] window are
 /// time-sensitive ("inflation 2026"); outside years ("cars 1998",
 /// "medieval 1400") cache normally. Generated from the clock so the
@@ -1694,7 +1710,7 @@ impl Searcher {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&cache_key)
-            && at.elapsed() < cache_ttl(intent, query)
+            && at.elapsed() < merged_ttl(intent, query, reports)
             && quality.confidence == quality::Confidence::High
         {
             let mut results = cached.clone();
@@ -1949,11 +1965,12 @@ impl Searcher {
         for (engine, q, eg) in assign_egresses(self.pool.as_ref(), assignments, &mut used_egresses)
         {
             let name = engine_name(&engine).to_string();
+            let key = lane_cache::engine_key(&name, intent, &effective_lang_tag, query, &q);
             let cached = self
                 .lane_cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .contains(&name, &q, intent, &effective_lang_tag);
+                .contains_key(&key);
             let via_proxy = eg.proxy.is_some();
             let pace = if cached {
                 Some(Duration::ZERO)
@@ -1979,10 +1996,10 @@ impl Searcher {
                 name.clone(),
                 Box::pin(lane_cache::run(
                     &self.lane_cache,
+                    key,
                     name.clone(),
-                    q.clone(),
+                    query,
                     intent,
-                    effective_lang_tag.clone(),
                     paced(
                         pace,
                         Box::pin(tasks::engine_task_with_budget(
@@ -2029,10 +2046,10 @@ impl Searcher {
                 engine_name(v).to_string(),
                 Box::pin(lane_cache::run(
                     &self.lane_cache,
+                    lane_cache::lane_key(v, intent, &effective_lang_tag, query),
                     v.to_string(),
-                    query.to_string(),
+                    query,
                     intent,
-                    effective_lang_tag.clone(),
                     paced(
                         pace,
                         Box::pin(vertical_task(
@@ -2626,7 +2643,8 @@ impl Searcher {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        let cacheable = quality.confidence == quality::Confidence::High;
+        let cacheable = quality.confidence == quality::Confidence::High
+            && !merged_ttl(intent, query, &report).is_zero();
         if cacheable {
             let snapshot = {
                 let mut cache = self
@@ -2970,49 +2988,12 @@ fn web_answer(status: &str) -> bool {
     )
 }
 
-/// Enforce `site:domain.com` operator: extract the target domain
-/// from the query and remove results whose host doesn't match.
-/// Engines (especially Bing/DDG) don't strictly respect `site:` :
-/// they often inject related results from other domains. This
-/// post-merge filter ensures the agent only sees results from the
-/// requested domain.
-///
-/// Matches `domain.com` and any subdomain `*.domain.com`.
-/// Case-insensitive. Strips `www.` prefix before comparison.
-/// `site:domain.com/path` also requires the URL path to start with
-/// `/path`; a scheme in the value (`site:https://domain.com`) is
-/// ignored.
-/// (#190) site: filters BYOK results too: the same filtering and count
-/// semantics as the local engine sweeps. Redirect rows whose target
-/// host can not match the scanned domain (google goto proxies) drop;
-/// fail closed.
+/// Reapply the same site constraint to merged, cached and provider answers.
 pub(crate) fn site_filter(query: &str, results: &mut Vec<Merged>) {
-    let q = query.to_lowercase();
-    let mut site_domain: Option<String> = None;
-    for token in q.split_whitespace() {
-        if let Some(rest) = token.strip_prefix("site:") {
-            let domain = rest.trim_end_matches('/');
-            if !domain.is_empty() {
-                site_domain = Some(domain.to_string());
-                break;
-            }
-        }
-    }
-    let Some(site) = site_domain else {
+    let Some(site) = query::compile(query).site else {
         return;
     };
-    let (domain, path) = query::site_scope(&site);
-    // Use raw host (not host_of which strips www.) so
-    // `site:www.wikipedia.org` matches only www., while
-    // `site:wikipedia.org` matches all subdomains.
-    results.retain(|r| {
-        let Ok(u) = url::Url::parse(&r.url) else {
-            return false;
-        };
-        let host = u.host_str().map(|h| h.to_lowercase()).unwrap_or_default();
-        (host == domain || host.ends_with(&format!(".{domain}")))
-            && query::site_path_matches(&u, path)
-    });
+    results.retain(|r| url::Url::parse(&r.url).is_ok_and(|url| query::site_matches(&url, &site)));
 }
 
 /// A fresh answer shared only with callers waiting on the same request.
@@ -3410,21 +3391,7 @@ mod tests {
             std::fs::write(&bundle, cert.cert.pem()).unwrap();
             // Nextest gives this owned trust bundle its own process.
             unsafe { std::env::set_var("SSL_CERT_FILE", &bundle) };
-            let mut config = rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(
-                    vec![rustls_pki_types::CertificateDer::from(
-                        cert.cert.der().to_vec(),
-                    )],
-                    rustls_pki_types::PrivateKeyDer::Pkcs8(
-                        rustls_pki_types::PrivatePkcs8KeyDer::from(
-                            cert.signing_key.serialize_der(),
-                        ),
-                    ),
-                )
-                .unwrap();
-            config.alpn_protocols = vec![b"http/1.1".to_vec()];
-            Some(Arc::new(tokio_rustls::TlsAcceptor::from(Arc::new(config))))
+            Some(Arc::new(crate::test_tls::acceptor(&cert, &[b"http/1.1"])))
         } else {
             None
         };
@@ -5191,6 +5158,21 @@ mod tests {
             from_page: false,
             tier: 0,
         }
+    }
+
+    #[test]
+    fn quoted_site_does_not_override_a_real_filter() {
+        let mut results = vec![
+            merged("https://example.org/docs/topic"),
+            merged("https://example.org/docs-old/topic"),
+            merged("https://docs.rs/crate"),
+        ];
+        site_filter(
+            r#"intitle:"using site:docs.rs" site:example.org/docs/"#,
+            &mut results,
+        );
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].url, "https://example.org/docs/topic");
     }
 
     #[test]

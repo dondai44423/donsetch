@@ -110,7 +110,11 @@ pub(crate) fn load_cache_disk() -> CacheMap {
         if !key.starts_with("byok|") && quality.confidence != super::quality::Confidence::High {
             continue;
         }
-        let ttl = cache_ttl(intent, qpart);
+        let ttl = if key.starts_with("byok|") {
+            cache_ttl(intent, qpart)
+        } else {
+            super::merged_ttl(intent, qpart, &reports)
+        };
         // A write time ahead of the clock (the clock was set back)
         // gives no usable age: drop rather than serve as fresh.
         // checked_sub, not `-`: std documents that Instant - Duration
@@ -979,6 +983,34 @@ mod tests {
             !lost_a_second(cache_age) && !lost_a_second(streak_age),
             "{real:?} passed over five load/save runs, but the reloaded ages are: \
              cache entry {cache_age:?}, quarantine streak {streak_age:?}"
+        );
+    }
+
+    #[test]
+    fn cached_source_age_survives_merge_and_restart() {
+        let news = format!("release news|{}", Intent::News.code());
+        let web = format!("rust macros|{}", Intent::Web.code());
+        save_fresh_cache(&[&news, &web]);
+        let mut stored = load_cache_disk();
+        for (_, _, _, reports, _) in stored.values_mut() {
+            reports.push(EngineReport {
+                engine: "bing".into(),
+                profile: None,
+                status: "cached".into(),
+                hits: 1,
+                ms: 0,
+                egress: "cache".into(),
+                requests: 0,
+                cache_age_ms: Some(110_000),
+            });
+        }
+        save_cache_disk(&stored);
+        backdate(&cache_path().unwrap(), 15, cache_times);
+        let loaded = load_cache_disk();
+        assert!(loaded.contains_key(&web));
+        assert!(
+            !loaded.contains_key(&news),
+            "the news source is 125 seconds old"
         );
     }
 

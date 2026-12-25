@@ -223,7 +223,7 @@ donsetch fetch https://doc.rust-lang.org/std/vec/struct.Vec.html \
   --must-contain with_capacity --must-contain amortized
 ```
 
-HTML and PDF lists keep source numbering, including lists that start midway through a sequence. Phrase checks include visible article notes, warnings and forum replies. Amounts match by value, so `15M` can find `EUR 15 000 000`. If part of the page is unread, a missing phrase stays `unverified`. Use `--links` when you need citation URLs.
+HTML and PDF lists keep source numbering, including lists that start midway through a sequence. PDF phrase checks can find words split across lines when the document also prints them whole. Phrase checks include visible article notes, warnings and forum replies. Amounts match by value, so `15M` can find `EUR 15 000 000`. If part of the page is unread, a missing phrase stays `unverified`. Use `--links` when you need citation URLs.
 
 Crawl pages with a shared introduction keep separate handles when their content differs. If the job runs out of characters, raise `--max-chars` when resuming it.
 
@@ -243,7 +243,7 @@ Browser reads honor [Chrome startup flags](docs/setup.md#chrome-startup-flags-fo
 
 **JavaScript runs when it has a job.** A challenge can mint clearance in V8. An application shell can run its own program against a data-only DOM. Nothing is laid out or painted. When a successful content run reveals a reusable data request, the fetcher stores that request and replays it over HTTP on later encounters. A broken replay is discarded and re-learned. A reply built from a replay is marked `fetch: replay` (`transport: "replay"` over MCP) and starts with a note that the page was not loaded. With `--replay-contract off` (`replay_contract: "off"` over MCP), the page is loaded, and the saved request is removed once the page was read.
 
-**Search ranks evidence.** Quoted symbols such as `"operator<<"` stay distinct from `"operator>>"`. Sources are selected by query type, merged by measured index independence, and ranked with BM25+, RM3, and a compiled linear model for the query types where it won validation. No LLM, embeddings, or model download.
+**Search ranks evidence.** Use `site:example.org/docs` to restrict results to that section. Inside a quoted phrase, `site:` stays part of the text. Quoted symbols such as `"operator<<"` stay distinct from `"operator>>"`. Sources are selected by query type, merged by measured index independence, and ranked with BM25+, RM3, and a compiled linear model for the query types where it won validation. No LLM, embeddings, or model download.
 
 **PDFs use text and pixels together.** PDFium supplies glyphs and rendered pixels from the same document. DonSeTch uses both to recover reading order, table columns, and selected form options. Scans and corrupt text regions can use optional OCR, with uncertainty marked. Set size, page and OCR limits in `donsetch settings fetch`. [PDF reads](docs/tools.md#fetch) flag unread pages as partial. A corrupt, encrypted or oversized PDF returns an error for that file, so other URLs in the batch can still succeed.
 

@@ -215,15 +215,10 @@ fn endpoint_url() -> String {
 /// schema: concise keywords, bare-domain `site:` (no URL path), no double quotes.
 pub(crate) fn format_search_query(raw: &str) -> String {
     let mut parts = Vec::new();
-    for token in raw.split_whitespace() {
-        let unquoted = token.replace('"', "");
-        if unquoted.is_empty() {
-            continue;
-        }
-        if let Some(rest) = unquoted
-            .strip_prefix("site:")
-            .or_else(|| unquoted.strip_prefix("SITE:"))
-        {
+    for token in super::query::tokens(raw) {
+        let (key, value) = token.split_once(':').unwrap_or(("", ""));
+        if key.eq_ignore_ascii_case("site") {
+            let rest = value.replace('"', "");
             let domain = rest
                 .trim_start_matches("https://")
                 .trim_start_matches("http://")
@@ -236,25 +231,22 @@ pub(crate) fn format_search_query(raw: &str) -> String {
             }
             continue;
         }
-        if let Some(rest) = unquoted
-            .strip_prefix("intitle:")
-            .or_else(|| unquoted.strip_prefix("INTITLE:"))
-        {
-            if !rest.is_empty() {
-                parts.push(rest.to_string());
+        let text = if key.eq_ignore_ascii_case("intitle") || key.eq_ignore_ascii_case("filetype") {
+            value
+        } else {
+            &token
+        };
+        // This source disallows quotes. Do not promote words in a literal
+        // phrase to site restrictions while removing its quotation marks.
+        for word in text.replace('"', "").split_whitespace() {
+            if let Some((name, rest)) = word.split_once(':')
+                && name.eq_ignore_ascii_case("site")
+            {
+                parts.push(format!("{name} {rest}"));
+            } else {
+                parts.push(word.to_string());
             }
-            continue;
         }
-        if let Some(rest) = unquoted
-            .strip_prefix("filetype:")
-            .or_else(|| unquoted.strip_prefix("FILETYPE:"))
-        {
-            if !rest.is_empty() {
-                parts.push(rest.to_string());
-            }
-            continue;
-        }
-        parts.push(unquoted);
     }
     let joined = parts.join(" ");
     if joined.is_empty() {
@@ -803,6 +795,14 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn quoted_site_is_a_keyword_even_when_the_source_disallows_quotes() {
+        assert_eq!(
+            format_search_query(r#""using site:docs.rs" Site:example.org/docs"#),
+            "using site docs.rs site:example.org"
+        );
+    }
 
     #[test]
     fn format_search_query_cleans_quotes_and_site_paths() {

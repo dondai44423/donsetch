@@ -36,6 +36,30 @@ pub fn engine_honors(engine: &str) -> (bool, bool, bool) {
     }
 }
 
+/// Keep quoted phrases together before looking for operators. An open
+/// quote consumes the remaining words, including in exclusions and titles.
+pub(super) fn tokens(raw: &str) -> impl Iterator<Item = String> + '_ {
+    let mut words = raw.split_whitespace();
+    std::iter::from_fn(move || {
+        let first = words.next()?;
+        let value = match first.split_once(':') {
+            Some((key, value)) if key.eq_ignore_ascii_case("intitle") => value,
+            _ => first.strip_prefix('-').unwrap_or(first),
+        };
+        let mut token = first.to_string();
+        if value.strip_prefix('"').is_some_and(|s| !s.ends_with('"')) {
+            for part in words.by_ref() {
+                token.push(' ');
+                token.push_str(part);
+                if part.ends_with('"') {
+                    break;
+                }
+            }
+        }
+        Some(token)
+    })
+}
+
 /// Split operators out of the raw query.
 ///
 /// First occurrence wins for each operator family. Values are
@@ -45,16 +69,8 @@ pub fn compile(raw: &str) -> CompiledQuery {
     let mut site = None;
     let mut filetype = None;
     let mut intitle = None;
-    let mut words: Vec<&str> = Vec::new();
-    // Peekable so a quoted operator value spanning several
-    // whitespace tokens (`intitle:"HTTP status codes"`) can be
-    // reassembled: split_whitespace alone kept only the first word
-    // ("HTTP") as the title and leaked `status codes"` (stray quote
-    // and all) into free-text ranking, and `for_engine`'s multi-word
-    // `intitle:"…"` branch was dead because compile never produced
-    // one.
-    let mut it = raw.split_whitespace().peekable();
-    while let Some(token) = it.next() {
+    let mut words = Vec::new();
+    for token in tokens(raw) {
         let lower = token.to_ascii_lowercase();
         if let Some(rest) = lower.strip_prefix("site:") {
             let v = rest.trim_end_matches('/');
@@ -77,24 +93,9 @@ pub fn compile(raw: &str) -> CompiledQuery {
             // name is ASCII, so this split is byte-safe).
             let value = token.split_once(':').map(|(_, v)| v).unwrap_or("");
             let phrase = if let Some(open) = value.strip_prefix('"') {
-                // Quoted value: closes in this token, or spans the
-                // following whitespace tokens until the closing quote
-                // (unterminated = best-effort, take what is there).
-                if let Some(inner) = open.strip_suffix('"') {
-                    inner.to_string()
-                } else {
-                    let mut parts = vec![open.to_string()];
-                    for next in it.by_ref() {
-                        if let Some(head) = next.strip_suffix('"') {
-                            parts.push(head.to_string());
-                            break;
-                        }
-                        parts.push(next.to_string());
-                    }
-                    parts.join(" ")
-                }
+                open.strip_suffix('"').unwrap_or(open)
             } else {
-                value.trim_end_matches('/').to_string()
+                value.trim_end_matches('/')
             };
             let phrase = phrase.trim();
             if !phrase.is_empty() && intitle.is_none() {
@@ -222,11 +223,23 @@ pub(crate) fn site_scope(site: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// True when `url`'s path starts with the `site:` path prefix, or
-/// when there is none. `prefix` comes lowercased from the query, so
-/// the path is compared ASCII case-insensitively.
+/// A site path names the exact section and its descendants. Require a
+/// segment boundary so /docs does not admit /docs-old.
 pub(crate) fn site_path_matches(url: &url::Url, prefix: Option<&str>) -> bool {
-    prefix.is_none_or(|prefix| url.path().to_ascii_lowercase().starts_with(prefix))
+    prefix.is_none_or(|prefix| {
+        url.path()
+            .to_ascii_lowercase()
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
+}
+
+/// Use the requested host, including an explicit www, at every ranking stage.
+pub(super) fn site_matches(url: &url::Url, site: &str) -> bool {
+    let (domain, path) = site_scope(site);
+    url.host_str().is_some_and(|host| {
+        host == domain || host.strip_suffix(domain).is_some_and(|s| s.ends_with('.'))
+    }) && site_path_matches(url, path)
 }
 
 /// Constraints that can be checked from a candidate's URL and title, before
@@ -236,16 +249,10 @@ pub(crate) fn permits(c: &CompiledQuery, title: &str, raw: &str) -> bool {
     let Ok(url) = url::Url::parse(raw) else {
         return false;
     };
-    if let Some(site) = &c.site {
-        let (host, path) = site_scope(site);
-        let want = host.trim_start_matches("www.");
-        if !url.host_str().is_some_and(|h| {
-            let h = h.trim_start_matches("www.");
-            h == want || h.ends_with(&format!(".{want}"))
-        }) || !site_path_matches(&url, path)
-        {
-            return false;
-        }
+    if let Some(site) = &c.site
+        && !site_matches(&url, site)
+    {
+        return false;
     }
     if let Some(needle) = &c.intitle
         && !phrase_matches(needle, title)
@@ -615,35 +622,16 @@ impl QueryFacts {
             anchors.push(title.to_lowercase());
         }
 
-        let tokens: Vec<&str> = compiled.text.split_whitespace().collect();
         let mut first_word = true;
-        let mut i = 0;
-        while i < tokens.len() {
-            let raw = tokens[i];
-            i += 1;
-            let excluded = raw.starts_with('-') && raw.len() > 1;
-            let raw = if excluded { &raw[1..] } else { raw };
-            // A quoted span is one unit, however many words it spans: it names
-            // an anchor and enters the terms as a phrase, so `"the quick brown
-            // fox"` cannot be satisfied by a page carrying three of its words
-            // in any order.
+        for token in tokens(&compiled.text) {
+            let excluded = token.starts_with('-') && token.len() > 1;
+            let raw = if excluded {
+                &token[1..]
+            } else {
+                token.as_str()
+            };
             if let Some(head) = raw.strip_prefix('"') {
-                let mut parts: Vec<String> = Vec::new();
-                if let Some(inner) = head.strip_suffix('"') {
-                    parts.push(inner.to_string());
-                } else {
-                    parts.push(head.to_string());
-                    while i < tokens.len() {
-                        let next = tokens[i];
-                        i += 1;
-                        if let Some(inner) = next.strip_suffix('"') {
-                            parts.push(inner.to_string());
-                            break;
-                        }
-                        parts.push(next.to_string());
-                    }
-                }
-                let phrase = parts.join(" ").trim().to_lowercase();
+                let phrase = head.strip_suffix('"').unwrap_or(head).trim().to_lowercase();
                 if excluded {
                     if !phrase.is_empty() {
                         negated.push(phrase);
@@ -1085,6 +1073,32 @@ mod tests {
             families: 0,
             from_page: false,
             tier: 0,
+        }
+    }
+
+    #[test]
+    fn quoted_operators_stay_in_the_phrase() {
+        let q = compile(r#""help site:docs.rs filetype:pdf intitle:guide" site:example.org"#);
+        assert_eq!(q.site.as_deref(), Some("example.org"));
+        assert_eq!(q.text, r#""help site:docs.rs filetype:pdf intitle:guide""#);
+        assert!(q.intitle.is_none() && q.filetype.is_none());
+        let f = QueryFacts::new(r#"rust -"try site:docs.rs" filetype:pdf"#);
+        assert_eq!(f.negated(), &["try site:docs.rs"]);
+        assert_eq!(f.compiled().filetype.as_deref(), Some("pdf"));
+        assert!(f.compiled().site.is_none());
+    }
+
+    #[test]
+    fn site_scope_is_consistent_before_ranking() {
+        let c = compile("site:www.example.org/docs/");
+        for (url, expected) in [
+            ("https://www.example.org/docs", true),
+            ("https://www.example.org/docs/page", true),
+            ("https://www.example.org/docs-old/page", false),
+            ("https://other.example.org/docs/page", false),
+            ("https://example.org/docs/page", false),
+        ] {
+            assert_eq!(permits(&c, "Docs", url), expected, "{url}");
         }
     }
 
