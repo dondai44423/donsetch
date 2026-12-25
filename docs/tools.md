@@ -44,6 +44,7 @@ The text searched by `must_contain` and `focus` includes visible article notes, 
 
 - **Mutually exclusive views:** `must_contain`, `focus`, `toc`, and `since_last` cannot combine with one another (`section` narrows `must_contain`, `focus`, or full reads; `offset` paginates full/section reads).
 - **PDFs** are detected by content type or the `%PDF-` header. PDFium recovers text, tables and forms. Optional OCR reads scans and damaged text layers. Set [size, page and OCR limits](setup.md#configuration) in `donsetch settings fetch`.
+- **Words split across PDF lines** can rejoin in paragraphs and wrapped list items. For example, `defer-` followed by `ence` becomes `deference` if the document also prints the whole word and has no competing hyphenated spelling. The reader checks that the pieces are adjacent in the PDF text stream. Ambiguous pairs such as `re-sign` and `resign` can still be misread when only one spelling appears elsewhere.
 - **PDF lists** keep printed markers such as `2. text` and `- (b) text`. Checkboxes and radio buttons show the option, field name and selection state when available.
 - **HTML lists** honor `start`, `reversed`, `type` and item `value`. Nested lists count independently.
 - **Phrase checks** keep small rates such as `$0.00000012` distinct from zero. A missing phrase on a partial read remains `unverified`, including through an optional provider.
@@ -76,6 +77,8 @@ The text searched by `must_contain` and `focus` includes visible article notes, 
 
 ## Search
 
+Use `site:example.org/docs/` to search the section root and its descendants. It excludes `/docs-old`. A bare domain includes subdomains. An explicit `www.` stays in the host filter. Place operators outside quotes. In `"using site:docs.rs" site:example.org`, only `example.org` restricts the search.
+
 Quoted identifiers retain punctuation, so `"operator<<"` and `"operator>>"` are distinct searches. Exclusions match whole words. Results keep the publisher’s encoded query fields when removing search redirects.
 
 Search accepts neither `tier` nor `tier2`. Send related queries together with `query_variants` and pass the selected search handles to `web_fetch` in the same MCP session. In shell scripts use URLs and `--json` so a line limit such as `head` cannot cut off the result or its metadata.
@@ -100,7 +103,7 @@ donsetch search "中華人民共和国 人口" --lang ja
 
 Supports `site:`, `filetype:`, `intitle:`, `"…"`, `-term`, exact identifiers, and versions. Script never implies language: without `lang`, Latin queries default to English (`en`, no country) and non-Latin queries send no language/country.
 
-- **Answer metadata:** `confidence` (`high` | `medium` | `low` — retrieval agreement/coverage, not fact verification), `degraded`, `requested_results` / `returned_results` / `underfilled`, `source_type`, and `cache_age_ms` (only `high`-confidence merged sets are cached).
+- **Answer metadata:** `confidence` (`high` | `medium` | `low` — retrieval agreement/coverage, not fact verification), `degraded`, `requested_results` / `returned_results` / `underfilled`, `source_type`, and `cache_age_ms` (only `high`-confidence local results are cached as a set). Local search counts the age of reused source results toward the time limit for the combined answer. For news, that limit is two minutes.
 - **Diagnostics:** `donsetch search --sources`, `donsetch search doctor`, `donsetch search --explain "query" [--lang TAG]`.
 - **Parallel MCP (keyless, enabled by default):** searches without an explicit `lang` include Parallel's anonymous MCP endpoint (`https://mcp.parallel.ai/mcp`) alongside the other keyless search engines using a reusable per-route session, DonSeTch's versioned `User-Agent`, and automatic ledger backoff on rate limits. Set `[search] parallel_mcp = false` (`DONSETCH_SEARCH__PARALLEL_MCP=false`) or deny `mcp.parallel.ai` in `[rules.url]` to disable it.
 - **Keenable (keyless, enabled by default):** searches without an explicit `lang` include Keenable's public search endpoint (`https://api.keenable.ai/v1/search/public`) alongside the other keyless search engines with a single stateless POST, no key or cookies, `X-Keenable-Title: DonSeTch`, proactive low-quota cooling, and automatic ledger backoff on rate limits (keyless tier: 1,000 requests/hour per IP). Set `[search] keenable = false` (`DONSETCH_SEARCH__KEENABLE=false`) or deny `api.keenable.ai` in `[rules.url]` to disable it.
