@@ -1945,3 +1945,42 @@ fn a_line_end_hyphen_on_the_line_of_a_superscript_joins_nothing() {
     crate::pdf::layout::confirm_hyphens(&mut pages);
     assert_eq!(pages[0][0].hyphen, None);
 }
+
+#[test]
+fn printed_unicode_hyphens_veto_ambiguous_joins() {
+    let line = |text: &str, order, hyphen| crate::pdf::layout::Line {
+        text: text.into(),
+        order,
+        hyphen,
+        ..furniture_page(0).lines[0].clone()
+    };
+    for dash in ['-', '\u{2010}', '\u{2011}'] {
+        let mut pages = [vec![
+            line("They will re", 0, Some(12)),
+            line("sign this form", 13, None),
+            line(&format!("resign or re{dash}sign"), 40, None),
+        ]];
+        crate::pdf::layout::confirm_hyphens(&mut pages);
+        assert_eq!(pages[0][0].hyphen, None, "{dash:?}");
+    }
+}
+
+#[test]
+fn different_breaks_in_a_compound_have_independent_evidence() {
+    let line = |text: &str, order, hyphen| crate::pdf::layout::Line {
+        text: text.into(),
+        order,
+        hyphen,
+        ..furniture_page(0).lines[0].clone()
+    };
+    let mut pages = [vec![
+        line("The non", 0, Some(7)),
+        line("stop-flight", 8, None),
+        line("The non-stop", 25, Some(36)),
+        line("flight", 37, None),
+        line("a nonstop-flight", 60, None),
+    ]];
+    crate::pdf::layout::confirm_hyphens(&mut pages);
+    assert_eq!(pages[0][0].hyphen, Some(7));
+    assert_eq!(pages[0][2].hyphen, None);
+}

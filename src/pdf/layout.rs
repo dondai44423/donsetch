@@ -7,7 +7,7 @@
 //! Input coordinates are screen-space (top-left origin, y down, points)
 //! as produced by `engine::PdfChar`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::engine::{PageChars, PdfChar};
 
@@ -514,14 +514,28 @@ fn build_line(cluster: &[&PdfChar], page_index: usize) -> Line {
 /// "resign" and never "re-sign". A word stays split when the document never
 /// prints it whole, or splits it across two blocks, columns or table cells.
 pub fn confirm_hyphens(pages: &mut [Vec<Line>]) {
+    if !pages.iter().flatten().any(|line| line.hyphen.is_some()) {
+        return;
+    }
     let edge = |c: char| !c.is_alphabetic();
+    // Treat printed hyphens and nonbreaking hyphens as ASCII "-" only
+    // when checking the evidence. Leave the extracted text intact.
     let words: HashSet<String> = pages
         .iter()
         .flatten()
         .flat_map(|l| l.text.split(' '))
-        .map(|w| w.trim_matches(edge).to_lowercase())
+        .map(|w| {
+            let w = w.trim_matches(edge).to_lowercase();
+            if w.contains(['\u{2010}', '\u{2011}']) {
+                w.replace(['\u{2010}', '\u{2011}'], "-")
+            } else {
+                w
+            }
+        })
         .collect();
-    let hyphenated: Vec<&String> = words.iter().filter(|w| w.contains('-')).collect();
+    let hyphenated: Vec<_> = words.iter().filter(|w| w.contains('-')).collect();
+    // The same word can break dozens of times in a long document.
+    let mut decisions = HashMap::new();
     for lines in pages {
         for i in 0..lines.len() {
             let Some(hyphen) = lines[i].hyphen else {
@@ -535,14 +549,20 @@ pub fn confirm_hyphens(pages: &mut [Vec<Line>]) {
                 // The next line can belong to another column: the rest of
                 // the word follows its hyphen in the stream. After "UN-", "e-"
                 // or a superscript, the hyphen does not split a word.
-                let whole = format!("{left}{right}").to_lowercase();
-                let split = format!("{left}-{right}").to_lowercase();
-                next.order == hyphen + 1
-                    && left.chars().count() > 1
-                    && left.ends_with(char::is_lowercase)
-                    && right.starts_with(char::is_lowercase)
-                    && words.contains(&whole)
-                    && !hyphenated.iter().any(|w| w.contains(&split))
+                if hyphen.checked_add(1) != Some(next.order)
+                    || left.chars().nth(1).is_none()
+                    || !left.ends_with(char::is_lowercase)
+                    || !right.starts_with(char::is_lowercase)
+                {
+                    return false;
+                }
+                // Keep the break position distinct in multi-hyphen words.
+                let parts = (left.to_lowercase(), right.to_lowercase());
+                *decisions.entry(parts).or_insert_with_key(|(left, right)| {
+                    let split = format!("{left}-{right}");
+                    words.contains(&format!("{left}{right}"))
+                        && !hyphenated.iter().any(|w| w.contains(&split))
+                })
             });
             if !finished {
                 lines[i].hyphen = None;
