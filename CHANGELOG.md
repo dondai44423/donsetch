@@ -1,5 +1,11 @@
 # Changelog
 
+## [5.8.5] - 2026-12-25
+
+### Fixed
+
+- Restored automatic npm publishing through GitHub Actions using npm trusted publishing. The release guide includes a check for publishing access that runs without uploading a package.
+
 ## [5.8.4] - 2026-12-25
 
 ### Fixed
