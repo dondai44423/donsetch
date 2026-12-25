@@ -625,14 +625,8 @@ pub(super) async fn engine_task_with_budget(
     }
     let scoped = super::query::compile(&query).site;
     if let Some(site) = &scoped {
-        let (site, path) = super::query::site_scope(site);
-        let site = site.trim_start_matches("www.");
         hits.retain(|hit| {
-            url::Url::parse(&hit.url).ok().is_some_and(|u| {
-                u.host_str()
-                    .is_some_and(|host| host == site || host.ends_with(&format!(".{site}")))
-                    && super::query::site_path_matches(&u, path)
-            })
+            url::Url::parse(&hit.url).is_ok_and(|url| super::query::site_matches(&url, site))
         });
     }
     let mut thin = hits.len() < if scoped.is_some() { 1 } else { 3 };

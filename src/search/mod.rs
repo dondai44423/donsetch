@@ -2970,49 +2970,12 @@ fn web_answer(status: &str) -> bool {
     )
 }
 
-/// Enforce `site:domain.com` operator: extract the target domain
-/// from the query and remove results whose host doesn't match.
-/// Engines (especially Bing/DDG) don't strictly respect `site:` :
-/// they often inject related results from other domains. This
-/// post-merge filter ensures the agent only sees results from the
-/// requested domain.
-///
-/// Matches `domain.com` and any subdomain `*.domain.com`.
-/// Case-insensitive. Strips `www.` prefix before comparison.
-/// `site:domain.com/path` also requires the URL path to start with
-/// `/path`; a scheme in the value (`site:https://domain.com`) is
-/// ignored.
-/// (#190) site: filters BYOK results too: the same filtering and count
-/// semantics as the local engine sweeps. Redirect rows whose target
-/// host can not match the scanned domain (google goto proxies) drop;
-/// fail closed.
+/// Reapply the same site constraint to merged, cached and provider answers.
 pub(crate) fn site_filter(query: &str, results: &mut Vec<Merged>) {
-    let q = query.to_lowercase();
-    let mut site_domain: Option<String> = None;
-    for token in q.split_whitespace() {
-        if let Some(rest) = token.strip_prefix("site:") {
-            let domain = rest.trim_end_matches('/');
-            if !domain.is_empty() {
-                site_domain = Some(domain.to_string());
-                break;
-            }
-        }
-    }
-    let Some(site) = site_domain else {
+    let Some(site) = query::compile(query).site else {
         return;
     };
-    let (domain, path) = query::site_scope(&site);
-    // Use raw host (not host_of which strips www.) so
-    // `site:www.wikipedia.org` matches only www., while
-    // `site:wikipedia.org` matches all subdomains.
-    results.retain(|r| {
-        let Ok(u) = url::Url::parse(&r.url) else {
-            return false;
-        };
-        let host = u.host_str().map(|h| h.to_lowercase()).unwrap_or_default();
-        (host == domain || host.ends_with(&format!(".{domain}")))
-            && query::site_path_matches(&u, path)
-    });
+    results.retain(|r| url::Url::parse(&r.url).is_ok_and(|url| query::site_matches(&url, &site)));
 }
 
 /// A fresh answer shared only with callers waiting on the same request.
@@ -5191,6 +5154,21 @@ mod tests {
             from_page: false,
             tier: 0,
         }
+    }
+
+    #[test]
+    fn quoted_site_does_not_override_a_real_filter() {
+        let mut results = vec![
+            merged("https://example.org/docs/topic"),
+            merged("https://example.org/docs-old/topic"),
+            merged("https://docs.rs/crate"),
+        ];
+        site_filter(
+            r#"intitle:"using site:docs.rs" site:example.org/docs/"#,
+            &mut results,
+        );
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].url, "https://example.org/docs/topic");
     }
 
     #[test]
