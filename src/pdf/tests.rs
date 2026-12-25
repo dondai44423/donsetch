@@ -247,6 +247,7 @@ fn furniture_page(index: usize) -> crate::pdf::layout::PageLines {
         font: 0,
         glyphs: text.chars().count(),
         order,
+        hyphen: None,
         page: index,
     };
     crate::pdf::layout::PageLines {
@@ -1855,4 +1856,92 @@ fn explicit_word_spaces_survive_in_table_geometry() {
         .map(|w| w.text.as_str())
         .collect();
     assert_eq!(words, ["Unit", "price", "Total"]);
+}
+
+// ---------- words split at the end of a line ----------
+
+/// The text of a one-page PDF that prints `runs` at `(x, y)`, in stream order.
+fn text_of_runs(runs: &[(u32, u32, &str)]) -> String {
+    let show: String = runs
+        .iter()
+        .map(|(x, y, text)| format!("BT /F1 12 Tf {x} {y} Td ({text}) Tj ET "))
+        .collect();
+    let pdf = audit_pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".into(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman /Encoding /WinAnsiEncoding >>".into(),
+        audit_stream(&show),
+    ]);
+    all_block_text(&crate::pdf::parse(&pdf).expect("parse").blocks)
+}
+
+#[test]
+fn a_word_split_at_a_line_end_is_joined_when_the_document_prints_it_whole() {
+    let text = text_of_runs(&[
+        (
+            72,
+            700,
+            "The agency reads the statute and the court gives defer-",
+        ),
+        (
+            72,
+            686,
+            "ence to it. That deference has limits, says the Constituci\\363n.",
+        ),
+        (72, 660, "1. La reforma de la constitu-"),
+        (86, 646, "ci\\363n sigue vigente."),
+    ]);
+    assert!(text.contains("gives deference to it"), "{text}");
+    assert!(text.contains("la constitución sigue"), "{text}");
+}
+
+#[test]
+fn a_line_end_hyphen_is_not_removed_without_evidence() {
+    for (left, right, printed) in [
+        (
+            "must be well-",
+            "formed too",
+            "a well-formed wellformed one",
+        ),
+        ("the franco-", "italian treaty", "a treaty"),
+        ("from day-to-", "day life", "today"),
+        ("see the sub-", "Grants table", "the subgrants"),
+        ("the covid-", "19 wave", "no other"),
+        ("the UN-", "supported plan", "an unsupported plan"),
+        ("sent by e-", "mail today", "an email"),
+        ("they co-", "op it", "a coop, not two co-ops"),
+    ] {
+        let text = text_of_runs(&[(72, 700, left), (72, 686, right), (72, 672, printed)]);
+        let split = format!("{} {right}", left.trim_end_matches('-'));
+        assert!(text.contains(&split), "{split}: {text}");
+    }
+}
+
+#[test]
+fn a_line_end_hyphen_is_not_joined_to_another_column() {
+    let text = text_of_runs(&[
+        (72, 700, "the agency was in-"),
+        (72, 686, "formed of it, then"),
+        (176, 700, "side the inside in-"),
+        (176, 686, "land informed it"),
+        (72, 672, "to go inland and into the park with it"),
+    ]);
+    assert!(text.contains("the inside in formed of it"), "{text}");
+}
+
+#[test]
+fn a_line_end_hyphen_on_the_line_of_a_superscript_joins_nothing() {
+    let line = |text: &str, order, hyphen| crate::pdf::layout::Line {
+        text: text.into(),
+        order,
+        hyphen,
+        ..furniture_page(0).lines[0].clone()
+    };
+    let mut pages = [vec![
+        line("18", 0, Some(9)),
+        line("rechtlicher Streitigkeiten", 10, None),
+    ]];
+    crate::pdf::layout::confirm_hyphens(&mut pages);
+    assert_eq!(pages[0][0].hyphen, None);
 }

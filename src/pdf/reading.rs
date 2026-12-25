@@ -381,6 +381,7 @@ mod furniture_tests {
             font: 0,
             glyphs: text.len(),
             order: 0,
+            hyphen: None,
             page,
         }
     }
