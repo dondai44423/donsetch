@@ -576,6 +576,7 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
                 font: 0,
                 glyphs: 8,
                 order: u32::MAX / 2,
+                hyphen: None,
                 page: p.index,
             };
             let pos = ordered
@@ -592,6 +593,8 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
             raw.page_count
         ));
     }
+
+    layout::confirm_hyphens(&mut ordered_by_page);
 
     // Font context across the document.
     let all_lines: Vec<&layout::Line> = ordered_by_page.iter().flat_map(|v| v.iter()).collect();

@@ -313,6 +313,7 @@ mod tests {
             font: 0,
             glyphs: text.len(),
             order,
+            hyphen: None,
             page: 0,
         }
     }
