@@ -267,6 +267,22 @@ fn cache_ttl(intent: Intent, query: &str) -> Duration {
     }
 }
 
+/// A new merge must not restart the clock on cached evidence. Keep each
+/// source's recorded age intact for reporting, including after a restart.
+fn merged_ttl(intent: Intent, query: &str, reports: &[EngineReport]) -> Duration {
+    let limit = if news::wants_news(query, intent) {
+        lane_cache::NEWS_TTL
+    } else {
+        cache_ttl(intent, query)
+    };
+    let oldest = reports
+        .iter()
+        .filter_map(|r| r.cache_age_ms)
+        .max()
+        .unwrap_or(0);
+    limit.saturating_sub(Duration::from_millis(oldest))
+}
+
 /// Year mentions inside the [current-2, current+1] window are
 /// time-sensitive ("inflation 2026"); outside years ("cars 1998",
 /// "medieval 1400") cache normally. Generated from the clock so the
@@ -1694,7 +1710,7 @@ impl Searcher {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&cache_key)
-            && at.elapsed() < cache_ttl(intent, query)
+            && at.elapsed() < merged_ttl(intent, query, reports)
             && quality.confidence == quality::Confidence::High
         {
             let mut results = cached.clone();
@@ -1949,11 +1965,12 @@ impl Searcher {
         for (engine, q, eg) in assign_egresses(self.pool.as_ref(), assignments, &mut used_egresses)
         {
             let name = engine_name(&engine).to_string();
+            let key = lane_cache::engine_key(&name, intent, &effective_lang_tag, query, &q);
             let cached = self
                 .lane_cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .contains(&name, &q, intent, &effective_lang_tag);
+                .contains_key(&key);
             let via_proxy = eg.proxy.is_some();
             let pace = if cached {
                 Some(Duration::ZERO)
@@ -1979,10 +1996,10 @@ impl Searcher {
                 name.clone(),
                 Box::pin(lane_cache::run(
                     &self.lane_cache,
+                    key,
                     name.clone(),
-                    q.clone(),
+                    query,
                     intent,
-                    effective_lang_tag.clone(),
                     paced(
                         pace,
                         Box::pin(tasks::engine_task_with_budget(
@@ -2029,10 +2046,10 @@ impl Searcher {
                 engine_name(v).to_string(),
                 Box::pin(lane_cache::run(
                     &self.lane_cache,
+                    lane_cache::lane_key(v, intent, &effective_lang_tag, query),
                     v.to_string(),
-                    query.to_string(),
+                    query,
                     intent,
-                    effective_lang_tag.clone(),
                     paced(
                         pace,
                         Box::pin(vertical_task(
@@ -2626,7 +2643,8 @@ impl Searcher {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        let cacheable = quality.confidence == quality::Confidence::High;
+        let cacheable = quality.confidence == quality::Confidence::High
+            && !merged_ttl(intent, query, &report).is_zero();
         if cacheable {
             let snapshot = {
                 let mut cache = self

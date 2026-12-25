@@ -92,8 +92,12 @@ impl LaneCache {
         intent: super::intent::Intent,
         lang: &str,
     ) -> bool {
+        self.contains_key(&lane_key(source, intent, lang, query))
+    }
+
+    pub(super) fn contains_key(&self, key: &str) -> bool {
         self.entries
-            .get(&lane_key(source, intent, lang, query))
+            .get(key)
             .is_some_and(|entry| valid(entry, now()))
     }
 
@@ -105,9 +109,33 @@ impl LaneCache {
     }
 }
 
-fn lane_key(source: &str, intent: super::intent::Intent, lang: &str, query: &str) -> String {
+pub(super) fn lane_key(
+    source: &str,
+    intent: super::intent::Intent,
+    lang: &str,
+    query: &str,
+) -> String {
     format!("{source}|{}|lang={lang}|{query}", intent.code())
 }
+
+/// Some engines receive a stripped or expanded query. Hits have already
+/// been judged against the original constraints, so both inputs matter.
+/// Length-prefix the original because either string may contain separators.
+pub(super) fn engine_key(
+    source: &str,
+    intent: super::intent::Intent,
+    lang: &str,
+    original: &str,
+    sent: &str,
+) -> String {
+    format!(
+        "engine|{source}|{}|lang={lang}|{}:{original}{sent}",
+        intent.code(),
+        original.len()
+    )
+}
+
+pub(super) const NEWS_TTL: Duration = Duration::from_secs(120);
 
 fn valid(entry: &Entry, time: u64) -> bool {
     entry.quality == AnswerClass::Answered
@@ -122,13 +150,12 @@ fn valid(entry: &Entry, time: u64) -> bool {
 /// question's answer. TTL follows the source class.
 pub(super) async fn run(
     cache: &std::sync::Mutex<LaneCache>,
+    key: String,
     source: String,
-    query: String,
+    query: &str,
     intent: super::intent::Intent,
-    lang: String,
     future: TaskFut<'_>,
 ) -> (String, EngineResult) {
-    let key = lane_key(&source, intent, &lang, &query);
     {
         let guard = cache
             .lock()
@@ -155,15 +182,15 @@ pub(super) async fn run(
         && answer.class == AnswerClass::Answered
         && !answer.hits.is_empty()
     {
-        let ttl = if super::news::wants_news(&query, intent) {
-            120
+        let ttl = if super::news::wants_news(query, intent) {
+            NEWS_TTL.as_secs()
         } else if matches!(
             source.as_str(),
             "docs" | "registry" | "crates" | "npm" | "pypi"
         ) {
             86_400
         } else {
-            super::cache_ttl(intent, &query).as_secs()
+            super::cache_ttl(intent, query).as_secs()
         };
         cache
             .lock()
@@ -185,6 +212,20 @@ pub(super) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stripped_and_expanded_queries_keep_their_original_scope() {
+        use super::super::query::{compile, for_engine};
+        let key =
+            |query, sent| engine_key("ddg", super::super::intent::Intent::Web, "en", query, sent);
+        let a = "rust site:docs.rs";
+        let b = "rust site:rust-lang.org";
+        let sent = for_engine(&compile(a), "ddg");
+        assert_eq!(sent, for_engine(&compile(b), "ddg"));
+        assert_ne!(key(a, &sent), key(b, &sent));
+        assert_ne!(key(a, &sent), key(a, "rust site:docs.rs"));
+        assert_ne!(key("a", "bc"), key("ab", "c"));
+    }
+
     #[tokio::test]
     async fn only_answered_entries_inside_their_own_ttl_are_replayable() {
         let mut entry = Entry {
