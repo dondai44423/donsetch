@@ -1,5 +1,17 @@
 # Changelog
 
+## [5.8.4] - 2026-12-25
+
+### Fixed
+
+- PDF reads can rejoin words split across lines in paragraphs and lists when the document also prints the whole word (#537, thanks @MarcoG57). A competing hyphenated spelling, including one with a nonbreaking hyphen, keeps the reader from joining the parts.
+- Search keeps `site:`, `filetype:` and `intitle:` inside quoted phrases and exclusions. A search under `site:example.org/docs` no longer includes `/docs-old`. An explicit `www.` applies before ranking as well as after it.
+- Searches with different site filters keep separate cached results even when an engine receives the same keywords. Combining cached sources no longer restarts the freshness window for their snippets.
+
+### Dependencies
+
+- Updated zip to 9.10.0, Tokio to 1.55.0, Brotli to 9.1.6, libc to 0.2.192 and rustls to 0.23.49 (#538–#542).
+
 ## [5.8.3] - 2026-12-25
 
 ### Fixed
