@@ -1508,19 +1508,7 @@ mod tests {
         let bundle = crate::paths::cache_dir().join("owned-serp-ca.pem");
         std::fs::write(&bundle, cert.cert.pem()).unwrap();
         unsafe { std::env::set_var("SSL_CERT_FILE", &bundle) };
-        let mut tls_config = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![rustls_pki_types::CertificateDer::from(
-                    cert.cert.der().to_vec(),
-                )],
-                rustls_pki_types::PrivateKeyDer::Pkcs8(rustls_pki_types::PrivatePkcs8KeyDer::from(
-                    cert.signing_key.serialize_der(),
-                )),
-            )
-            .unwrap();
-        tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
-        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(tls_config));
+        let acceptor = crate::test_tls::acceptor(&cert, &[b"http/1.1"]);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy = crate::egress::proxy::Proxy::parse(&format!(
             "http://{}",
@@ -1694,20 +1682,8 @@ mod tests {
         std::fs::write(&bundle, cert.cert.pem()).unwrap();
         unsafe { std::env::set_var("SSL_CERT_FILE", &bundle) };
 
-        let mut tls_config = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![rustls_pki_types::CertificateDer::from(
-                    cert.cert.der().to_vec(),
-                )],
-                rustls_pki_types::PrivateKeyDer::Pkcs8(rustls_pki_types::PrivatePkcs8KeyDer::from(
-                    cert.signing_key.serialize_der(),
-                )),
-            )
-            .unwrap();
-        // Advertise BOTH h2 and http/1.1 so we prove Yahoo explicitly chooses HTTP/1.1.
-        tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(tls_config));
+        // Offer both protocols to prove Yahoo selects HTTP/1.1.
+        let acceptor = crate::test_tls::acceptor(&cert, &[b"h2", b"http/1.1"]);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy = crate::egress::proxy::Proxy::parse(&format!(
             "http://{}",

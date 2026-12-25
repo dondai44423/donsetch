@@ -464,19 +464,7 @@ mod tests {
     async fn inspecting_proxy(
         cert: &rcgen::CertifiedKey<rcgen::KeyPair>,
     ) -> (crate::egress::proxy::Proxy, tokio::task::JoinHandle<bool>) {
-        let mut tls_config = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![rustls_pki_types::CertificateDer::from(
-                    cert.cert.der().to_vec(),
-                )],
-                rustls_pki_types::PrivateKeyDer::Pkcs8(rustls_pki_types::PrivatePkcs8KeyDer::from(
-                    cert.signing_key.serialize_der(),
-                )),
-            )
-            .unwrap();
-        tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
-        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(tls_config));
+        let acceptor = crate::test_tls::acceptor(cert, &[b"http/1.1"]);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy = crate::egress::proxy::Proxy::parse(&format!(
             "http://{}",

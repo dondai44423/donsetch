@@ -3391,21 +3391,7 @@ mod tests {
             std::fs::write(&bundle, cert.cert.pem()).unwrap();
             // Nextest gives this owned trust bundle its own process.
             unsafe { std::env::set_var("SSL_CERT_FILE", &bundle) };
-            let mut config = rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(
-                    vec![rustls_pki_types::CertificateDer::from(
-                        cert.cert.der().to_vec(),
-                    )],
-                    rustls_pki_types::PrivateKeyDer::Pkcs8(
-                        rustls_pki_types::PrivatePkcs8KeyDer::from(
-                            cert.signing_key.serialize_der(),
-                        ),
-                    ),
-                )
-                .unwrap();
-            config.alpn_protocols = vec![b"http/1.1".to_vec()];
-            Some(Arc::new(tokio_rustls::TlsAcceptor::from(Arc::new(config))))
+            Some(Arc::new(crate::test_tls::acceptor(&cert, &[b"http/1.1"])))
         } else {
             None
         };
