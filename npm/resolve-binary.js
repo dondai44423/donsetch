@@ -115,18 +115,74 @@ const ALLOWED = new Set(['donsetch','donsetch.exe','bladebro','bladebro.exe','li
   'libonnxruntime.dylib','pdfium.dll','onnxruntime.dll','msvcp140.dll','msvcp140_1.dll',
   'vcruntime140.dll','vcruntime140_1.dll']);
 
-function releasePin(pkgDir, asset) {
+const DARWIN_ASSETS = new Set(['donsetch-darwin-arm64.tar.gz', 'donsetch-darwin-x64.tar.gz']);
+const DARWIN_FILES = ['donsetch', 'bladebro', 'libonnxruntime.dylib'];
+const darwinPins = new Map();
+
+function validPin(pin) {
+  const digest = s => typeof s === 'string' && /^[a-f0-9]{64}$/.test(s);
+  return digest(pin?.sha256) && pin.files &&
+    Object.entries(pin.files).every(([name, hash]) => ALLOWED.has(name) && digest(hash));
+}
+
+// Pins belong beside the trusted package, never in the binary directory or
+// user cache. A read-only package needs one registry lookup per process.
+async function darwinPin(pkgDir, asset, { version, commit }, invalid) {
+  const file = path.join(pkgDir, `.${asset}.${version}.${commit}.json`);
+  if (darwinPins.has(file)) return darwinPins.get(file);
+  const dir = fs.lstatSync(pkgDir);
+  const pkg = fs.lstatSync(path.join(pkgDir, 'package.json'));
+  const trusted = dir.isDirectory() && pkg.isFile() && dir.uid === pkg.uid &&
+    !((dir.mode | pkg.mode) & 0o022);
+  const cached = trusted && fs.lstatSync(file, { throwIfNoEntry: false });
+  let meta;
+  if (cached) {
+    if (!cached.isFile() || cached.uid !== pkg.uid || (cached.mode & 0o022) ||
+        cached.nlink !== 1 || cached.size > 2 * 1024 * 1024) throw invalid;
+    try { meta = JSON.parse(fs.readFileSync(file, 'utf8')); }
+    catch (err) { throw Object.assign(err, { integrity: true }); }
+  } else {
+    if (process.env.DONSETCH_SKIP_DOWNLOAD === '1') return null;
+    meta = await require('./install.js').fetchDarwinRelease(version);
+  }
+  const release = meta?.donsetchRelease;
+  const pin = release?.assets?.[asset];
+  if (meta?.name !== 'donsetch' || meta.version !== `${version}-darwin.0` ||
+      release?.version !== version || release.commit !== commit || !validPin(pin) ||
+      Object.keys(pin.files).length !== DARWIN_FILES.length ||
+      !DARWIN_FILES.every(name => Object.hasOwn(pin.files, name))) throw invalid;
+  if (!cached && trusted && (dir.mode & 0o200) && pkg.uid === process.getuid?.()) {
+    const tmp = `${file}.${crypto.randomBytes(8).toString('hex')}`;
+    const record = { name: meta.name, version: meta.version,
+      donsetchRelease: { version, commit, assets: { [asset]: pin } } };
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(record), { flag: 'wx', mode: 0o644 });
+      fs.renameSync(tmp, file);
+    } catch (err) {
+      if (err.code !== 'EEXIST') fs.rmSync(tmp, { force: true });
+      if (!['EACCES', 'EPERM', 'EROFS'].includes(err.code)) throw err;
+    }
+  }
+  darwinPins.set(file, pin);
+  return pin;
+}
+
+async function releasePin(pkgDir, asset, platform = process.platform) {
   const meta = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8'));
   const manifest = meta.donsetchRelease;
   const pin = manifest?.assets?.[asset];
-  const digest = s => typeof s === 'string' && /^[a-f0-9]{64}$/.test(s);
-  if (manifest?.version !== meta.version || !digest(pin?.sha256) ||
-      !pin.files || !Object.entries(pin.files).every(([name, hash]) => ALLOWED.has(name) && digest(hash))) {
-    const error = new Error(`missing or invalid pinned SHA256 for ${asset} in donsetch@${meta.version}`);
-    error.integrity = true;
-    throw error;
-  }
-  return pin;
+  if (manifest?.version === meta.version && validPin(pin)) return pin;
+  const invalid = Object.assign(
+    new Error(`missing or invalid pinned SHA256 for ${asset} in donsetch@${meta.version}`),
+    { integrity: true }
+  );
+  if (manifest?.version !== meta.version || !manifest?.assets ||
+      typeof manifest.assets !== 'object' || Array.isArray(manifest.assets) ||
+      Object.hasOwn(manifest.assets, asset) || platform !== 'darwin' || !DARWIN_ASSETS.has(asset) ||
+      !Array.isArray(manifest.deferred) || !manifest.deferred.includes(asset) || meta.name !== 'donsetch' ||
+      typeof meta.version !== 'string' || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(meta.version) ||
+      typeof manifest.commit !== 'string' || !/^[a-f0-9]{40}$/.test(manifest.commit)) throw invalid;
+  return darwinPin(pkgDir, asset, manifest, invalid);
 }
 
 function fileHash(p) {
@@ -151,11 +207,11 @@ function matchesPin(dir, binary, pin) {
   } catch { return false; }
 }
 
-function usableLocal(p, pkgDir) {
+async function usableLocal(p, pkgDir) {
   if (!fs.existsSync(p)) return false;
   const arch = process.platform === 'win32' ? 'x64' : process.arch;
-  const pin = releasePin(pkgDir, `donsetch-${process.platform}-${arch}.tar.gz`);
-  if (!matchesPin(path.dirname(p), BINARY_NAME, pin)) return false;
+  const pin = await releasePin(pkgDir, `donsetch-${process.platform}-${arch}.tar.gz`);
+  if (!pin || !matchesPin(path.dirname(p), BINARY_NAME, pin)) return false;
   if (isExecutableFile(p)) return true;
   if (process.platform !== 'win32') {
     try {
@@ -291,7 +347,7 @@ async function resolveBinary(opts) {
 
   const local = packageBinary(pkgDir);
   let staleLocal = null;
-  if (usableLocal(local, pkgDir)) {
+  if (await usableLocal(local, pkgDir)) {
     if (!needsStampedUpgrade(local, pinned)) {
       return { path: local, source: 'package' };
     }
@@ -299,7 +355,7 @@ async function resolveBinary(opts) {
   }
 
   const cached = cachedBinary(pkgDir);
-  if (usableLocal(cached, pkgDir)) return { path: cached, source: 'cache' };
+  if (await usableLocal(cached, pkgDir)) return { path: cached, source: 'cache' };
 
   let why;
   if (process.env.DONSETCH_SKIP_DOWNLOAD === '1') {
@@ -313,7 +369,7 @@ async function resolveBinary(opts) {
       stream,
       cacheInstall: true,
     });
-    if (usableLocal(cached, pkgDir)) return { path: cached, source: 'cache' };
+    if (await usableLocal(cached, pkgDir)) return { path: cached, source: 'cache' };
     why = result.ok ? 'the installer did not produce the binary' : result.error;
   } else {
     if (!isTty && onOutput) {
@@ -327,13 +383,13 @@ async function resolveBinary(opts) {
       stream,
       cacheInstall: false,
     });
-    if (usableLocal(local, pkgDir) && !needsStampedUpgrade(local, pinned)) {
+    if (await usableLocal(local, pkgDir) && !needsStampedUpgrade(local, pinned)) {
       return { path: local, source: 'package' };
     }
     why = result.ok ? 'the installer did not produce the binary' : result.error;
   }
 
-  if (staleLocal && usableLocal(staleLocal, pkgDir)) {
+  if (staleLocal && await usableLocal(staleLocal, pkgDir)) {
     return existingNotice({ path: staleLocal, source: 'package' }, why, pinned);
   }
 

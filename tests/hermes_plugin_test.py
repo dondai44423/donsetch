@@ -120,6 +120,65 @@ class HermesPluginTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "SHA-256 verification failed"):
                     binary.install_latest_binary(data_dir, tag="v5.7.14")
 
+    def test_deferred_mac_pin_downloads_the_original_release(self) -> None:
+        asset = "donsetch-darwin-x64.tar.gz"
+        tar, text = _make_fake_release_tarball("5.7.14", asset)
+        late = json.loads(text)
+        late["version"] = "5.7.14-darwin.0"
+        late["donsetchRelease"]["commit"] = "a" * 40
+        base = {"name": "donsetch", "version": "5.7.14", "donsetchRelease": {
+            "version": "5.7.14", "commit": "a" * 40, "deferred": [asset], "assets": {}}}
+        registry = "https://registry.npmjs.org/donsetch/5.7.14"
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.object(binary, "platform_asset_name", return_value=asset),
+            mock.patch.object(binary, "_http_get_bytes", side_effect=[
+                json.dumps(base).encode(), json.dumps(late).encode(), tar,
+            ]) as get,
+        ):
+            binary.install_latest_binary(Path(td), tag="v5.7.14")
+            self.assertEqual([call.args[0] for call in get.call_args_list], [
+                registry, f"{registry}-darwin.0", f"{binary.RELEASES_DOWNLOAD}/v5.7.14/{asset}",
+            ])
+
+    def test_deferred_mac_pin_never_repairs_invalid_pins_or_switches_releases(self) -> None:
+        mac = "donsetch-darwin-arm64.tar.gz"
+        linux = "donsetch-linux-x64.tar.gz"
+        base = {"version": "5.7.14", "commit": "a" * 40, "deferred": [mac], "assets": {}}
+
+        def metadata(pins: dict, version: str = "5.7.14") -> bytes:
+            return json.dumps({"name": "donsetch", "version": version, "donsetchRelease": pins}).encode()
+
+        for asset, change in [
+            (mac, {"assets": {mac: None}}), (mac, {"deferred": mac}),
+            (mac, {"commit": "z" * 40}), (linux, {"deferred": [linux]}),
+        ]:
+            with self.subTest(change=change), mock.patch.object(
+                binary, "_http_get_bytes", return_value=metadata({**base, **change})
+            ) as get:
+                with self.assertRaisesRegex(RuntimeError, "invalid npm release pin"):
+                    binary._fetch_expected_sha256(asset, "v5.7.14")
+                self.assertEqual(get.call_count, 1)
+
+        late = {**base, "commit": "b" * 40, "assets": {mac: {"sha256": "1" * 64}}}
+        with mock.patch.object(binary, "_http_get_bytes", side_effect=[
+            metadata(base), metadata(late, "5.7.14-darwin.0"),
+        ]):
+            with self.assertRaisesRegex(RuntimeError, "invalid npm release pin"):
+                binary._fetch_expected_sha256(mac, "v5.7.14")
+
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.object(binary, "find_binary", return_value=None),
+            mock.patch.object(binary, "platform_asset_name", return_value=mac),
+            mock.patch.object(binary, "_http_get_bytes", side_effect=[
+                metadata(base), urllib.error.HTTPError("https://registry.npmjs.org/", 404, "", {}, io.BytesIO()),
+            ]) as get,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "macOS build .* not published yet"):
+                binary.ensure_binary(Path(td), target_version="5.7.14")
+            self.assertEqual(get.call_count, 2)
+
     def test_ensure_binary_pins_to_plugin_tag_and_falls_back_on_404(self) -> None:
         asset = binary.platform_asset_name()
         assert asset is not None

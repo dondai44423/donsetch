@@ -252,7 +252,6 @@ pub async fn run(args: &[String]) {
     let tag = format!("v{target_version}");
     let base = format!("https://github.com/{REPO}/releases/download/{tag}");
     let tarball_url = format!("{base}/donsetch-{asset}.tar.gz");
-    let sha256_url = format!("https://registry.npmjs.org/donsetch/{target_version}");
     let asset_label = format!("donsetch-{asset}.tar.gz");
 
     cli::print_kv("package", &asset_label);
@@ -261,27 +260,18 @@ pub async fn run(args: &[String]) {
     // ── 1. Checksum manifest first ───────────────────────────
 
     let sha_spin = cli::Spinner::new("Fetching SHA-256 manifest\u{2026}");
-    let sha256_text = match fetcher.fetch(&sha256_url).await {
-        Ok(out) if out.status == 200 => String::from_utf8_lossy(&out.body).to_string(),
-        Ok(out) => {
-            sha_spin.stop();
-            cli::check_fail("checksum manifest", &format!("HTTP {}", out.status), "");
-            std::process::exit(1);
-        }
-        Err(e) => {
-            sha_spin.stop();
-            cli::check_fail("checksum manifest", &e.to_string(), "");
-            std::process::exit(1);
-        }
-    };
+    let pin = fetch_release_hash(&fetcher, &target_version, &asset_label).await;
     sha_spin.stop();
-    let Some(expected) = pinned_hash(&sha256_text, &target_version, &asset_label) else {
-        cli::check_fail(
-            "npm release digest",
-            "missing or invalid pin for this version and platform",
-            "Wait for npm publication or verify the release manually.",
-        );
-        std::process::exit(1);
+    let expected = match pin {
+        Ok(hash) => hash,
+        Err(error) => {
+            cli::check_fail(
+                "npm release digest",
+                &error,
+                "Wait for npm publication or verify the release manually.",
+            );
+            std::process::exit(1);
+        }
     };
     let short_expected = format!("{}…{}", &expected[..8], &expected[expected.len() - 8..]);
     cli::check_pass("checksum manifest", &format!("sha256 · {short_expected}"));
@@ -762,16 +752,87 @@ fn prepare_temp_dir(temp_dir: &Path) -> Result<(), String> {
         .map_err(|e| format!("cannot create update workspace {}: {e}", temp_dir.display()))
 }
 
-/// Version metadata is published independently of GitHub release assets.
-fn pinned_hash(body: &str, version: &str, asset: &str) -> Option<String> {
-    let metadata: serde_json::Value = serde_json::from_str(body).ok()?;
-    let pins = &metadata["donsetchRelease"];
+/// Only an explicit deferral in the original release can authorize a second
+/// npm lookup. Both manifests must identify the same release and commit.
+async fn fetch_release_hash(
+    fetcher: &Fetcher,
+    version: &str,
+    asset: &str,
+) -> Result<String, String> {
+    const INVALID: &str = "missing or invalid pin for this version and platform";
+    let url = format!("https://registry.npmjs.org/donsetch/{version}");
+    let out = fetcher.fetch(&url).await.map_err(|e| e.to_string())?;
+    if out.status != 200 {
+        return Err(format!("HTTP {}", out.status));
+    }
+    let body = std::str::from_utf8(&out.body).map_err(|_| INVALID)?;
+    if let Some(hash) = pinned_hash(body, version, asset) {
+        return Ok(hash);
+    }
+    let commit = deferred_mac_commit(body, version, asset).ok_or(INVALID)?;
+    let mac = fetcher
+        .fetch(&format!("{url}-darwin.0"))
+        .await
+        .map_err(|e| e.to_string())?;
+    match mac.status {
+        200 => {
+            let body = std::str::from_utf8(&mac.body).map_err(|_| INVALID)?;
+            deferred_mac_hash(body, version, asset, &commit).ok_or_else(|| INVALID.to_string())
+        }
+        404 => Err(format!(
+            "the macOS build for v{version} is not published yet"
+        )),
+        status => Err(format!("HTTP {status}")),
+    }
+}
+
+fn npm_manifest(body: &str, package: &str, version: &str) -> Option<serde_json::Value> {
+    let mut metadata: serde_json::Value = serde_json::from_str(body).ok()?;
     if metadata["name"] != "donsetch"
-        || metadata["version"] != version
-        || pins["version"] != version
+        || metadata["version"] != package
+        || metadata["donsetchRelease"]["version"] != version
+        || !metadata["donsetchRelease"]["assets"].is_object()
     {
         return None;
     }
+    Some(metadata["donsetchRelease"].take())
+}
+
+fn deferred_mac_commit(body: &str, version: &str, asset: &str) -> Option<String> {
+    if !matches!(
+        asset,
+        "donsetch-darwin-arm64.tar.gz" | "donsetch-darwin-x64.tar.gz"
+    ) {
+        return None;
+    }
+    let pins = npm_manifest(body, version, version)?;
+    // An invalid existing pin, even a null entry, must fail closed.
+    if pins["assets"].get(asset).is_some()
+        || !pins["deferred"]
+            .as_array()?
+            .iter()
+            .any(|name| name == asset)
+    {
+        return None;
+    }
+    let commit = pins["commit"].as_str()?;
+    (commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit())).then(|| commit.to_owned())
+}
+
+fn deferred_mac_hash(body: &str, version: &str, asset: &str, commit: &str) -> Option<String> {
+    let pins = npm_manifest(body, &format!("{version}-darwin.0"), version)?;
+    if pins["commit"] != commit {
+        return None;
+    }
+    asset_hash(&pins, asset)
+}
+
+/// Version metadata is published independently of GitHub release assets.
+fn pinned_hash(body: &str, version: &str, asset: &str) -> Option<String> {
+    asset_hash(&npm_manifest(body, version, version)?, asset)
+}
+
+fn asset_hash(pins: &serde_json::Value, asset: &str) -> Option<String> {
     let hash = pins["assets"][asset]["sha256"].as_str()?;
     (hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then(|| hash.to_owned())
 }
@@ -2200,6 +2261,48 @@ mod major_guard_tests {
         assert_eq!(super::pinned_hash(&body, "1.2.3", "linux"), Some(hash));
         assert!(super::pinned_hash(&body, "1.2.4", "linux").is_none());
         assert!(super::pinned_hash(&body, "1.2.3", "windows").is_none());
+    }
+
+    #[test]
+    fn deferred_mac_pin_requires_an_absent_asset_and_matching_release_commit() {
+        use super::{deferred_mac_commit, deferred_mac_hash};
+        use serde_json::json;
+
+        let mac = "donsetch-darwin-arm64.tar.gz";
+        let linux = "donsetch-linux-x64.tar.gz";
+        let commit = "a".repeat(40);
+        let hash = "1".repeat(64);
+        let mut base = json!({
+            "name": "donsetch", "version": "1.2.3",
+            "donsetchRelease": {"version": "1.2.3", "commit": commit,
+                                 "assets": {}, "deferred": [mac]}
+        });
+        let authorized = |body: &serde_json::Value, asset: &str| {
+            deferred_mac_commit(&body.to_string(), "1.2.3", asset)
+        };
+        assert_eq!(authorized(&base, mac).as_ref(), Some(&commit));
+        assert!(authorized(&base, "donsetch-darwin-x64.tar.gz").is_none());
+        base["donsetchRelease"]["deferred"] = json!([mac, linux]);
+        assert!(authorized(&base, linux).is_none());
+        base["donsetchRelease"]["assets"][mac] = json!(null);
+        assert!(authorized(&base, mac).is_none());
+        base["donsetchRelease"]["assets"] = json!({});
+        base["donsetchRelease"]["commit"] = json!("z".repeat(40));
+        assert!(authorized(&base, mac).is_none());
+
+        let mut late = json!({
+            "name": "donsetch", "version": "1.2.3-darwin.0",
+            "donsetchRelease": {"version": "1.2.3", "commit": commit,
+                                 "assets": {(mac): {"sha256": hash}}}
+        });
+        let pin =
+            |body: &serde_json::Value| deferred_mac_hash(&body.to_string(), "1.2.3", mac, &commit);
+        assert_eq!(pin(&late), Some(hash));
+        late["donsetchRelease"]["commit"] = json!("b".repeat(40));
+        assert!(pin(&late).is_none());
+        late["donsetchRelease"]["commit"] = json!(commit);
+        late["version"] = json!("1.2.3");
+        assert!(pin(&late).is_none());
     }
 
     #[test]

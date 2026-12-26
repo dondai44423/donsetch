@@ -296,13 +296,47 @@ def _fetch_expected_sha256(asset: str, release_tag: str) -> str:
     if not parse_semver(release_tag):
         raise ValueError("Invalid release version")
     version = release_tag.removeprefix("v")
-    raw = _http_get_bytes(f"https://registry.npmjs.org/donsetch/{version}", timeout=20.0)
-    metadata = json.loads(raw)
-    manifest = metadata.get("donsetchRelease", {})
-    digest = manifest.get("assets", {}).get(asset, {}).get("sha256", "")
-    if (metadata.get("name") != "donsetch" or metadata.get("version") != version
-            or manifest.get("version") != version or not re.fullmatch(r"[0-9a-f]{64}", digest)):
-        raise RuntimeError(f"Missing or invalid npm release pin for {release_tag} {asset}")
+    invalid = f"Missing or invalid npm release pin for {release_tag} {asset}"
+
+    def read_manifest(package_version: str) -> dict[str, Any]:
+        raw = _http_get_bytes(f"https://registry.npmjs.org/donsetch/{package_version}", timeout=20.0)
+        metadata = json.loads(raw)
+        if (not isinstance(metadata, dict) or metadata.get("name") != "donsetch"
+                or metadata.get("version") != package_version):
+            raise RuntimeError(invalid)
+        pins = metadata.get("donsetchRelease")
+        if (not isinstance(pins, dict) or pins.get("version") != version
+                or not isinstance(pins.get("assets"), dict)):
+            raise RuntimeError(invalid)
+        return pins
+
+    manifest = read_manifest(version)
+    if asset not in manifest["assets"]:
+        # Only an explicit deferral authorizes another package. An existing
+        # pin, including a malformed one, is final for this release.
+        deferred = manifest.get("deferred")
+        commit = manifest.get("commit")
+        if (asset not in ("donsetch-darwin-arm64.tar.gz", "donsetch-darwin-x64.tar.gz")
+                or not isinstance(deferred, list) or asset not in deferred
+                or not isinstance(commit, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", commit)):
+            raise RuntimeError(invalid)
+        try:
+            manifest = read_manifest(f"{version}-darwin.0")
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                raise
+            # A pending Mac build must not trigger a different release's install.
+            exc.close()
+            raise RuntimeError(
+                f"The macOS build for DonSeTch {release_tag} is not published yet. Try again later."
+            ) from exc
+        if manifest.get("commit") != commit:
+            raise RuntimeError(invalid)
+
+    pin = manifest["assets"].get(asset)
+    digest = pin.get("sha256") if isinstance(pin, dict) else None
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise RuntimeError(invalid)
     return digest
 
 

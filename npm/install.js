@@ -544,6 +544,7 @@ function drain(response) {
 
 function statusError(url, status) {
   const error = new Error(`HTTP ${status} for ${url}`);
+  error.statusCode = status;
   error.retryable = status === 429 || status >= 500;
   return error;
 }
@@ -775,10 +776,10 @@ async function downloadFile(url, dest, warn, onProgress) {
   }
 }
 
-async function fetchText(url, warn, extraHeaders = {}) {
+async function fetchText(url, warn, extraHeaders = {}, request = getWithRedirects) {
   for (let attempt = 0; attempt < RETRIES; attempt++) {
     try {
-      const response = await getWithRedirects(url, extraHeaders);
+      const response = await request(url, extraHeaders);
       if (response.statusCode !== 200) {
         const error = statusError(url, response.statusCode);
         await drain(response);
@@ -807,6 +808,20 @@ async function fetchText(url, warn, extraHeaders = {}) {
     }
   }
   throw new Error(`failed to fetch ${url}`);
+}
+
+// The release mirror may serve binary bytes, never their expected hashes.
+// Use the registry's exact version endpoint and do not follow redirects.
+async function fetchDarwinRelease(version) {
+  const url = `https://registry.npmjs.org/donsetch/${version}-darwin.0`;
+  try {
+    return JSON.parse(await fetchText(url, () => {}, { Accept: 'application/json' }, requestUrl));
+  } catch (err) {
+    const message = err.statusCode === 404
+      ? `macOS build for donsetch@${version} is still pending. Try again later.`
+      : `cannot verify macOS build for donsetch@${version} with registry.npmjs.org (${err.message})`;
+    throw Object.assign(new Error(message), { integrity: true });
+  }
 }
 
 // Resolve alternate asset download URLs through the GitHub Releases API
@@ -1109,7 +1124,7 @@ async function install(opts = {}) {
   if (fs.existsSync(binaryPath) && fs.existsSync(stampPath)) {
     let stamp;
     try { stamp = fs.readFileSync(stampPath, 'utf8').trim(); } catch (_) {}
-    if (stamp === version && matchesPin(binDir, plat.binary, releasePin(__dirname, plat.asset))) {
+    if (stamp === version && matchesPin(binDir, plat.binary, await releasePin(__dirname, plat.asset, platform))) {
       log(`donsetch: binary already present (${plat.binary} ${version})`);
       return { status: 'present', binaryPath };
     }
@@ -1148,7 +1163,7 @@ async function install(opts = {}) {
     throw new Error('expected an HTTPS release base without credentials, query or fragment');
   }
 
-  const pin = releasePin(__dirname, plat.asset);
+  const pin = await releasePin(__dirname, plat.asset, platform);
   const expectedHash = pin.sha256;
   if (customBase || process.env.DONSETCH_INSTALL_TAG) {
     warn(`donsetch: release override ${origin.host}/${tag}, pinned SHA256 ${expectedHash}`);
@@ -1356,6 +1371,7 @@ if (require.main === module) {
 
 module.exports = {
   install,
+  fetchDarwinRelease,
   InstallError,
   platformFor,
   supportedPlatforms,
