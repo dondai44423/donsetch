@@ -548,6 +548,9 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
             Some(f) if !f.regions.is_empty() => fusion::reading_order(p, f),
             _ => reading::page_order(p.lines.clone()),
         };
+        if !p.columns.is_empty() {
+            ordered = reading::columns_in_order(ordered, &p.columns);
+        }
         // Splice form widgets at their visual position (they render as
         // list items : the markdown_line() already starts with "- ").
         let pw = p.height;

@@ -45,6 +45,7 @@ The text searched by `must_contain` and `focus` includes visible article notes, 
 - **Mutually exclusive views:** `must_contain`, `focus`, `toc`, and `since_last` cannot combine with one another (`section` narrows `must_contain`, `focus`, or full reads; `offset` paginates full/section reads).
 - **PDFs** are detected by content type or the `%PDF-` header. PDFium recovers text, tables and forms. Optional OCR reads scans and damaged text layers. Set [size, page and OCR limits](setup.md#configuration) in `donsetch settings fetch`.
 - **Words split across PDF lines** can rejoin in paragraphs and wrapped list items. For example, `defer-` followed by `ence` becomes `deference` if the document also prints the whole word and has no competing hyphenated spelling. The reader checks that the pieces are adjacent in the PDF text stream. Ambiguous pairs such as `re-sign` and `resign` can still be misread when only one spelling appears elsewhere.
+- **PDF columns** of ten lines or more read one after the other, in the order the file writes them.
 - **PDF lists** keep printed markers such as `2. text` and `- (b) text`. Checkboxes and radio buttons show the option, field name and selection state when available.
 - **HTML lists** honor `start`, `reversed`, `type` and item `value`. Nested lists count independently.
 - **Phrase checks** keep small rates such as `$0.00000012` distinct from zero. A missing phrase on a partial read remains `unverified`, including through an optional provider.
