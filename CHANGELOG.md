@@ -1,13 +1,18 @@
 # Changelog
 
-## [Unreleased]
+## [5.8.6] - 2026-12-26
 
 ### Fixed
 
-- PDF columns that share lines now read in sequence, so phrases in one column stay together (#545, thanks to Marco Giamberduca @MarcoG57).
+- PDF columns with aligned lines now read one column at a time. Phrase checks can find sentences that previously mixed text from both columns (#545, thanks to Marco Giamberduca, @MarcoG57).
 - Vertical Japanese text written with upright characters reads down the right column first and keeps sideways numbers.
 - PDF tables keep long numeric IDs paired, separate widely spaced cells in scans and use drawn borders to keep wrapped text in its row.
-- PDF reads keep sign-in instructions and tables of field names. Phrase checks ignore the source URL and reader notices. A page over the character limit makes the read partial.
+- PDF reads preserve sign-in instructions and tables of field names. Phrase checks ignore the source URL, file metadata and reader notices.
+- A PDF page over the character limit now makes the read partial. Later pages remain readable, and a missing phrase stays unverified.
+
+### Performance
+
+- Full reads reuse the document in memory. PDF pages skip unnecessary column detection and searches for split words.
 
 ### Dependencies
 
