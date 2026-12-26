@@ -92,6 +92,24 @@ fn site() -> (String, Arc<AtomicUsize>) {
                     }
                     "/consent" => ("text/html; charset=utf-8", CONSENT),
                     "/valid.pdf" => ("application/pdf", include_str!("../fixtures/worker.pdf")),
+                    "/signin.pdf" | "/blank.pdf" | "/rotated.pdf" => {
+                        // Keep the stream length and all xref offsets intact.
+                        let pdf = include_str!("../fixtures/worker.pdf");
+                        let stream = pdf.lines().find(|l| l.starts_with("BT ")).unwrap();
+                        let content = match path.as_str() {
+                            "/signin.pdf" => {
+                                "BT /F1 18 Tf 72 700 Td (Sign in to continue your tutorial.) Tj ET"
+                            }
+                            "/rotated.pdf" => {
+                                "BT /F1 18 Tf 0 1 -1 0 72 72 Tm (Vertical text) Tj ET"
+                            }
+                            _ => "",
+                        };
+                        let width = stream.len();
+                        assert!(content.len() <= width);
+                        large = pdf.replace(stream, &format!("{content:<width$}"));
+                        ("application/pdf", large.as_str())
+                    }
                     "/broken.pdf" => ("application/pdf", "%PDF-1.4\ntruncated"),
                     "/large.pdf" => {
                         large = format!("%PDF-{}", "x".repeat(2 << 20));
@@ -283,6 +301,55 @@ fn pdf_worker_errors_do_not_become_matches_or_break_the_mcp_session() {
         text.contains("The PDF worker read this sentence."),
         "{text}"
     );
+    drop(s);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn pdf_sign_in_instructions_are_readable() {
+    let (base, _) = site();
+    let dir = temp_dir("pdf-signin");
+    let mut s = Session::open(&dir);
+    let (meta, text) = s.fetch(json!({
+        "url": format!("{base}/signin.pdf"), "must_contain": "Sign in to continue"
+    }));
+    assert_eq!(meta["must_contain"]["verdict"], "match", "{meta} {text}");
+    assert!(text.contains("your tutorial"), "{text}");
+    drop(s);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn pdf_empty_notice_is_visible_but_does_not_answer_queries() {
+    let (base, _) = site();
+    let dir = temp_dir("pdf-notes");
+    let mut s = Session::open(&dir);
+    let blank = format!("{base}/blank.pdf");
+    let (_, text) = s.fetch(json!({"url": blank}));
+    assert!(text.contains("no extractable text"), "{text}");
+    assert!(text.contains("no extractable content"), "{text}");
+    let (meta, text) = s.fetch(json!({
+        "url": blank, "must_contain": ["no extractable text", "no extractable content"]
+    }));
+    assert_eq!(meta["must_contain"]["found"], 0, "{meta} {text}");
+    drop(s);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn pdf_views_find_printed_words_and_skip_the_rotation_note() {
+    let (base, _) = site();
+    let dir = temp_dir("pdf-rotated");
+    let mut s = Session::open(&dir);
+    let rotated = format!("{base}/rotated.pdf");
+    let (meta, text) = s.fetch(json!({
+        "url": rotated, "must_contain": ["Vertical text", "orientation handled transparently", "rotated.pdf"]
+    }));
+    assert_eq!(meta["url"], rotated);
+    assert_eq!(meta["must_contain"]["found"], 1, "{meta} {text}");
+    assert!(text.contains("+ \"Vertical text\""), "{text}");
+    let (meta, text) = s.fetch(json!({"url": rotated, "focus": "orientation"}));
+    assert_eq!(meta["focus"]["passages"], 0, "{meta} {text}");
     drop(s);
     std::fs::remove_dir_all(dir).unwrap();
 }

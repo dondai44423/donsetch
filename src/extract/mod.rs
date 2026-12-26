@@ -164,6 +164,32 @@ pub struct Extracted {
     pub partial: Option<PartialContent>,
 }
 
+impl Extracted {
+    /// Full reads include PDF diagnostics. Only document text can supply
+    /// headings, passages or phrase matches.
+    pub(crate) fn view_source(&self, view: &view::View) -> &str {
+        if self.pdf_pages.is_none() || !view.is_projection() {
+            return &self.markdown;
+        }
+        if self.blocks_total == 0 {
+            return "";
+        }
+        // Only generated notes precede the PDF's source header. The same
+        // words printed in the document after that header stay searchable.
+        let mut text = self.markdown.as_str();
+        while text.starts_with("*[pdf: ")
+            && let Some((line, rest)) = text.split_once('\n')
+            && line.ends_with("]*")
+            && let Some(body) = rest.strip_prefix('\n')
+        {
+            text = body;
+        }
+        // The renderer writes one compact citation and a blank line
+        // before the first block. A filename is not a phrase in the PDF.
+        text.split_once("\n\n").map_or("", |(_, body)| body)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ContentKind {
     Article,

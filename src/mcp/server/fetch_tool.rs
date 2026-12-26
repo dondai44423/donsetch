@@ -2124,10 +2124,14 @@ async fn fetch_single_inner(
         };
         match extract::extract_off_worker(&o.body, &ct, &o.url, &read_opts).await {
             Ok(mut e) => {
-                if not_the_page(&e.markdown, o) {
-                    e.thin = true;
-                } else {
-                    e.markdown = strip_metric_tables(&e.markdown);
+                // A parsed PDF can legitimately contain a table of field
+                // names or instructions for signing in to a website.
+                if e.pdf_pages.is_none() {
+                    if not_the_page(&e.markdown, o) {
+                        e.thin = true;
+                    } else {
+                        e.markdown = strip_metric_tables(&e.markdown);
+                    }
                 }
                 final_url = o.url.clone();
                 final_ex = Some(e);
@@ -2271,6 +2275,7 @@ async fn fetch_single_inner(
     // honestly, not serve.
     let verified = out.as_ref().is_some_and(|o| o.verified);
     let challenge_text = status_2xx
+        && !is_pdf_content
         && !verified
         && final_ex
             .as_ref()
@@ -2327,7 +2332,8 @@ async fn fetch_single_inner(
             .is_some_and(|o| crate::detect::substance::login_redirect(&url, &o.url));
     let mut auth_gate = login_redirected
         || page_verdict == Some(crate::detect::substance::Verdict::AuthGate)
-        || (page_verdict.is_none()
+        || (!is_pdf_content
+            && page_verdict.is_none()
             && out
                 .as_ref()
                 .map(|o| crate::detect::walls::auth_shell(&o.body))
@@ -2540,13 +2546,9 @@ async fn fetch_single_inner(
     // content, whatever produced it. The failure is "walled" so the
     // optional unlocker can engage instead of the agent trusting
     // navigation boilerplate.
-    if let Some((msg, kind, action)) = content_fail(
-        &ex.markdown,
-        &url,
-        final_status,
-        verified,
-        ex.page.is_some(),
-    ) {
+    if let Some((msg, kind, action)) =
+        content_fail(&ex, &url, final_status, verified, ex.page.is_some())
+    {
         return tool_error_structured(
             msg,
             kind,
@@ -2626,7 +2628,7 @@ async fn fetch_single_inner(
     let incomplete = incomplete_reason(&ex);
     let replayed = final_fetch == REPLAY;
     let rendered = extract::view::render_with_lang(
-        &ex.markdown,
+        ex.view_source(&view),
         &view,
         incomplete.as_deref(),
         Some(&ex.lang),
@@ -2694,10 +2696,11 @@ async fn fetch_single_inner(
         } else if !yt_available_tracks.is_empty() {
             sc["transcript_available"] = json!(yt_available_tracks);
         }
-        if let Some(next) = out
-            .as_ref()
-            .filter(|o| o.verdict == Verdict::ContentOk && adapter_used.is_none())
-            .and_then(|o| next_page(&o.body, &o.url))
+        if ex.pdf_pages.is_none()
+            && let Some(next) = out
+                .as_ref()
+                .filter(|o| o.verdict == Verdict::ContentOk && adapter_used.is_none())
+                .and_then(|o| next_page(&o.body, &o.url))
         {
             sc["next_page"] = json!(next.url);
             sc["next_page_kind"] = json!(next.kind);
@@ -3562,7 +3565,7 @@ pub(super) async fn try_bypass(
     let failure = if ex.blocks_total == 0 || ex.markdown.trim().is_empty() {
         Some("unlocker returned no extracted content".to_string())
     } else {
-        content_fail(&ex.markdown, url, outcome.status, false, false).map(|(msg, _, _)| msg)
+        content_fail(&ex, url, outcome.status, false, false).map(|(msg, _, _)| msg)
     };
     if let Some(msg) = failure {
         crate::fetch::bypass::invalidate_cached(&cache_dir, url, cfg.render);
@@ -3572,7 +3575,7 @@ pub(super) async fn try_bypass(
     // The provider may have delivered a full response that extraction
     // could only read in part. Missing terms then remain unverified.
     let rendered = extract::view::render_with_lang(
-        &ex.markdown,
+        ex.view_source(view),
         view,
         incomplete_reason(&ex).as_deref(),
         Some(&ex.lang),
@@ -3770,16 +3773,6 @@ fn looks_like_shell_text(markdown: &str) -> bool {
     ident * 100 / tokens.len() >= 40
 }
 
-/// Positive content tests (#282): a challenge interstitial or a
-/// chrome-only shell that made it through as "some text" is not
-/// content. Returns the honest failure for the extracted shape, or
-/// None when the text is real content. A `verified` body (the fetch layer's
-/// contract found content) is not failed on bot-wall words alone.
-/// The page a failed fetch class or a locale picker really is. The extractor
-/// can read data the visible page does not carry (a shell's server-rendered
-/// JSON), so a shell whose extraction is a real document stays content; a
-/// short shell or a failed contract is not the page, and neither is a
-/// country/currency picker the site served instead.
 /// Remove vertical key/value metric tables (a WAF quota blob fused beside a
 /// real page) from a document that is otherwise prose. The table is noise the
 /// page never showed a reader; the prose is what they came for.
@@ -3838,13 +3831,19 @@ fn not_the_page(markdown: &str, outcome: &crate::fetch::client::FetchOutcome) ->
         || donsetch_fetch::contract::locale_picker_text(markdown)
 }
 
+/// Reject interstitials that survived extraction. A verified page can
+/// discuss bot walls, and a PDF can print the instructions verbatim.
 fn content_fail(
-    markdown: &str,
+    ex: &extract::Extracted,
     url: &str,
     status: u16,
     verified: bool,
     has_verdict: bool,
 ) -> Option<(String, &'static str, &'static str)> {
+    if ex.pdf_pages.is_some() {
+        return None;
+    }
+    let markdown = &ex.markdown;
     if let Some(wall) = crate::detect::walls::text_wall(markdown)
         && !(verified && matches!(wall, Verdict::Challenge(_) | Verdict::Blocked))
     {
