@@ -325,6 +325,7 @@ mod tests {
             height: 800.0,
             lines,
             images: 0,
+            columns: Default::default(),
             fusion: None,
         }
     }

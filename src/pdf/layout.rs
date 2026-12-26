@@ -7,7 +7,7 @@
 //! Input coordinates are screen-space (top-left origin, y down, points)
 //! as produced by `engine::PdfChar`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::engine::{PageChars, PdfChar};
 
@@ -54,6 +54,9 @@ pub struct PageLines {
     pub height: f32,
     pub lines: Vec<Line>,
     pub images: usize,
+    /// The lines set in columns that shared rows, by `order`: the run of the
+    /// stream that wrote each one, and the edges of its column.
+    pub columns: HashMap<u32, (usize, f32, f32)>,
     /// Pixel-engine fusion results (regions, rules, trust). None when the
     /// rasterizer was skipped for this page.
     pub fusion: Option<crate::pdf::fusion::FusionData>,
@@ -122,6 +125,7 @@ pub fn assemble(page: PageChars) -> PageLines {
         height: page.height,
         lines: Vec::new(),
         images: page.images,
+        columns: HashMap::new(),
         fusion: None,
     };
 
@@ -131,6 +135,13 @@ pub fn assemble(page: PageChars) -> PageLines {
 
     // Note: vertical text (bucketed out above) is currently not rendered;
     // the orchestrator flags it when /.-ratio is significant.
+
+    // The stream order at which each run of text after the first starts.
+    let runs: Vec<u32> = chars
+        .windows(2)
+        .filter(|w| w[1].y1 < w[0].y1 - 1.5 * w[0].size.max(w[1].size))
+        .map(|w| w[1].order)
+        .collect();
 
     // Baseline clustering: the glyph-box BOTTOM is the invariant anchor
     // across tight/full charbox metrics : centers drift 1-3pt between
@@ -190,28 +201,169 @@ pub fn assemble(page: PageChars) -> PageLines {
         lines.push(cur);
     }
 
-    // Materialize each cluster into a Line (drop empty-text artifacts:
-    // space glyphs / kern dummies produce geometry but no text).
+    let mut rows: Vec<Vec<&PdfChar>> = Vec::new();
     for cluster in lines {
         // Duplicate-layer split: two text runs sharing a baseline band
         // with overlapping x-ranges (print overlays/shadow layers) zip
         // when x-sorted. Split bi-modal-size clusters into sub-lines.
-        let subclusters = split_duplicate_layers(cluster);
-        for cluster in subclusters {
+        for cluster in split_duplicate_layers(cluster) {
             // Layers drawn on top of each other at one baseline (a figure
             // label over its caption, fake bold) are separated before the
             // x-sort: sorting merges them into one interleaved line.
-            let layers = dedupe_exact_layers(split_overlaid_layers(cluster));
-            for mut layer in layers {
-                layer.sort_by(|a, b| a.x0.total_cmp(&b.x0).then(a.order.cmp(&b.order)));
-                let line = build_line(&layer, page.index);
-                if !line.text.trim().is_empty() {
-                    out.lines.push(line);
+            rows.extend(dedupe_exact_layers(split_overlaid_layers(cluster)));
+        }
+    }
+    for row in &mut rows {
+        row.sort_by(|a, b| a.x0.total_cmp(&b.x0).then(a.order.cmp(&b.order)));
+    }
+    let columns = split_columns(&mut rows, &runs, page.height);
+
+    // Materialize each row into a Line (drop empty-text artifacts:
+    // space glyphs / kern dummies produce geometry but no text).
+    for row in rows {
+        let mut line = build_line(&row, page.index);
+        if line.text.trim().is_empty() {
+            continue;
+        }
+        // The line goes with the run that wrote most of it.
+        let mut text: Vec<_> = row.iter().filter(|c| !c.cp.is_whitespace()).collect();
+        text.sort_by_key(|c| c.order);
+        let run = (text.get(text.len() / 2)).map_or(0, |c| run_of(&runs, c.order));
+        text.retain(|c| run_of(&runs, c.order) == run);
+        let x0 = text.iter().fold(f32::MAX, |x, c| x.min(c.x0));
+        let x1 = text.iter().fold(f32::MIN, |x, c| x.max(c.x1));
+        if let Some((x0, x1)) = column_of(&columns, run, (x0, x1), line.size) {
+            line.order = text.first().map_or(line.order, |c| c.order);
+            // Not the hyphen of the other column.
+            line.hyphen = line.hyphen.filter(|&h| run_of(&runs, h) == run);
+            out.columns.insert(line.order, (run, x0, x1));
+        }
+        out.lines.push(line);
+    }
+    out
+}
+
+/// The part of a row that one run of the stream wrote. A run ends where the
+/// stream goes back up the page.
+struct Piece {
+    run: usize,
+    /// Index of its first glyph in the row.
+    start: usize,
+    x0: f32,
+    x1: f32,
+    size: f32,
+    /// Its widest inner gap.
+    gap: f32,
+    /// Where the previous line of the same run ends.
+    above: f32,
+}
+
+/// The left and right edges of the columns that each run wrote.
+type Columns = HashMap<usize, Vec<(f32, f32)>>;
+
+fn run_of(runs: &[u32], order: u32) -> usize {
+    runs.partition_point(|&start| start <= order)
+}
+
+/// The column of the run that holds this text, give or take a letter.
+fn column_of(columns: &Columns, run: usize, x: (f32, f32), size: f32) -> Option<(f32, f32)> {
+    let mut edges = columns.get(&run)?.iter().copied();
+    edges.find(|&(x0, x1)| x.0 >= x0 - size && x.1 <= x1 + size)
+}
+
+/// Cut the rows that two columns of text share, and return the runs that
+/// wrote them, with the left and right edges of each column in the run: one
+/// that goes down the right column can go on down the left one, under a table.
+///
+/// The stream writes one column to its foot and goes back up for the other,
+/// but goes from cell to cell along a table row. A table can also be written
+/// column by column: its lines end where the cell does, while a line of prose
+/// ends because the next word does not fit.
+///
+/// Failure modes, stated: columns that share fewer than ten rows, or that the
+/// stream writes row by row across the page, stay joined. Columns written out
+/// of order read in that order. A table written column by column is cut if most
+/// of its lines are as full as those of prose.
+fn split_columns(rows: &mut Vec<Vec<&PdfChar>>, runs: &[u32], height: f32) -> Columns {
+    let mut above = vec![f32::MAX; runs.len() + 1];
+    let mut pieces: Vec<Vec<Piece>> = Vec::with_capacity(rows.len());
+    for row in rows.iter() {
+        let mut line: Vec<Piece> = Vec::new();
+        for (start, c) in row.iter().enumerate() {
+            if c.cp.is_whitespace() {
+                continue;
+            }
+            let run = run_of(runs, c.order);
+            match line.last_mut() {
+                Some(p) if p.run == run => {
+                    p.gap = p.gap.max(c.x0 - p.x1);
+                    p.x1 = p.x1.max(c.x1);
                 }
+                _ => line.push(Piece {
+                    run,
+                    start,
+                    x0: c.x0,
+                    x1: c.x1,
+                    size: c.size,
+                    gap: 0.0,
+                    above: above[run],
+                }),
+            }
+        }
+        for p in &line {
+            // A line with a wide gap is a row of cells: nothing flows from it.
+            above[p.run] = if p.gap < 1.5 * p.size { p.x1 } else { f32::MIN };
+        }
+        pieces.push(line);
+    }
+    let gutter = |w: &[Piece]| w[1].x0 - w[0].x1 >= 0.7 * w[0].size;
+    let mut pairs: BTreeMap<(usize, usize), [Vec<&Piece>; 2]> = BTreeMap::new();
+    for w in pieces.iter().flat_map(|line| line.windows(2)) {
+        if gutter(w) {
+            let [left, right] = pairs.entry((w[0].run, w[1].run)).or_default();
+            left.push(&w[0]);
+            right.push(&w[1]);
+        }
+    }
+    // Ten lines or more, wider than a cell, most of them after a full line.
+    let is_prose = |side: &Vec<&Piece>| {
+        let edge = side.iter().fold(f32::MIN, |x, p| x.max(p.x1));
+        let width: f32 = side.iter().map(|p| (p.x1 - p.x0) / p.size).sum();
+        let room = side.iter().filter(|p| edge - p.above >= 3.0 * p.size);
+        side.len() >= 10 && width >= 12.0 * side.len() as f32 && room.count() * 2 < side.len()
+    };
+    pairs.retain(|_, sides| sides.iter().all(is_prose));
+    let mut columns = Columns::new();
+    for side in pairs.values().flatten() {
+        let edges = side.iter().fold((f32::MAX, f32::MIN), |(x0, x1), p| {
+            (x0.min(p.x0), x1.max(p.x1))
+        });
+        columns.entry(side[0].run).or_default().push(edges);
+    }
+    // One piece lies in its column, and the other past the edge of it.
+    let apart = |p: &Piece, o: &Piece| {
+        column_of(&columns, p.run, (p.x0, p.x1), p.size)
+            .is_some_and(|(x0, x1)| o.x1 <= x0 || o.x0 >= x1)
+    };
+    let has_letters = |part: &[&PdfChar]| part.iter().any(|c| c.cp.is_alphabetic());
+    let mut cut = Vec::new();
+    for (row, line) in rows.iter_mut().zip(&pieces) {
+        for w in line.windows(2).rev() {
+            let (left, right) = row.split_at(w[1].start);
+            // At the head and foot of the page, half a running head no longer
+            // repeats, and a number alone reads as the number of the page.
+            let splits = if left[0].y1 > height * 0.10 && left[0].y0 < height * 0.92 {
+                apart(&w[0], &w[1]) || apart(&w[1], &w[0])
+            } else {
+                pairs.contains_key(&(w[0].run, w[1].run)) && has_letters(left) && has_letters(right)
+            };
+            if gutter(w) && splits {
+                cut.push(row.split_off(w[1].start));
             }
         }
     }
-    out
+    rows.append(&mut cut);
+    columns
 }
 
 /// Split a cluster into at most two sub-clusters by size proximity
@@ -512,7 +664,7 @@ fn build_line(cluster: &[&PdfChar], page_index: usize) -> Line {
 ///
 /// Failure modes: "re-" / "sign" becomes "resign" in a document that prints
 /// "resign" and never "re-sign". A word stays split when the document never
-/// prints it whole, or splits it across two blocks, columns or table cells.
+/// prints it whole, or splits it across two blocks or table cells.
 pub fn confirm_hyphens(pages: &mut [Vec<Line>]) {
     if !pages.iter().flatten().any(|line| line.hyphen.is_some()) {
         return;

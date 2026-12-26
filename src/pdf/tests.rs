@@ -261,6 +261,7 @@ fn furniture_page(index: usize) -> crate::pdf::layout::PageLines {
             page(&format!("{}", index + 1), 780.0, 2),
         ],
         images: 0,
+        columns: Default::default(),
         fusion: None,
     }
 }
@@ -1983,4 +1984,504 @@ fn different_breaks_in_a_compound_have_independent_evidence() {
     crate::pdf::layout::confirm_hyphens(&mut pages);
     assert_eq!(pages[0][0].hyphen, Some(7));
     assert_eq!(pages[0][2].hyphen, None);
+}
+
+// ---------- columns that share rows ----------
+
+/// What a reader gets, without spaces, from one Letter page of 10 pt Times
+/// with the lines written in the order given.
+fn read_placed(runs: &[(f32, f32, String)]) -> String {
+    let text = all_block_text(&placed_blocks(runs));
+    text.split_whitespace().collect()
+}
+
+fn placed_blocks(runs: &[(f32, f32, String)]) -> Vec<crate::extract::blocks::Block> {
+    let content: String = runs
+        .iter()
+        .map(|(x, y, text)| format!("BT /F1 10 Tf {x} {y} Td ({text}) Tj ET\n"))
+        .collect();
+    let bytes = audit_pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".into(),
+        audit_stream(&content),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman >>".into(),
+    ]);
+    crate::pdf::parse(&bytes).expect("parse").blocks
+}
+
+/// A column of prose set ragged-right, one line per 12 pt from `top`.
+fn prose(side: &str, x: f32, top: f32, rows: usize) -> Vec<(f32, f32, String)> {
+    let ends = ["the paper", "that paper", "a paper"];
+    (0..rows)
+        .map(|i| {
+            let text = format!("{side} {i} runs on along the column of {}", ends[i % 3]);
+            (x, top - 12.0 * i as f32, text)
+        })
+        .collect()
+}
+
+fn texts(runs: &[(f32, f32, String)]) -> Vec<String> {
+    runs.iter().map(|r| r.2.clone()).collect()
+}
+
+/// `cells[row][column]`, written row by row or column by column, and the
+/// lines a reader expects.
+fn table<const N: usize>(
+    cells: &[[&str; N]],
+    xs: [f32; N],
+    top: f32,
+    by_column: bool,
+) -> (Vec<(f32, f32, String)>, Vec<String>) {
+    let mut runs: Vec<(usize, usize)> = (0..cells.len())
+        .flat_map(|r| (0..N).map(move |c| (r, c)))
+        .collect();
+    if by_column {
+        runs.sort_by_key(|&(r, c)| (c, r));
+    }
+    let runs = runs
+        .into_iter()
+        .map(|(r, c)| (xs[c], top - 12.0 * r as f32, cells[r][c].to_string()))
+        .collect();
+    let rows = cells.iter().map(|r| r.concat().replace(' ', ""));
+    (runs, rows.collect())
+}
+
+#[test]
+fn columns_that_share_rows_read_one_after_the_other() {
+    let title = "A title set over the two columns of the page, across the gutter between them";
+    let mut runs = vec![(72.0, 740.0, title.to_string())];
+    runs.extend(prose("left", 50.0, 700.0, 14));
+    runs.extend(prose("right", 320.0, 700.0, 14));
+    assert_eq!(read_placed(&runs), texts(&runs).concat().replace(' ', ""));
+}
+
+#[test]
+fn a_word_split_in_a_column_is_joined_there() {
+    let mut left = prose("left", 50.0, 700.0, 14);
+    left[5].2 = "in the column the court gives defer-".into();
+    left[6].2 = "ence to it along the whole paper".into();
+    left[9].2 = "that deference runs on in the paper".into();
+    let runs = [left, prose("right", 320.0, 700.0, 14)].concat();
+    // A heading over the right column does not come between its halves.
+    let mut head = runs.clone();
+    head.swap(5, 13);
+    head.swap(6, 14);
+    for i in [5, 6, 13, 14] {
+        (head[i].0, head[i].1) = (runs[i].0, runs[i].1);
+    }
+    head.push((320.0, 730.0, "Goods and services".into()));
+    // The first line of a numbered item can start to the right of the others.
+    let mut item = runs.clone();
+    item[5].0 = 62.0;
+    item[5].2 = "2. In the column it gives defer-".into();
+    for runs in [runs, head, item] {
+        let text = all_block_text(&placed_blocks(&runs));
+        assert!(text.contains("gives deference to it"), "{text}");
+    }
+}
+
+/// A letter can hang out of its column by a fraction of a point.
+#[test]
+fn a_line_that_hangs_out_of_its_column_is_cut_from_the_chart_beside_it() {
+    let mut left = prose("left", 50.0, 700.0, 24);
+    left[17].0 = 49.6;
+    let labels = (14..20).rev();
+    let chart = labels.map(|i| (320.0, 700.0 - 12.0 * i as f32, format!("{i}0")));
+    let mut runs: Vec<_> = chart.collect();
+    runs.extend(prose("right", 320.0, 700.0, 12));
+    runs.extend(left.clone());
+    let text = read_placed(&runs);
+    assert!(
+        text.contains(&texts(&left).concat().replace(' ', "")),
+        "{text}"
+    );
+}
+
+/// At the head of the page, a mark or a space of the left column can lie on
+/// the line of the right one.
+#[test]
+fn a_line_with_a_mark_of_the_other_column_stays_in_its_own() {
+    for mark in ["'", " "] {
+        let mut left = prose("left", 50.0, 740.0, 14);
+        left[2].2 = mark.into();
+        let runs = [left, prose("right", 320.0, 740.0, 14)].concat();
+        let text = read_placed(&runs).replace('\'', "");
+        let expected = texts(&runs).concat().replace([' ', '\''], "");
+        assert_eq!(text, expected);
+    }
+}
+
+/// Most of the glyphs can be the small ones of a form. The text beside it is
+/// larger, and half a row is as short as a heading.
+#[test]
+fn lines_of_a_column_are_not_headings() {
+    let columns = [
+        prose("left", 50.0, 700.0, 14),
+        prose("right", 320.0, 700.0, 14),
+    ]
+    .concat();
+    let mut content: String = columns
+        .iter()
+        .map(|(x, y, text)| format!("BT /F1 10 Tf {x} {y} Td ({text}) Tj ET\n"))
+        .collect();
+    for i in 0..40 {
+        let small =
+            "small print of the form that goes under the two columns of the page. ".repeat(2);
+        content += &format!("BT /F1 6 Tf 50 {} Td ({small}) Tj ET\n", 500 - 8 * i);
+    }
+    let bytes = audit_pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".into(),
+        audit_stream(&content),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman >>".into(),
+    ]);
+    let blocks = crate::pdf::parse(&bytes).expect("parse").blocks;
+    let headings = blocks
+        .iter()
+        .filter(|b| matches!(b, crate::extract::blocks::Block::Heading { .. }));
+    assert_eq!(headings.count(), 0, "{blocks:?}");
+}
+
+/// The stream can start with the foot of the page, or go back for a title.
+#[test]
+fn lines_outside_the_columns_stay_where_the_page_has_them() {
+    let foot = (
+        72.0,
+        40.0,
+        "Journal of examples, volume 7, pages 201 to 234, printed in June of that year".to_string(),
+    );
+    let title = (
+        72.0,
+        740.0,
+        "A title set over the two columns of the page".to_string(),
+    );
+    let mut columns = prose("left", 50.0, 700.0, 14);
+    columns.extend(prose("right", 320.0, 700.0, 14));
+    let mut page = columns.clone();
+    page.insert(0, title.clone());
+    page.push(foot.clone());
+    for stream in [
+        [&[foot.clone(), title.clone()][..], &columns].concat(),
+        [&columns[..], &[title, foot]].concat(),
+    ] {
+        assert_eq!(read_placed(&stream), texts(&page).concat().replace(' ', ""));
+    }
+}
+
+/// A table between two blocks of columns, written after the first one.
+fn assert_table_among_columns<const N: usize>(cells: &[[&str; N]], xs: [f32; N]) {
+    let (table, rows) = table(cells, xs, 560.0, false);
+    let mut runs = prose("left", 50.0, 740.0, 14);
+    runs.extend(prose("right", 320.0, 740.0, 14));
+    let mut expected = texts(&runs);
+    runs.extend(table);
+    expected.extend(rows);
+    let below = runs.len();
+    runs.extend(prose("left", 50.0, 380.0, 14));
+    runs.extend(prose("right", 320.0, 380.0, 14));
+    expected.extend(texts(&runs[below..]));
+    assert_eq!(read_placed(&runs), expected.concat().replace(' ', ""));
+}
+
+#[test]
+fn a_table_whose_cells_start_at_the_columns_keeps_its_rows() {
+    let cells = [
+        [
+            "Alpha rate",
+            "Applies to residents of the northern district",
+        ],
+        ["Beta rate", "Applies to visitors staying under a month"],
+        ["Gamma levy", "Charged once when the permit is first issued"],
+        ["Delta fee", "Waived for students with a valid card"],
+    ];
+    assert_table_among_columns(&cells, [50.0, 320.0]);
+}
+
+#[test]
+fn a_form_with_long_labels_keeps_its_rows() {
+    let cells = [
+        [
+            "Full legal name of the applicant:",
+            "Maria Fernanda Gonzalez Ortega",
+        ],
+        [
+            "Date of birth of the applicant:",
+            "Seventeenth of March nineteen eighty",
+        ],
+        [
+            "Number of dependants in household:",
+            "Two children and one elderly parent",
+        ],
+    ]
+    .repeat(4);
+    assert_table_among_columns(&cells, [130.0, 280.0]);
+}
+
+#[test]
+fn a_table_that_repeats_its_first_cell_keeps_its_rows() {
+    let cells = [[
+        "Read and write access to everything",
+        "Lets the token change the issues",
+    ]; 12];
+    assert_table_among_columns(&cells, [72.0, 280.0]);
+}
+
+#[test]
+fn a_row_or_two_between_the_columns_stay_whole() {
+    assert_table_among_columns(
+        &[["Name: .....................", "Name: ....................."]],
+        [50.0, 340.0],
+    );
+    let totals = [
+        ["Total of all the amounts due", "EUR 4,500.00"],
+        ["Less payments already received", "EUR 1,000.00"],
+    ];
+    assert_table_among_columns(&totals, [50.0, 340.0]);
+}
+
+#[test]
+fn a_short_table_of_single_words_under_the_columns_keeps_its_rows() {
+    let cells = [["Advantages", "Disadvantages"], ["cheap", "slow"]];
+    assert_table_among_columns(&cells, [50.0, 320.0]);
+}
+
+/// Written column by column, a table is told by its text: its lines end with
+/// room to spare.
+#[test]
+fn a_table_written_by_columns_keeps_its_rows() {
+    let cells = [
+        [
+            "The text of one page of a file",
+            "Returns the text in the order it is read",
+        ],
+        [
+            "The position of each word",
+            "Adds the place on the page of each word",
+        ],
+        [
+            "The same text as a web page",
+            "Keeps the bold, the italic and the links",
+        ],
+        [
+            "The images of the page, with the captions set under them",
+            "Takes longer than the others",
+        ],
+    ]
+    .repeat(4);
+    let (runs, rows) = table(&cells, [50.0, 320.0], 740.0, true);
+    assert_eq!(read_placed(&runs), rows.concat().replace(' ', ""));
+}
+
+/// Long cells written cell by cell are short columns: too few rows to tell.
+#[test]
+fn a_row_of_long_cells_stays_joined() {
+    let (left, right) = (
+        prose("left", 50.0, 740.0, 9),
+        prose("right", 320.0, 740.0, 9),
+    );
+    let rows = left
+        .iter()
+        .zip(&right)
+        .flat_map(|(l, r)| [l.2.clone(), r.2.clone()]);
+    let rows: Vec<String> = rows.collect();
+    assert_eq!(
+        read_placed(&[left, right].concat()),
+        rows.concat().replace(' ', "")
+    );
+}
+
+/// Numbers of one width leave no room for the next one, as prose does not.
+#[test]
+fn columns_of_numbers_keep_their_rows() {
+    let cells = [["1,204.50 38 %", "2,811.75 61 %"]; 14];
+    let (runs, rows) = table(&cells, [50.0, 320.0], 740.0, true);
+    assert_eq!(read_placed(&runs), rows.concat().replace(' ', ""));
+}
+
+/// Two tables side by side, written one after the other: a line with a wide
+/// gap is a row of cells, not a line of prose.
+#[test]
+fn tables_side_by_side_keep_their_rows() {
+    let row = [
+        "Return of partnership income",
+        "Form 09",
+        "Return of estate income",
+        "Form 05",
+    ];
+    let (runs, rows) = table(&[row; 14], [50.0, 250.0, 320.0, 520.0], 740.0, false);
+    let (left, right): (Vec<_>, Vec<_>) = runs.into_iter().partition(|r| r.0 < 300.0);
+    assert_eq!(
+        read_placed(&[left, right].concat()),
+        rows.concat().replace(' ', "")
+    );
+}
+
+/// Half a running head no longer repeats, and a number cut from the first row
+/// would be dropped as the number of the page.
+#[test]
+fn the_head_of_the_page_stays_whole() {
+    let mut columns = prose("left", 50.0, 700.0, 14);
+    columns.extend(prose("right", 320.0, 700.0, 14));
+    let report = (50.0, 750.0, "Annual report".to_string());
+    let section = (320.0, 750.0, "Section two".to_string());
+    let page = [&[report.clone(), section.clone()][..], &columns].concat();
+    let stream = [&[report][..], &columns, &[section]].concat();
+    assert_eq!(read_placed(&stream), texts(&page).concat().replace(' ', ""));
+
+    let mut left = prose("left", 50.0, 740.0, 14);
+    let mut right = prose("right", 320.0, 740.0, 14);
+    right[0].2 = "30".into();
+    let stream = [&left[..], &right].concat();
+    left.insert(1, right.remove(0));
+    let page = [left, right].concat();
+    assert_eq!(read_placed(&stream), texts(&page).concat().replace(' ', ""));
+}
+
+/// Rows of three cells, 14 pt apart, with a label centered on each two, as
+/// Word sets merged cells and writes them.
+fn merged_table(xs: [f32; 4], top: f32) -> (Vec<(f32, f32, String)>, Vec<String>) {
+    let (mut runs, mut rows) = (Vec::new(), Vec::new());
+    for i in 0..4 {
+        let y = top - 28.0 * i as f32;
+        runs.push((xs[0], y - 7.0, format!("Station {i}")));
+        for (k, product) in ["GPM", "CHIRPS"].iter().enumerate() {
+            let cells = [
+                product.to_string(),
+                format!("7.{i}{k}5"),
+                format!("0.{i}{k}8"),
+            ];
+            rows.push(cells.concat());
+            for (x, cell) in xs[1..].iter().zip(cells) {
+                runs.push((*x, y - 14.0 * k as f32, cell));
+            }
+        }
+    }
+    (runs, rows)
+}
+
+/// A table as wide as the page, under the columns or over them, where LaTeX
+/// writes it first.
+#[test]
+fn a_wide_table_with_merged_cells_keeps_its_rows() {
+    let xs = [50.0, 200.0, 330.0, 460.0];
+    for (table_top, top) in [(540.0, 740.0), (740.0, 580.0)] {
+        let (table, rows) = merged_table(xs, table_top);
+        let mut columns = prose("left", 50.0, top, 14);
+        columns.extend(prose("right", 320.0, top, 14));
+        let prose = texts(&columns).concat().replace(' ', "");
+        let over = table_top > top;
+        let stream = if over {
+            [table, columns]
+        } else {
+            [columns, table]
+        };
+        let text = read_placed(&stream.concat());
+        let read = if over {
+            text.strip_suffix(&prose)
+        } else {
+            text.strip_prefix(&prose)
+        };
+        let read = read.unwrap_or_else(|| panic!("the columns are apart: {text}"));
+        let places: Vec<_> = rows.iter().map(|row| read.find(row)).collect();
+        assert!(
+            places[0].is_some() && places.is_sorted(),
+            "{places:?} {read}"
+        );
+    }
+}
+
+/// Between two blocks of columns, one run writes the right column over the
+/// table, the table and the left column under it.
+#[test]
+fn a_wide_table_with_merged_cells_between_columns_keeps_its_rows() {
+    let block = |top: f32| {
+        let mut runs = prose("left", 50.0, top, 14);
+        runs.extend(prose("right", 320.0, top, 14));
+        runs
+    };
+    let (table, rows) = merged_table([50.0, 200.0, 330.0, 460.0], 540.0);
+    let stream = [block(740.0), table, block(390.0)].concat();
+    let mut found = Vec::new();
+    for block in placed_blocks(&stream) {
+        if let crate::extract::blocks::Block::Table { headers, rows, .. } = block {
+            found.extend([headers].into_iter().chain(rows).map(|row| row.concat()));
+        }
+    }
+    found.retain(|row| rows.contains(row));
+    // The last row stands between two lines of labels, as it did before.
+    assert!(rows.starts_with(&found) && found.len() >= 7, "{found:?}");
+}
+
+/// Inside a column the height decides: a centered label is written first.
+#[test]
+fn a_table_with_merged_cells_in_a_column_keeps_its_order() {
+    let mut runs = prose("left", 50.0, 740.0, 28);
+    runs.extend(prose("right", 320.0, 740.0, 14));
+    let (table, rows) = merged_table([320.0, 380.0, 430.0, 480.0], 560.0);
+    runs.extend(table);
+    let text = read_placed(&runs);
+    let places: Vec<_> = rows.iter().map(|row| text.find(row)).collect();
+    assert!(
+        places[0].is_some() && places.is_sorted(),
+        "{places:?} {text}"
+    );
+}
+
+/// The column starts under the title, even if its first line is too short to
+/// lie under it.
+#[test]
+fn a_title_comes_before_a_short_first_line() {
+    let title = (
+        171.0,
+        740.0,
+        "A title in the middle of the page".to_string(),
+    );
+    let mut columns = vec![(50.0, 712.0, "1 Features".to_string())];
+    columns.extend(prose("left", 50.0, 700.0, 14));
+    columns.extend(prose("right", 320.0, 700.0, 14));
+    let page = [&[title.clone()][..], &columns].concat();
+    let stream = [&columns[..], &[title]].concat();
+    assert_eq!(read_placed(&stream), texts(&page).concat().replace(' ', ""));
+}
+
+/// The marks of an axis, written upwards, share rows with a table in the
+/// other column.
+#[test]
+fn a_chart_beside_a_table_takes_none_of_its_rows() {
+    let ticks: Vec<_> = (0..6)
+        .map(|i| (50.0, 580.0 + 24.0 * i as f32, format!("{}", 10 * i)))
+        .collect();
+    let mut runs = ticks.clone();
+    runs.extend(prose("left", 50.0, 540.0, 14));
+    let cells = [["Corpus", "7.1", "30.5"]; 12];
+    let (table, rows) = table(&cells, [320.0, 400.0, 470.0], 700.0, false);
+    runs.extend(table);
+    runs.extend(prose("right", 320.0, 540.0, 14));
+    let text = read_placed(&runs);
+    assert!(text.contains(&rows.concat().replace(' ', "")), "{text}");
+}
+
+/// Two runs that meet inside a line, a word space apart, are one line.
+#[test]
+fn halves_without_a_gutter_stay_joined() {
+    let half = |x: f32, text: &str| -> Vec<(f32, f32, String)> {
+        let y = |i| 740.0 - 12.0 * i as f32;
+        (0..14).map(|i| (x, y(i), text.to_string())).collect()
+    };
+    let left = half(50.0, "wwwwwwwwww wwwwwwwwww wwwwwwwwww");
+    let right = half(
+        278.0,
+        "goes on after a word space and runs to the edge of it",
+    );
+    let rows = left
+        .iter()
+        .zip(&right)
+        .flat_map(|(l, r)| [l.2.clone(), r.2.clone()]);
+    let rows: Vec<String> = rows.collect();
+    assert_eq!(
+        read_placed(&[left, right].concat()),
+        rows.concat().replace(' ', "")
+    );
 }
