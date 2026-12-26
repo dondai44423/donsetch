@@ -124,6 +124,9 @@ fn smoke_vertical_flag() {
         return;
     };
     let parsed = crate::pdf::parse(&bytes).expect("vertical pdf parses");
+    let text = all_block_text(&parsed.blocks).replace(' ', "");
+    assert!(text.contains("これは縦書きのテストです。"), "{text}");
+    assert!(text.contains("第二段落。横混じり123です。"), "{text}");
     assert!(
         parsed.notes.iter().any(|n| n.contains("vertical")),
         "expected vertical note, got {:?}",
@@ -1295,7 +1298,7 @@ fn spacing_preserves_digits_and_real_word_gaps() {
             &bytes,
             &Default::default(),
             |mut input: crate::pdf::engine::PageInput| {
-                crate::pdf::rotate::canonicalize(&mut input.chars);
+                crate::pdf::rotate::canonicalize(&mut input.chars, &mut input.rules);
                 crate::pdf::layout::assemble(input.chars)
             },
         )
@@ -1813,9 +1816,9 @@ fn ocr_without_usable_glyphs_stays_partial() {
 /// Exercise the same semantic pass on synthetic lines and page boundaries.
 fn classified_pages(pages: &[crate::pdf::layout::PageLines]) -> Vec<crate::extract::blocks::Block> {
     use crate::pdf::blocks;
-    let lines: Vec<_> = pages.iter().map(|p| p.lines.clone()).collect();
+    let mut lines: Vec<_> = pages.iter().map(|p| p.lines.clone()).collect();
     let ctx = blocks::font_ctx(&lines.iter().flatten().collect::<Vec<_>>());
-    blocks::classify(pages, &lines, &ctx)
+    blocks::classify(pages, &mut lines, &ctx)
 }
 
 #[test]
@@ -2325,6 +2328,115 @@ fn columns_of_numbers_keep_their_rows() {
     let cells = [["1,204.50 38 %", "2,811.75 61 %"]; 14];
     let (runs, rows) = table(&cells, [50.0, 320.0], 740.0, true);
     assert_eq!(read_placed(&runs), rows.concat().replace(' ', ""));
+}
+
+#[test]
+fn wide_numeric_columns_preserve_each_pair_of_ids() {
+    use crate::extract::blocks::Block;
+    let pairs: Vec<_> = (0..14)
+        .map(|i| [format!("{i:028}"), format!("{:028}", 100 + i)])
+        .collect();
+    let cells: Vec<_> = pairs
+        .iter()
+        .map(|p| [p[0].as_str(), p[1].as_str()])
+        .collect();
+    let (runs, _) = table(&cells, [50.0, 320.0], 700.0, true);
+    let blocks = placed_blocks(&runs);
+    let [Block::Table { headers, rows, .. }] = blocks.as_slice() else {
+        panic!("expected one table of IDs, got {blocks:?}");
+    };
+    assert_eq!(headers, &pairs[0]);
+    assert_eq!(rows, &pairs[1..]);
+}
+
+#[test]
+fn separate_ocr_cells_stay_separate_in_latin_and_cjk_tables() {
+    use crate::extract::blocks::Block;
+    use crate::pdf::{layout, ocr, tables};
+    for cells in [
+        [["Item", "Qty"], ["Wheel", "42"], ["Gear", "15"]],
+        [["商品", "数量"], ["車輪", "四十"], ["歯車", "十五"]],
+    ] {
+        let mut lines = Vec::new();
+        for (i, row) in cells.iter().enumerate() {
+            let y = 100.0 + i as f32 * 14.0;
+            for (x, text) in [30.0, 160.0].into_iter().zip(row) {
+                lines.push(ocr::OcrLine {
+                    x0: x,
+                    y0: y,
+                    x1: x + 30.0,
+                    y1: y + 12.0,
+                    text: text.to_string(),
+                    confidence: 1.0,
+                });
+            }
+        }
+        let page = layout::assemble(ocr::lines_to_chars(&lines, 0, 612.0, 792.0));
+        let found = tables::detect(&page.lines, None);
+        let Some(Block::Table { headers, rows, .. }) = found.first().map(|f| &f.block) else {
+            panic!("missing OCR table: {:?}", page.lines);
+        };
+        assert_eq!(headers, &cells[0]);
+        assert_eq!(rows, &cells[1..]);
+    }
+}
+
+// Like NIST CSF 2.0, Table 2: each cell is written in full, and the PDF
+// draws a separate strip along each edge rather than one page-wide rule.
+#[test]
+fn ruled_table_keeps_wrapped_prose_in_its_cells() {
+    use crate::extract::blocks::Block;
+    let mut content = String::new();
+    let xs = [40, 100, 320, 560];
+    let ys = [720, 700, 540, 380];
+    for y in ys {
+        for x in xs.windows(2) {
+            content += &format!("{} {y} {} 1 re f\n", x[0] + 1, x[1] - x[0] - 1);
+        }
+    }
+    for x in xs {
+        for y in ys.windows(2) {
+            content += &format!("{x} {} 1 {} re f\n", y[1] + 1, y[0] - y[1] - 1);
+        }
+    }
+    let mut runs = vec![(42.0, 735.0, "Table of duties".to_string())];
+    for (x, label) in [(45.0, "Tier"), (105.0, "Governance"), (325.0, "Management")] {
+        runs.push((x, 707.0, label.to_string()));
+    }
+    let mut expected = Vec::new();
+    for (name, y) in [("Basic", 688.0), ("Advanced", 528.0)] {
+        runs.push((45.0, y, name.to_string()));
+        let mut row = vec![name.to_string()];
+        for (x, label) in [(105.0, "Left"), (325.0, "Right")] {
+            let lines = prose(label, x, y, 12);
+            row.push(texts(&lines).join(" "));
+            runs.extend(lines);
+        }
+        expected.push(row);
+    }
+    runs.push((42.0, 355.0, "Outside the table".to_string()));
+    for (x, y, text) in runs {
+        content += &format!("BT /F1 10 Tf {x} {y} Td ({text}) Tj ET\n");
+    }
+    for (dimensions, matrix) in [("612 792", ""), ("792 612", "0 1 -1 0 792 0 cm\n")] {
+        let bytes = audit_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".into(),
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {dimensions}] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>"
+            ),
+            audit_stream(&format!("{matrix}{content}")),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman >>".into(),
+        ]);
+        let blocks = crate::pdf::parse(&bytes).expect("parse").blocks;
+        let [before, Block::Table { headers, rows, .. }, after] = blocks.as_slice() else {
+            panic!("expected a caption, one table and a note ({dimensions}): {blocks:?}");
+        };
+        assert_eq!(before.body_text(), "Table of duties");
+        assert_eq!(headers, &["Tier", "Governance", "Management"]);
+        assert_eq!(rows, &expected);
+        assert_eq!(after.body_text(), "Outside the table");
+    }
 }
 
 /// Two tables side by side, written one after the other: a line with a wide

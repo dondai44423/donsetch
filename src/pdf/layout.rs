@@ -57,8 +57,7 @@ pub struct PageLines {
     /// The lines set in columns that shared rows, by `order`: the run of the
     /// stream that wrote each one, and the edges of its column.
     pub columns: HashMap<u32, (usize, f32, f32)>,
-    /// Pixel-engine fusion results (regions, rules, trust). None when the
-    /// rasterizer was skipped for this page.
+    /// Drawn borders, glyph trust and any regions found in rendered pixels.
     pub fusion: Option<crate::pdf::fusion::FusionData>,
 }
 
@@ -103,8 +102,7 @@ fn normalize_glyph(cp: char, out: &mut String) {
     }
 }
 
-/// Assemble one page's chars into horizontal lines (Rot::Horiz bucket
-/// only for now; vertical lanes arrive with vertical-CJK support).
+/// Assemble horizontal lines in the canonical page frame.
 pub fn assemble(page: PageChars) -> PageLines {
     let mut chars: Vec<&PdfChar> = page
         .chars
@@ -216,13 +214,21 @@ pub fn assemble(page: PageChars) -> PageLines {
     for row in &mut rows {
         row.sort_by(|a, b| a.x0.total_cmp(&b.x0).then(a.order.cmp(&b.order)));
     }
-    let columns = split_columns(&mut rows, &runs, page.height);
+    let columns = if runs.is_empty() || rows.len() < 10 {
+        Columns::new()
+    } else {
+        split_columns(&mut rows, &runs, page.height)
+    };
 
     // Materialize each row into a Line (drop empty-text artifacts:
     // space glyphs / kern dummies produce geometry but no text).
     for row in rows {
         let mut line = build_line(&row, page.index);
         if line.text.trim().is_empty() {
+            continue;
+        }
+        if columns.is_empty() {
+            out.lines.push(line);
             continue;
         }
         // The line goes with the run that wrote most of it.
@@ -256,6 +262,8 @@ struct Piece {
     gap: f32,
     /// Where the previous line of the same run ends.
     above: f32,
+    /// Wide columns of fixed-width numbers still belong to their rows.
+    has_letters: bool,
 }
 
 /// The left and right edges of the columns that each run wrote.
@@ -282,8 +290,8 @@ fn column_of(columns: &Columns, run: usize, x: (f32, f32), size: f32) -> Option<
 ///
 /// Failure modes, stated: columns that share fewer than ten rows, or that the
 /// stream writes row by row across the page, stay joined. Columns written out
-/// of order read in that order. A table written column by column is cut if most
-/// of its lines are as full as those of prose.
+/// of order read in that order. A borderless table of full-width prose can
+/// still look like two columns.
 fn split_columns(rows: &mut Vec<Vec<&PdfChar>>, runs: &[u32], height: f32) -> Columns {
     let mut above = vec![f32::MAX; runs.len() + 1];
     let mut pieces: Vec<Vec<Piece>> = Vec::with_capacity(rows.len());
@@ -298,6 +306,9 @@ fn split_columns(rows: &mut Vec<Vec<&PdfChar>>, runs: &[u32], height: f32) -> Co
                 Some(p) if p.run == run => {
                     p.gap = p.gap.max(c.x0 - p.x1);
                     p.x1 = p.x1.max(c.x1);
+                    if !p.has_letters {
+                        p.has_letters = c.cp.is_alphabetic();
+                    }
                 }
                 _ => line.push(Piece {
                     run,
@@ -307,6 +318,7 @@ fn split_columns(rows: &mut Vec<Vec<&PdfChar>>, runs: &[u32], height: f32) -> Co
                     size: c.size,
                     gap: 0.0,
                     above: above[run],
+                    has_letters: c.cp.is_alphabetic(),
                 }),
             }
         }
@@ -327,12 +339,18 @@ fn split_columns(rows: &mut Vec<Vec<&PdfChar>>, runs: &[u32], height: f32) -> Co
     }
     // Ten lines or more, wider than a cell, most of them after a full line.
     let is_prose = |side: &Vec<&Piece>| {
+        if side.len() < 10 || side.iter().filter(|p| p.has_letters).count() * 2 < side.len() {
+            return false;
+        }
         let edge = side.iter().fold(f32::MIN, |x, p| x.max(p.x1));
         let width: f32 = side.iter().map(|p| (p.x1 - p.x0) / p.size).sum();
         let room = side.iter().filter(|p| edge - p.above >= 3.0 * p.size);
-        side.len() >= 10 && width >= 12.0 * side.len() as f32 && room.count() * 2 < side.len()
+        width >= 12.0 * side.len() as f32 && room.count() * 2 < side.len()
     };
     pairs.retain(|_, sides| sides.iter().all(is_prose));
+    if pairs.is_empty() {
+        return Columns::new();
+    }
     let mut columns = Columns::new();
     for side in pairs.values().flatten() {
         let edges = side.iter().fold((f32::MAX, f32::MIN), |(x0, x1), p| {
@@ -548,7 +566,10 @@ fn build_line(cluster: &[&PdfChar], page_index: usize) -> Line {
             // Close the word BEFORE a space so the geometry measures
             // just the word. Normalization alone loses all but its last
             // token when a table cell contains a non-breaking space.
-            let break_here = if word_space(c.cp) {
+            // If glyphs touch within each cell (as in OCR), the only
+            // measurable gap is the gutter. It cannot set its own threshold.
+            let gutter = c.ocr && gap > prev_size.max(c.size);
+            let break_here = if word_space(c.cp) || gutter {
                 true
             } else if pair_cjk {
                 false
@@ -893,7 +914,7 @@ fn small_ink(cp: char) -> bool {
 }
 
 /// Han + Kana + fullwidth CJK forms (no word spaces in these scripts).
-fn is_han_kana(cp: char) -> bool {
+pub(super) fn is_han_kana(cp: char) -> bool {
     let c = cp as u32;
     matches!(c,
         0x2E80..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF

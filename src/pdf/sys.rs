@@ -255,6 +255,18 @@ unsafe extern "C" {
     pub fn FPDFPage_CountObjects(page: FpdfPage) -> c_int;
     pub fn FPDFPage_GetObject(page: FpdfPage, index: c_int) -> FpdfPageobject;
     pub fn FPDFPageObj_GetType(object: FpdfPageobject) -> c_int;
+    pub fn FPDFPageObj_GetBounds(
+        object: FpdfPageobject,
+        left: *mut c_float,
+        bottom: *mut c_float,
+        right: *mut c_float,
+        top: *mut c_float,
+    ) -> c_int;
+    pub fn FPDFPath_GetDrawMode(
+        path: FpdfPageobject,
+        fillmode: *mut c_int,
+        stroke: *mut c_int,
+    ) -> c_int;
     pub fn FPDFImageObj_GetRenderedBitmap(
         document: FpdfDocument,
         page: FpdfPage,

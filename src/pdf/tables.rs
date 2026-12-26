@@ -1,19 +1,7 @@
-//! Tables 2.0 : pixel-fused structure detection.
-//!
-//! v1 guessed columns from text gaps alone. v2 never guesses: every cut
-//! must be backed by evidence, and the evidence is ranked:
-//!
-//!   1. **Rule grid** (pixel-verified): h/v rule lines crossing the zone.
-//!      Rules define bands (rows): multi-line cells stay one cell, and a
-//!      vertical cut that doesn't cover a band is a colspan in that row.
-//!   2. **Whitespace channels** (pixel-verified): full-height zero-ink
-//!      gutters inside the candidate zone. Borderless tables.
-//!   3. **Text-gap consensus** (v1, kept): midpoint clusters needing ≥50%
-//!      row votes.
-//!
-//! A cut needs TWO sources when anything pixel-backed exists, or the v1
-//! text-vote bar otherwise. Degradation rule unchanged: weak consensus →
-//! prose, never garbage.
+//! A complete grid drawn in the page can group wrapped cells before
+//! paragraph classification. Otherwise look for recurring gaps, rendered
+//! rules and whitespace channels within each run of text. Partial rules
+//! can indicate merged cells. Keep prose when the evidence is weak.
 
 use super::fusion::FusionData;
 use super::layout::Line;
@@ -54,6 +42,156 @@ pub fn detect(lines: &[Line], fusion: Option<&FusionData>) -> Vec<Found> {
         }
     }
     out
+}
+
+/// Closed, regular grids drawn with paths. Coordinates include the outer
+/// borders. Keep partial dividers and merged cells on the usual table path.
+#[derive(Clone, Debug)]
+pub(super) struct Grid {
+    xs: Vec<f32>,
+    ys: Vec<f32>,
+}
+
+// Report generators often draw each edge one cell at a time. Bridge the
+// width of a thin border at a junction, but never infer a missing edge.
+fn joined(mut lines: Vec<[f32; 3]>) -> Vec<[f32; 3]> {
+    lines.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+    let mut out: Vec<[f32; 3]> = Vec::new();
+    for [axis, start, end] in lines {
+        if let Some([prev, begin, stop]) = out.last_mut()
+            && (axis - *prev).abs() < 0.25
+            && start <= *stop + 2.0
+            && end >= *begin - 2.0
+        {
+            *begin = begin.min(start);
+            *stop = stop.max(end);
+        } else {
+            out.push([axis, start, end]);
+        }
+    }
+    out
+}
+
+pub(super) fn grids(paths: Vec<[f32; 4]>) -> Vec<Grid> {
+    let mut horizontal = Vec::new();
+    let mut vertical = Vec::new();
+    for [x0, y0, x1, y1] in paths {
+        if y1 - y0 <= 2.0 && x1 - x0 >= 8.0 {
+            horizontal.push([(y0 + y1) * 0.5, x0, x1]);
+        } else if x1 - x0 <= 2.0 && y1 - y0 >= 6.0 {
+            vertical.push([(x0 + x1) * 0.5, y0, y1]);
+        }
+    }
+    if horizontal.len() < 4 || vertical.len() < 3 {
+        return Vec::new();
+    }
+    let horizontal = joined(horizontal);
+    let vertical = joined(vertical);
+    let mut grids: Vec<Grid> = Vec::new();
+    for pair in horizontal.windows(2) {
+        let [top, left, right] = pair[0];
+        let [bottom, l, r] = pair[1];
+        if bottom - top < 6.0 || (left - l).abs() > 2.0 || (right - r).abs() > 2.0 {
+            continue;
+        }
+        let first = vertical.partition_point(|v| v[0] < left - 2.0);
+        let xs: Vec<_> = vertical[first..]
+            .iter()
+            .take_while(|v| v[0] <= right + 2.0)
+            .filter(|&&[_, y0, y1]| y0 <= top + 2.0 && y1 >= bottom - 2.0)
+            .map(|v| v[0])
+            .take(26)
+            .collect();
+        if !(3..=25).contains(&xs.len())
+            || (xs[0] - left).abs() > 2.0
+            || (xs[xs.len() - 1] - right).abs() > 2.0
+            || xs.windows(2).any(|w| w[1] - w[0] < 8.0)
+        {
+            continue;
+        }
+        if let Some(g) = grids.last_mut()
+            && g.ys.last() == Some(&top)
+            && g.xs == xs
+        {
+            g.ys.push(bottom);
+        } else {
+            grids.push(Grid {
+                xs,
+                ys: vec![top, bottom],
+            });
+        }
+    }
+    grids.retain(|g| g.ys.len() >= 4);
+    grids
+}
+
+/// Column reading can place a note below a grid between two of its cells.
+/// Validate each table before moving any lines. A chart beside a column
+/// must not interrupt the reading order of that column.
+pub(super) fn from_grids(lines: &mut [Line], grids: &[Grid]) -> Vec<Found> {
+    if grids.is_empty() {
+        return Vec::new();
+    }
+    let mid = |l: &Line| (l.y0 + l.y1) * 0.5;
+    let mut groups = vec![Vec::new(); grids.len()];
+    for line in lines.iter() {
+        let y = mid(line);
+        let i = grids.partition_point(|g| g.ys[g.ys.len() - 1] <= y);
+        if grids.get(i).is_some_and(|g| y >= g.ys[0]) {
+            groups[i].push(line);
+        }
+    }
+    let mut tables = Vec::new();
+    for (grid, run) in grids.iter().zip(groups) {
+        let len = run.len();
+        if let Some(block) = grid.table(run) {
+            tables.push((grid, len, block));
+        }
+    }
+    if tables.is_empty() {
+        return Vec::new();
+    }
+    // Stable sort keeps the order of prose outside the accepted grids.
+    lines.sort_by_key(|l| {
+        let y = mid(l);
+        let i = tables.partition_point(|(g, ..)| g.ys[g.ys.len() - 1] <= y);
+        i * 2 + usize::from(tables.get(i).is_some_and(|(g, ..)| y >= g.ys[0]))
+    });
+    tables
+        .into_iter()
+        .map(|(g, len, block)| Found {
+            start: lines.partition_point(|l| mid(l) < g.ys[0]),
+            len,
+            block,
+        })
+        .collect()
+}
+
+impl Grid {
+    fn table(&self, mut run: Vec<&Line>) -> Option<Block> {
+        if run.len() < 3
+            || run.iter().any(|l| {
+                // Mixed-direction lines need the full line's bidi context.
+                l.words.is_empty()
+                    || l.x0 < self.xs[0] - 1.0
+                    || l.x1 > self.xs[self.xs.len() - 1] + 1.0
+                    || l.text.chars().any(super::rotate::is_rtl_char)
+            })
+        {
+            return None;
+        }
+        run.sort_by(|a, b| a.y0.total_cmp(&b.y0).then(a.x0.total_cmp(&b.x0)));
+        let cuts: Vec<_> = self.xs[1..self.xs.len() - 1]
+            .iter()
+            .map(|&x| Cut {
+                x,
+                extent: None,
+                votes: 1,
+            })
+            .collect();
+        let bands: Vec<_> = self.ys.windows(2).map(|w| (w[0], w[1])).collect();
+        fill_cells(run.into_iter(), &cuts, &bands, Boundaries::Paths)
+    }
 }
 
 /// A row candidate: multiple words with at least one wide interior gap.
@@ -221,8 +359,28 @@ fn build_table(run: &[Line], fusion: Option<&FusionData>) -> Option<Block> {
     if bands.len() < 2 {
         return None;
     }
+    let source = if rule_grid {
+        Boundaries::Pixels
+    } else {
+        Boundaries::Text
+    };
+    fill_cells(run.iter(), &cuts, &bands, source)
+}
 
-    // ---- assign words into (band, col) -------------------------------------
+#[derive(PartialEq)]
+enum Boundaries {
+    Text,
+    Pixels,
+    Paths,
+}
+
+fn fill_cells<'a>(
+    run: impl Iterator<Item = &'a Line>,
+    cuts: &[Cut],
+    bands: &[(f32, f32)],
+    source: Boundaries,
+) -> Option<Block> {
+    let ncols = cuts.len() + 1;
     // Per band, the active cuts are those whose rule extent COVERS THE
     // WHOLE BAND; a rule that starts/ends mid-band is a colspan there.
     // A merged cell occupies the first of its columns. Retain the
@@ -244,10 +402,10 @@ fn build_table(run: &[Line], fusion: Option<&FusionData>) -> Option<Block> {
     let mut table = vec![vec![String::new(); ncols]; bands.len()];
     let mut straddle = 0usize;
     let mut total_words = 0usize;
-    for (i, line) in run.iter().enumerate() {
+    for (i, line) in run.enumerate() {
         // Grid bands partition the zone. Assign each line once, even
         // when several physical lines share a row.
-        let bi = if rule_grid {
+        let bi = if source != Boundaries::Text {
             let cy = (line.y0 + line.y1) * 0.5;
             let index = bands.partition_point(|&(_, end)| end <= cy);
             let &(start, end) = bands.get(index)?;
@@ -268,6 +426,9 @@ fn build_table(run: &[Line], fusion: Option<&FusionData>) -> Option<Block> {
                 .find(|&&(_, x)| x <= mid)
                 .map_or(0, |&(col, _)| col);
             if acuts.iter().any(|&(_, c)| w.x0 < c - 0.5 && w.x1 > c + 0.5) {
+                if source == Boundaries::Paths {
+                    return None;
+                }
                 straddle += 1;
             }
             if !table[bi][col].is_empty() {
@@ -285,6 +446,15 @@ fn build_table(run: &[Line], fusion: Option<&FusionData>) -> Option<Block> {
         return None;
     }
     if straddle * 3 > total_words.max(1) {
+        return None;
+    }
+    if source == Boundaries::Paths
+        && (cells[0].iter().any(String::is_empty)
+            || cells
+                .iter()
+                .skip(1)
+                .all(|r| r.iter().filter(|s| !s.is_empty()).count() < 2))
+    {
         return None;
     }
 
@@ -337,6 +507,34 @@ mod tests {
             hyphen: None,
             page: 0,
         }
+    }
+
+    #[test]
+    fn open_borders_and_words_across_a_divider_are_not_a_grid_table() {
+        let mut paths: Vec<_> = [0., 20., 40., 60.].map(|y| [0., y, 150., y + 1.]).into();
+        paths.extend([
+            [0., 0., 1., 60.],
+            [149., 0., 150., 60.],
+            [75., 0., 76., 26.],
+            [75., 34., 76., 60.],
+        ]);
+        assert!(grids(paths.clone()).is_empty());
+        paths.push([75., 26., 76., 34.]);
+        let closed = grids(paths);
+        let mut rows = [4., 24., 44.].map(|y| row(vec![("A", 5., 40.), ("B", 90., 130.)], y, 10.));
+        assert_eq!(from_grids(&mut rows, &closed).len(), 1);
+        rows[1] = row(vec![("continuous", 50., 100.)], 24., 10.);
+        assert!(from_grids(&mut rows, &closed).is_empty());
+
+        // An unrelated second column must stay together beside the grid.
+        let mut columns = vec![];
+        for (x, label) in [(10., "left"), (180., "right")] {
+            for y in [-20., 4., 24., 44., 64.] {
+                columns.push(row(vec![(label, x, x + 30.)], y, 10.));
+            }
+        }
+        assert!(from_grids(&mut columns, &closed).is_empty());
+        assert!(columns[..5].iter().all(|l| l.text == "left"));
     }
 
     #[test]

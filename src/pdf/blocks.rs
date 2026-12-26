@@ -140,6 +140,9 @@ fn earned_headings(ordered_by_page: &[Vec<Line>], ctx: &FontCtx) -> Option<Earne
 fn column_prose(pages: &[PageLines], ordered_by_page: &[Vec<Line>]) -> HashSet<(usize, u16, u32)> {
     let mut prose = HashSet::new();
     for (page, lines) in pages.iter().zip(ordered_by_page) {
+        if page.columns.is_empty() {
+            continue;
+        }
         let mut runs: BTreeMap<usize, BTreeMap<(u16, u32), usize>> = BTreeMap::new();
         for l in lines {
             if let Some((run, ..)) = page.columns.get(&l.order) {
@@ -157,7 +160,11 @@ fn column_prose(pages: &[PageLines], ordered_by_page: &[Vec<Line>]) -> HashSet<(
 }
 
 /// Classify the ordered lines of all pages into semantic blocks.
-pub fn classify(pages: &[PageLines], ordered_by_page: &[Vec<Line>], ctx: &FontCtx) -> Vec<Block> {
+pub fn classify(
+    pages: &[PageLines],
+    ordered_by_page: &mut [Vec<Line>],
+    ctx: &FontCtx,
+) -> Vec<Block> {
     let mut blocks: Vec<Block> = Vec::new();
     let n_pages = pages.len();
     let mut ctx = ctx.clone();
@@ -166,13 +173,29 @@ pub fn classify(pages: &[PageLines], ordered_by_page: &[Vec<Line>], ctx: &FontCt
     let ctx = &ctx;
 
     for pi in 0..n_pages {
-        let lines = &ordered_by_page[pi];
-        if lines.is_empty() {
+        if ordered_by_page[pi].is_empty() {
             continue;
         }
         let fusion = pages[pi].fusion.as_ref();
         let boundary = blocks.len();
-        classify_page_fused(lines, ctx, n_pages > 1, &mut blocks, fusion);
+        // A grid can contain several paragraphs in a single cell.
+        let tables = fusion
+            .map(|f| tables::from_grids(&mut ordered_by_page[pi], &f.grids))
+            .unwrap_or_default();
+        let lines = &ordered_by_page[pi];
+        let mut start = 0;
+        for table in tables {
+            classify_page_fused(
+                &lines[start..table.start],
+                ctx,
+                n_pages > 1,
+                &mut blocks,
+                fusion,
+            );
+            blocks.push(table.block);
+            start = table.start + table.len;
+        }
+        classify_page_fused(&lines[start..], ctx, n_pages > 1, &mut blocks, fusion);
         if pi > 0
             && pages[pi - 1].index + 1 == pages[pi].index
             && let Some(prev) = ordered_by_page[pi - 1].last()

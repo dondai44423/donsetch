@@ -1,7 +1,6 @@
 //! DonSheet : the PDF extraction engine.
 //!
-//! Bytes in, DonSift blocks out. See `design/pdf.md` for the full
-//! architecture. This module owns: the PDFium FFI boundary (`sys` +
+//! Bytes in, DonSift blocks out. This module owns the PDFium FFI boundary (`sys` +
 //! `engine`), the geometry pipeline (line assembly, reading order,
 //! furniture), semantic block classification, and the honest-flag
 //! detection (encrypted / scanned / corrupt / vertical).
@@ -134,7 +133,6 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
         max_pages,
     };
     let mut pages: Vec<layout::PageLines> = Vec::new();
-    let mut raw_chars_total = 0usize;
     let mut all_widgets: Vec<(usize, forms::FormWidget)> = Vec::new();
     let mut rotated_pages = 0usize;
     let mut page_rotations: std::collections::HashMap<usize, f32> =
@@ -142,16 +140,16 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
     let (raw, ()) = match engine::load_document(bytes, &opts, |input| {
         let engine::PageInput {
             chars,
+            mut rules,
             bitmap,
             widgets,
         } = input;
-        raw_chars_total += chars.chars.len();
         // Trust audit BEFORE canonicalization (rotation does not change it,
         // but freeze the conceptual order: audit the raw stream).
         let trust = fusion::glyph_trust(&chars);
         // Orientation canonicalization: one pipeline for every frame.
         let mut chars = chars;
-        let rot = rotate::canonicalize(&mut chars);
+        let rot = rotate::canonicalize(&mut chars, &mut rules);
         if let Some(q) = rot {
             rotated_pages += 1;
             page_rotations.insert(chars.index, q);
@@ -176,21 +174,16 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
             (_, b) => b,
         };
         let mut pl = layout::assemble(chars);
-        pl.fusion = bitmap
+        let mut evidence = bitmap
             .as_ref()
             .map(|bmp| fusion::analyze_pixels(bmp, &pl))
-            .map(|mut f| {
-                f.garbage_ratio = trust;
-                f
-            })
-            .or_else(|| {
-                // No pixels (text-rich page) : still track glyph trust
-                // for garbage detection (PUA glyph soup pages).
-                Some(fusion::FusionData {
-                    garbage_ratio: trust,
-                    ..Default::default()
-                })
-            });
+            .unwrap_or_default();
+        evidence.garbage_ratio = trust;
+        // Preserve interactive fields and their selection state as widgets.
+        if widgets.is_empty() {
+            evidence.grids = tables::grids(rules);
+        }
+        pl.fusion = Some(evidence);
         for w in widgets {
             all_widgets.push((pl.index, w));
         }
@@ -609,15 +602,6 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
     let all_lines: Vec<&layout::Line> = ordered_by_page.iter().flat_map(|v| v.iter()).collect();
     let ctx = blocks::font_ctx(&all_lines);
 
-    // Semantic blocks.
-    if dbg {
-        crate::diag!("[parse] classify start");
-    }
-    let doc_blocks = blocks::classify(&pages, &ordered_by_page, &ctx);
-    if dbg {
-        crate::diag!("[parse] classify end: {} blocks", doc_blocks.len());
-    }
-
     // Language sniff on the produced text.
     let mut sample = String::new();
     for l in all_lines.iter().take(400) {
@@ -628,6 +612,15 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
         }
     }
     let lang_info = crate::extract::language::detect_from_text(&sample);
+
+    // Semantic blocks.
+    if dbg {
+        crate::diag!("[parse] classify start");
+    }
+    let doc_blocks = blocks::classify(&pages, &mut ordered_by_page, &ctx);
+    if dbg {
+        crate::diag!("[parse] classify end: {} blocks", doc_blocks.len());
+    }
 
     let meta = Meta {
         title: raw.meta.title.clone(),

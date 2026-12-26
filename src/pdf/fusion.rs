@@ -37,9 +37,11 @@ impl RegionPt {
     }
 }
 
-/// Everything the pixel pass learned about a page.
+/// Page geometry from drawn paths and rendered pixels, plus glyph trust.
 #[derive(Clone, Debug, Default)]
 pub struct FusionData {
+    /// Complete rectangular grids drawn directly in the PDF.
+    pub(super) grids: Vec<super::tables::Grid>,
     /// Visual block regions (text blocks, figures-with-captions, full
     /// table grids), reading-order sorted.
     pub regions: Vec<RegionPt>,
@@ -158,6 +160,7 @@ pub fn analyze_pixels(bmp: &PageBitmap, lines: &PageLines) -> FusionData {
 
     FusionData {
         regions,
+        grids: Vec::new(),
         rules_h,
         rules_v,
         garbage_ratio: 1.0, // filled in by the caller from glyph_trust

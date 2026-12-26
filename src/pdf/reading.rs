@@ -272,8 +272,10 @@ pub fn columns_in_order(lines: Vec<Line>, columns: &HashMap<u32, (usize, f32, f3
     }
     // Nothing comes between the halves of a word split at a line end.
     for i in (0..out.len()).rev() {
-        let rest = out[i].hyphen.and_then(|h| h.checked_add(1));
-        let next = out[i + 1..].iter().position(|l| Some(l.order) == rest);
+        let Some(rest) = out[i].hyphen.and_then(|h| h.checked_add(1)) else {
+            continue;
+        };
+        let next = out[i + 1..].iter().position(|l| l.order == rest);
         if let Some(n) = next {
             out[i..=i + n].rotate_left(1);
         }

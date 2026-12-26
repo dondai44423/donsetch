@@ -1,23 +1,14 @@
 //! Orientation canonicalization: one pipeline for every orientation.
 //!
-//! Vertical CJK, rotated sidebars, sideways table headers : every extractor
-//! special-cases these and loses. DonSheet takes a different position:
-//! a rotated page is the same document in a different coordinate frame.
-//! Glyph matrices already tell us the angle. So we ROTATE THE FRAME back
-//! to canonical horizontal : glyphs AND the rasterized bitmap together :
-//! and let the single unified pipeline run. There is no "vertical code
-//! path"; vertical documents just work.
-//!
-//! Locked rule: canonicalization happens BEFORE line assembly
-//! (layout::assemble) so nothing downstream ever knows.
+//! Align glyphs, table rules and pixels before line assembly. Rotated
+//! text carries an angle. Upright vertical CJK needs the direction of
+//! the text stream as well.
 
 #![allow(dead_code)]
 use super::engine::PageChars;
 
-/// Decide and apply frame canonicalization. Returns Some(rotation degrees
-/// applied, clockwise) when the page was rotated, None when already
-/// canonical (or too mixed to decide : honesty lane).
-pub fn canonicalize(pc: &mut PageChars) -> Option<f32> {
+/// Return the frame rotation in counter-clockwise degrees, if any.
+pub fn canonicalize(pc: &mut PageChars, rules: &mut [[f32; 4]]) -> Option<f32> {
     if pc.chars.is_empty() {
         return None;
     }
@@ -27,9 +18,29 @@ pub fn canonicalize(pc: &mut PageChars) -> Option<f32> {
     // must never pick a quarter (round() at the 45° boundary breaks this
     // without the distance check).
     let mut mass = [0f32; 4]; // ccw quarters: 0,90,180,270
+    let mut glyphs = 0;
+    let mut down = 0;
+    let mut prev: Option<&super::engine::PdfChar> = None;
     for c in &pc.chars {
         if c.cp.is_whitespace() {
             continue;
+        }
+        glyphs += 1;
+        if c.angle.abs() < 15.0
+            && super::layout::is_han_kana(c.cp)
+            && !matches!(c.cp, '\u{ff00}'..='\u{ff65}')
+        {
+            if let Some(p) = prev {
+                let size = c.size.max(p.size);
+                let dx = (c.x0 + c.x1 - p.x0 - p.x1).abs() * 0.5;
+                let dy = (c.y0 + c.y1 - p.y0 - p.y1) * 0.5;
+                if dx < 0.4 * size && (0.4 * size..=1.3 * size).contains(&dy) {
+                    down += 1;
+                }
+            }
+            prev = Some(c);
+        } else {
+            prev = None;
         }
         let a = c.angle.rem_euclid(360.0);
         let q = ((a / 90.0).round() as i32).rem_euclid(4);
@@ -73,6 +84,13 @@ pub fn canonicalize(pc: &mut PageChars) -> Option<f32> {
         .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
         .map(|(i, m)| (i, *m))
         .unwrap();
+    // Vertical-rl sets upright glyphs from top to bottom, right column
+    // first. Require sustained adjacent steps across most of the page,
+    // so a short label or a side note cannot rotate horizontal prose.
+    if winner == 0 && down >= 8 && down * 3 >= glyphs * 2 {
+        rotate_frame(pc, rules, 1.0);
+        return Some(90.0);
+    }
     if winner == 0 || wmass / total < 0.6 {
         // Already canonical, or mixed (rotated sidebar in landscape doc) :
         // leave it; mixed cases stay honest via the vertical note.
@@ -85,7 +103,7 @@ pub fn canonicalize(pc: &mut PageChars) -> Option<f32> {
     // PDF matrices use y-up coordinates; glyph boxes use y-down. A
     // positive PDF text angle therefore needs the inverse screen turn.
     let ccw = ((4 - winner) % 4) as f32;
-    rotate_frame(pc, ccw);
+    rotate_frame(pc, rules, ccw);
     Some(ccw * 90.0)
 }
 
@@ -96,31 +114,24 @@ pub fn canonicalize(pc: &mut PageChars) -> Option<f32> {
 ///   (x, y) -> (H - y, x)     [270°]
 /// where W,H are the ORIGINAL page width/height. The page dims themselves
 /// swap for odd turns.
-fn rotate_frame(pc: &mut PageChars, quarters: f32) {
+fn rotate_frame(pc: &mut PageChars, rules: &mut [[f32; 4]], quarters: f32) {
     let q = quarters as i32 % 4;
     if q == 0 {
         return;
     }
     let (w, h) = (pc.width, pc.height);
+    let turn = |[x0, y0, x1, y1]: [f32; 4]| match q {
+        1 => [y0, w - x1, y1, w - x0],
+        2 => [w - x1, h - y1, w - x0, h - y0],
+        3 => [h - y1, x0, h - y0, x1],
+        _ => [x0, y0, x1, y1],
+    };
+    for rule in rules {
+        *rule = turn(*rule);
+    }
     for c in pc.chars.iter_mut() {
-        let (nx0, ny0, nx1, ny1) = match q {
-            1 => (c.y0, w - c.x1, c.y1, w - c.x0),
-            2 => (w - c.x1, h - c.y1, w - c.x0, h - c.y0),
-            3 => (h - c.y1, c.x0, h - c.y0, c.x1),
-            _ => (c.x0, c.y0, c.x1, c.y1),
-        };
-        if let Some([x0, y0, x1, y1]) = c.spacing_box {
-            c.spacing_box = Some(match q {
-                1 => [y0, w - x1, y1, w - x0],
-                2 => [w - x1, h - y1, w - x0, h - y0],
-                3 => [h - y1, x0, h - y0, x1],
-                _ => [x0, y0, x1, y1],
-            });
-        }
-        c.x0 = nx0;
-        c.x1 = nx1;
-        c.y0 = ny0;
-        c.y1 = ny1;
+        [c.x0, c.y0, c.x1, c.y1] = turn([c.x0, c.y0, c.x1, c.y1]);
+        c.spacing_box = c.spacing_box.map(turn);
         c.angle = 0.0; // canonical now; assemble() filters angled chars
         c.rt = true;
     }
@@ -267,7 +278,7 @@ mod tests {
             ch('本', 150.0, 66.0, 162.0, 78.0, 90.0, 12.0),
             ch('語', 150.0, 50.0, 162.0, 62.0, 90.0, 12.0),
         ]);
-        let rotated = canonicalize(&mut pc);
+        let rotated = canonicalize(&mut pc, &mut []);
         assert_eq!(rotated, Some(270.0));
         // The column must now run left-to-right.
         assert_eq!(pc.chars[0].x0, 306.0);
@@ -282,9 +293,38 @@ mod tests {
     }
 
     #[test]
+    fn upright_vertical_text_reads_down_the_right_column_first() {
+        let mut chars = Vec::new();
+        for (x, text) in [(150., "これは縦書きの文です。"), (110., "次の段落です。")]
+        {
+            for (i, cp) in text.chars().enumerate() {
+                let y = 30.0 + i as f32 * 12.0;
+                chars.push(ch(cp, x, y, x + 10., y + 10., 0., 12.));
+            }
+        }
+        let mut pc = page(chars);
+        assert_eq!(canonicalize(&mut pc, &mut []), Some(90.));
+        let assembled = crate::pdf::layout::assemble(pc);
+        let text: Vec<_> = assembled.lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(text, ["これは縦書きの文です。", "次の段落です。"]);
+    }
+
+    #[test]
+    fn columns_of_full_width_digits_are_not_vertical_prose() {
+        let mut chars = Vec::new();
+        for x in [150., 110., 70.] {
+            for (i, cp) in "１２３４".chars().enumerate() {
+                let y = 30. + i as f32 * 12.;
+                chars.push(ch(cp, x, y, x + 10., y + 10., 0., 12.));
+            }
+        }
+        assert_eq!(canonicalize(&mut page(chars), &mut []), None);
+    }
+
+    #[test]
     fn horizontal_page_is_untouched() {
         let mut pc = page(vec![ch('a', 10.0, 20.0, 16.0, 30.0, 0.0, 10.0)]);
-        assert_eq!(canonicalize(&mut pc), None);
+        assert_eq!(canonicalize(&mut pc, &mut []), None);
         assert_eq!(pc.chars[0].x0, 10.0);
         assert!(!pc.chars[0].rt);
     }

@@ -361,6 +361,8 @@ impl Default for LoadOpts {
 /// requested via LoadOpts.
 pub struct PageInput {
     pub chars: PageChars,
+    /// Thin painted paths in page coordinates, including on text-only pages.
+    pub(super) rules: Vec<[f32; 4]>,
     /// Rasterized page (transient : treat as scratch, extract what you
     /// need during the sink call).
     pub bitmap: Option<super::pixels::PageBitmap>,
@@ -603,13 +605,33 @@ where
             let width = FPDF_GetPageWidthF(page) as f32;
             let height = FPDF_GetPageHeightF(page) as f32;
 
-            // Image-object count (scanned detection).
+            // Collect thin table borders during the existing object walk.
+            // Text-rich pages often have these and no bitmap.
             let mut images = 0usize;
+            let mut rules = Vec::new();
             let nobj = FPDFPage_CountObjects(page);
             for oi in 0..nobj.clamp(0, 4096) {
                 let obj = FPDFPage_GetObject(page, oi);
-                if !obj.is_null() && FPDFPageObj_GetType(obj) == FPDF_PAGEOBJ_IMAGE {
-                    images += 1;
+                if obj.is_null() {
+                    continue;
+                }
+                match FPDFPageObj_GetType(obj) {
+                    FPDF_PAGEOBJ_IMAGE => images += 1,
+                    FPDF_PAGEOBJ_PATH if opts.want_pixels => {
+                        let (mut l, mut b, mut r, mut t) = (0.0, 0.0, 0.0, 0.0);
+                        let (mut fill, mut stroke) = (0, 0);
+                        if FPDFPageObj_GetBounds(obj, &mut l, &mut b, &mut r, &mut t) != 0
+                            && [l, r, b, t, height].iter().all(|v| v.is_finite())
+                            && l <= r
+                            && b <= t
+                            && (r - l).min(t - b) <= 2.0
+                            && FPDFPath_GetDrawMode(obj, &mut fill, &mut stroke) != 0
+                            && (fill != 0 || stroke != 0)
+                        {
+                            rules.push([l, height - t, r, height - b]);
+                        }
+                    }
+                    _ => {}
                 }
             }
 
@@ -764,6 +786,7 @@ where
             let char_count = chars.len();
             let needs_pixels = char_count < 200 || images > 0;
             pages_out.push(page_sink(PageInput {
+                rules,
                 chars: PageChars {
                     index: pi,
                     width,
