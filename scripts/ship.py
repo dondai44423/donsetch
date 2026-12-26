@@ -107,7 +107,8 @@ def main(version):
         sys.exit("ship: this commit is already on master. Check the existing run with just runs.")
     # A failed push leaves the local commit ready for a normal retry.
     subprocess.run(["git", "push", "-q", "origin", "HEAD"], check=True)
-    print(f"v{version} pushed. CI checks all platforms before publishing. Check this commit with just runs.")
+    print(f"v{version} pushed. Linux and Windows must pass before publication. Mac builds can follow.")
+    print("Check publication with just runs. A queued Mac does not hold up the release.")
 
 
 if __name__ == "__main__":

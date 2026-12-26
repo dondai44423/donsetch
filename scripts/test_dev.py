@@ -13,6 +13,7 @@ from build_runner import build_runner
 import changes
 import retry_ci
 import release_assets as release
+import runs
 import ship
 from changes import classify
 from dev import UNITS, select
@@ -267,6 +268,29 @@ class TestReleaseAssets(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "conflict"):
                 release.upload_mac("v1.0.0")
             upload.assert_not_called()
+
+
+class TestReleaseStatus(unittest.TestCase):
+    def test_published_release_keeps_its_own_delayed_mac_run_after_master_moves(self):
+        ci = {"workflowName": "CI", "event": "push", "databaseId": 1, "url": "ci-url",
+              "status": "queued", "conclusion": "", "attempt": 1}
+        npm = {**ci, "workflowName": "npm publish", "event": "workflow_dispatch", "conclusion": "success"}
+        original = [ci, {**npm, "displayTitle": "npm publish v1.0.0", "url": "primary"}]
+        later = [{**npm, "displayTitle": "macOS checksums v1.0.1", "url": "unrelated"},
+                 {**npm, "displayTitle": "macOS checksums v1.0.0", "url": "late-mac"}]
+        jobs = {"jobs": [{"name": "publish", "conclusion": "success"},
+                         {"name": "build (darwin-x64)", "conclusion": "", "status": "queued"}]}
+
+        def response(*args):
+            if args[1] == "api":
+                return json.dumps(jobs)
+            return json.dumps(later if "--workflow" in args else original)
+
+        with mock.patch.object(runs, "output", side_effect=response):
+            report = "\n".join(runs.report("abc", "v1.0.0"))
+        for expected in ("release published", "darwin-x64", "primary", "late-mac"):
+            self.assertIn(expected, report)
+        self.assertNotIn("unrelated", report)
 
 
 class TestShip(unittest.TestCase):

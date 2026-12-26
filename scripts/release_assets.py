@@ -245,7 +245,7 @@ def verify(tag, mode, dest):
         pin = pins["assets"][name]
         check(sha(path) == pin["sha256"], f"digest mismatch: {name}")
         check(inspect(platform, path) == pin, f"payload mismatch: {name}")
-        if mode in ("verify", "darwin", "recovery"):
+        if mode in ("verify", "darwin", "primary"):
             subprocess.run([*verify_args, path], check=True)
     if mode in ("npm", "darwin"):
         pkg = Path("npm/package.json")
@@ -318,7 +318,7 @@ def recover_npm(tag, run_id):
     check(npm_metadata(version) is None, f"donsetch@{version} is already published")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        pins = verify(tag, "recovery", root / "release")
+        pins = verify(tag, "primary", root / "release")
         subprocess.run(["gh", "run", "download", run_id, "-R", REPO,
                         "-n", f"npm-recovery-{tag}", "-D", root / "package"], check=True)
         archive, bundle = verify_npm_package(root / "package", pins)
@@ -346,14 +346,17 @@ if __name__ == "__main__":
         verify(value, op, Path(args[0]))
     elif op == "recover-npm":
         recover_npm(value, *args)
-    elif op in ("verify", "repack"):
+    elif op in ("verify", "primary", "repack"):
         with tempfile.TemporaryDirectory() as tmp:
-            pins = verify(value, "verify", Path(tmp))
+            pins = verify(value, "primary" if op == "primary" else "verify", Path(tmp))
             if op == "repack":
                 platform = args[0]
                 pack(platform, Path("target/dist-thin"), Path(tmp))
                 name = archive_name(platform)
                 check(sha(Path(tmp) / name) == pins["assets"][name]["sha256"], "rebuild differs")
-            print(f"Verified {value} at {pins['commit']}")
+            print(f"Verified {value} at {pins['commit']} ({len(pins['assets'])} archives)")
+            if op == "primary" and pins.get("deferred"):
+                print("Excluded from this check (separate Mac delivery): " + ", ".join(pins["deferred"]))
     else:
-        raise SystemExit("expected pack, manifest, npm, docker, verify, recover-npm or repack")
+        raise SystemExit("expected pack, manifest, manifest-mac, upload-mac, npm, docker, darwin, "
+                         "primary, verify, recover-npm or repack")

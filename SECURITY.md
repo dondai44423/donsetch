@@ -47,6 +47,8 @@ From a trusted checkout with the release tag fetched, run `just verify-release v
 
 If a Mac build finishes later, the first signed manifest explicitly lists its archive under `deferred`. Only those files can appear in `checksums-darwin.json`. This second manifest and its inventory must verify against the same workflow, version and commit. Full verification requires all five archives. The first publication and its signatures stay unchanged.
 
+While a Mac is queued, `just verify-primary <tag>` runs the same checks on every archive in the first publication. It names any Mac archives excluded from the check. Use `just verify-release <tag>` to cover those downloads too.
+
 For a single download, use `gh attestation verify donsetch-linux-x64.tar.gz -R dondai44423/donsetch --signer-workflow dondai44423/donsetch/.github/workflows/ci.yml --source-ref refs/heads/master`. To check an installed copy, compare `sha256sum /path/to/donsetch` with the file hash in the verified manifest for that platform. A checksum downloaded alongside an archive alone cannot authenticate it.
 
 ### Who publishes what
