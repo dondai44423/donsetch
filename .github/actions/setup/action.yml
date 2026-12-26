@@ -11,9 +11,6 @@ inputs:
   components:
     description: Extra rustup components, space separated (clippy rustfmt).
     default: ""
-  reuse-tools:
-    description: Skip tools already installed by the platform suite on this runner.
-    default: "false"
 
 outputs:
   cache-hit:
@@ -30,7 +27,6 @@ runs:
     # spelled in three places and only one of them was the file a developer's
     # own cargo reads.
     - name: Rust toolchain
-      if: inputs.reuse-tools != 'true'
       shell: bash
       env:
         COMPONENTS: ${{ inputs.components }}
@@ -45,21 +41,20 @@ runs:
         RUSTUP_TOOLCHAIN="$ch" rustc -vV
 
     - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
-      if: inputs.reuse-tools != 'true'
       with:
         go-version: '1.27.5'
         cache: false
 
     - name: NASM (Linux)
-      if: inputs.reuse-tools != 'true' && runner.os == 'Linux'
+      if: runner.os == 'Linux'
       shell: bash
       run: sudo apt-get update -o Acquire::Retries=5 && sudo apt-get install -y --no-install-recommends nasm
     - name: NASM (macOS)
-      if: inputs.reuse-tools != 'true' && runner.os == 'macOS'
+      if: runner.os == 'macOS'
       shell: bash
       run: brew install nasm
     - name: NASM (Windows)
-      if: inputs.reuse-tools != 'true' && runner.os == 'Windows'
+      if: runner.os == 'Windows'
       shell: cmd
       run: choco install nasm -y
 
@@ -75,7 +70,6 @@ runs:
     # The Ubuntu 22.04 release image defaults to Python 3.10. dep-hash
     # reads Cargo manifests with tomllib, available since Python 3.11.
     - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
-      if: inputs.reuse-tools != 'true'
       with:
         python-version: '3.12'
     - name: Cache key
@@ -90,10 +84,11 @@ runs:
         vendor=$(git rev-parse HEAD:crates/fetch/vendor)
         prefix="v1-${{ inputs.lane }}-$vendor-$rc-"
         echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
-        # Keep a compiled fetch library only in binary builds. A fetch edit
+        # Binary builds and platform suites use the fetch library without
+        # running its own test binaries. A fetch edit
         # falls back to the common dependencies and gets a new exact key.
         key="$prefix$dep"
-        if [[ "${{ inputs.lane }}" == build-* ]]; then
+        if [[ "${{ inputs.lane }}" == build-* || "${{ inputs.lane }}" == test-windows-* || "${{ inputs.lane }}" == test-macos-* ]]; then
           key="$key-$(git rev-parse HEAD:crates/fetch)"
         fi
         echo "key=$key" >> "$GITHUB_OUTPUT"

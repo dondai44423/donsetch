@@ -56,7 +56,7 @@ def retry(event):
     path = f"actions/runs/{run_id}"
     run = get(path)
     if (run["path"] != ".github/workflows/ci.yml" or run["status"] != "completed"
-            or run["conclusion"] != "failure" or run["head_sha"] != event["head_sha"]
+            or run["conclusion"] not in ("failure", "cancelled") or run["head_sha"] != event["head_sha"]
             or run["run_attempt"] != event["run_attempt"]):
         print("Run was replaced or is no longer a failed CI attempt.")
         return
@@ -65,7 +65,12 @@ def retry(event):
     if len(result["jobs"]) != result["total_count"]:
         raise SystemExit("Incomplete job list. Refusing to retry.")
     missing = unassigned_jobs(result["jobs"])
-    if not missing or not current_head(run):
+    # A release still owes its Mac archives after master moves on. Retry
+    # only its unassigned jobs, never the successful publisher.
+    published = run["event"] == "push" and run["head_branch"] == "master" and any(
+        job["name"] == "publish" and job["conclusion"] == "success" for job in result["jobs"]
+    )
+    if not missing or not (published or current_head(run)):
         print("No isolated runner allocation failure on a current revision.")
         return
     if attempt >= MAX_ATTEMPTS:

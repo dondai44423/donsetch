@@ -1,0 +1,100 @@
+name: Build release archive
+description: Compile a native binary, check the installed payload and upload its archive.
+inputs:
+  name:
+    description: Platform name for the release archive
+    required: true
+  features:
+    description: Cargo feature flags for this platform
+    required: true
+  rustflags:
+    description: Target-specific Rust compiler flags
+    default: ''
+runs:
+  using: composite
+  steps:
+    - id: setup
+      uses: ./.github/actions/setup
+      with:
+        lane: build-${{ inputs.name }}
+    - name: Build (dist-thin)
+      shell: bash
+      env:
+        # x86_64: the baseline ISA (SSE2, no AVX), so the code runs on emulated
+        # and older CPUs. ONNX Runtime's AVX is handled by dynamic loading.
+        RUSTFLAGS: ${{ inputs.rustflags }}
+      run: |
+        bash scripts/ci-compile.sh cargo build --profile dist-thin --locked ${{ inputs.features }}
+
+    - name: QEMU (non-AVX gate)
+      if: inputs.name == 'linux-x64'
+      shell: bash
+      run: sudo apt-get install -y --no-install-recommends qemu-user binutils
+    - name: Stage app-local Windows runtime
+      if: inputs.name == 'win32-x64'
+      shell: pwsh
+      run: ./scripts/windows-runtime.ps1 -Destination target/dist-thin
+    - name: Stage native Bladebro (v4.9.1)
+      shell: bash
+      run: |
+        set -euo pipefail
+        tag="v4.9.1"
+        case "${{ inputs.name }}" in
+          linux-x64)    asset="bladebro-linux-x64";       out="bladebro";     sha="f01a4f9b987f53b8c4a92e129fadd626b01bc1b16edb79d324f0a1ba83ba9a6a" ;;
+          linux-arm64)  asset="bladebro-linux-arm64";     out="bladebro";     sha="ebff3f91728a9f0e79bcc80d2c734fd57b0577cf515b4794c4b189ea8156059f" ;;
+          darwin-arm64) asset="bladebro-darwin-arm64";    out="bladebro";     sha="f5a2e97514539bf1fad21e00433f5d6281cd92ceb85300d1ba430e80dd103b8a" ;;
+          darwin-x64)   asset="bladebro-darwin-x64";      out="bladebro";     sha="e1816b0cfcf530afc0d1b1a43278aaa7542b3f5f4a2e146634451dc5d35dac89" ;;
+          win32-x64)    asset="bladebro-windows-x64.exe"; out="bladebro.exe"; sha="50d6f07108501b4ca6c04f1d5926c060143259ff61b823e56b32de1156b3f643" ;;
+          *) echo "::error::unsupported matrix platform ${{ inputs.name }}"; exit 1 ;;
+        esac
+        url="https://github.com/dondai44423/bladebro/releases/download/${tag}/${asset}"
+        curl -fSL --proto '=https' --proto-redir '=https' \
+          --retry 5 --retry-all-errors --retry-delay 3 \
+          --connect-timeout 20 --speed-time 30 --speed-limit 1024 \
+          -o "target/dist-thin/${out}" "$url"
+        if command -v sha256sum >/dev/null 2>&1; then
+          echo "${sha}  target/dist-thin/${out}" | sha256sum -c -
+        else
+          echo "${sha}  target/dist-thin/${out}" | shasum -a 256 -c -
+        fi
+        case "${{ inputs.name }}" in
+          win32-x64) ;;
+          *) chmod 0755 "target/dist-thin/${out}" ;;
+        esac
+    - name: Payload gates
+      env:
+        CI: 'true'
+      shell: bash
+      run: sh scripts/gates.sh ${{ inputs.name }} target/dist-thin
+
+    - name: Extract text with the release PDF worker
+      shell: bash
+      run: python3 scripts/check_pdf.py target/dist-thin
+
+    - name: Package deterministic archive
+      shell: bash
+      run: python3 scripts/release_assets.py pack ${{ inputs.name }}
+    # The runner's Chrome and network affect this nightly measurement.
+    # A network failure here should only warn.
+    - name: Stealth parity (nightly, Linux)
+      if: inputs.name == 'linux-x64' && github.event_name == 'schedule'
+      continue-on-error: true
+      shell: bash
+      run: timeout 10m ./target/dist-thin/donsetch doctor --stealth --parity --json | head -40
+
+    - uses: ./.github/actions/save-cache
+      if: success() && github.event_name != 'pull_request' && steps.setup.outputs.cache-hit != 'true'
+      with:
+        lane: build-${{ inputs.name }}
+        key: ${{ steps.setup.outputs.cache-key }}
+        profile: dist-thin
+
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      with:
+        name: donsetch-${{ inputs.name }}
+        path: |
+          donsetch-${{ inputs.name }}.tar.gz
+          donsetch-${{ inputs.name }}.tar.gz.sha256
+        if-no-files-found: error
+        retention-days: 7
+        compression-level: 0  # Already compressed tarballs.

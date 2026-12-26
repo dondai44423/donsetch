@@ -1,5 +1,6 @@
 """Guard the fast path against silently selecting the wrong test binary."""
 
+import json
 import os
 import subprocess
 import tempfile
@@ -11,6 +12,7 @@ from build_runner import build_runner
 
 import changes
 import retry_ci
+import release_assets as release
 import ship
 from changes import classify
 from dev import UNITS, select
@@ -74,6 +76,26 @@ class TestRouting(unittest.TestCase):
 
 
 class TestWorkflow(unittest.TestCase):
+    def test_mac_availability_cannot_block_a_merge_or_the_first_publication(self):
+        ci = (Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml").read_text()
+        def job(name):
+            return ci.split(f"\n  {name}:\n", 1)[1].split("\n  # ──", 1)[0]
+        for name in ("gate", "publish"):
+            needs = next(line.strip() for line in job(name).splitlines() if "needs:" in line)
+            self.assertEqual(needs, "needs: [plan, lint, npm, test, build]")
+        self.assertNotIn("macos-", job("build").split("\n  mac:\n")[0])
+        self.assertIn("needs: [plan, publish, mac]", job("publish-mac"))
+        # Exercise the actual shell that emits the matrix, including the
+        # release case where all other platform checks are enabled.
+        matrix = ci.split("          tests='[", 1)[1].split("          {\n", 1)[0]
+        for event in ("pull_request", "push", "schedule", "workflow_dispatch"):
+            script = "tests='[" + matrix + '\n echo "$tests"'
+            tests = json.loads(subprocess.check_output(["bash", "-eu", "-c", script],
+                               env={**os.environ, "platforms": "true", "EVENT": event}))
+            names = {t["name"] for t in tests}
+            self.assertTrue({"linux-x86_64", "windows-x86_64"} <= names)
+            self.assertEqual("macos-arm64" in names, event in ("schedule", "workflow_dispatch"))
+
     def test_unrelated_readmes_do_not_turn_a_docs_push_into_a_full_build(self):
         readmes = {"crates/fetch/README.md", "docs/architecture.md", "npm/README.md"}
         for dirty, expected in [(readmes, {"README.md"}), (readmes | {"src/main.rs"}, None)]:
@@ -170,6 +192,19 @@ class TestRunnerRecovery(unittest.TestCase):
             retry_ci.retry(self.run)
             post.assert_not_called()
 
+    def test_unassigned_mac_can_finish_after_the_release_and_a_newer_push(self):
+        run = {**self.run, "conclusion": "cancelled"}
+        jobs = [self.mac, {"name": "publish", "conclusion": "success"},
+                {"name": "gate", "conclusion": "success"}]
+        data = {"actions/runs/42": run,
+                "actions/runs/42/attempts/2/jobs?per_page=100": {"total_count": 3, "jobs": jobs},
+                "check-runs/10/annotations": self.notes}
+        with mock.patch.dict(os.environ, GITHUB_REPOSITORY="owner/project"), \
+             mock.patch.object(retry_ci, "get", side_effect=data.__getitem__), \
+             mock.patch.object(subprocess, "run") as post:
+            retry_ci.retry(run)
+            post.assert_called_once()
+
     def test_never_retry_a_real_failure_or_an_ordinary_cancellation(self):
         with mock.patch.object(retry_ci, "get", return_value=self.notes) as get:
             for jobs in ([self.gate], [{**self.mac, "runner_id": 7}],
@@ -195,6 +230,43 @@ class TestRunnerRecovery(unittest.TestCase):
                 retry_ci.retry(run)
             self.assertFalse(retry_ci.current_head({**run, "head_sha": "old"}))
             post.assert_not_called()
+
+
+class TestReleaseAssets(unittest.TestCase):
+    def test_missing_macs_do_not_hold_back_a_complete_linux_and_windows_release(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            for name in set(" ".join(release.PLATFORMS.values()).split()):
+                (dest / name).write_text(name)
+            for platform in ["linux-x64", "linux-arm64"]:
+                release.pack(platform, dest, dest)
+            with self.assertRaisesRegex(SystemExit, "win32-x64"):
+                release.select_assets(dest)
+            for platform, missing in [("win32-x64", release.MACS), ("darwin-x64", {"darwin-arm64"}),
+                                      ("darwin-arm64", set())]:
+                release.pack(platform, dest, dest)
+                ready = release.select_assets(dest)
+                self.assertEqual(set(ready), set(release.PLATFORMS) - missing)
+                assets = {release.archive_name(p): {} for p in ready}
+                pins = {"assets": assets, "deferred": [release.archive_name(p) for p in missing]}
+                self.assertEqual(set(release.deferred_platforms(pins)), missing)
+            (dest / release.archive_name("darwin-arm64")).write_bytes(b"damaged")
+            with self.assertRaisesRegex(SystemExit, "bad checksum"):
+                release.select_assets(dest)
+            del assets[release.archive_name("linux-arm64")]
+            with self.assertRaisesRegex(SystemExit, "unexpected release platform"):
+                release.deferred_platforms({"assets": assets, "deferred": [release.archive_name("linux-arm64")]})
+
+    def test_resume_never_replaces_a_published_mac_archive(self):
+        archive = release.archive_name("darwin-arm64")
+        existing = {"assets": [{"name": archive, "digest": "sha256:" + "0" * 64}]}
+        with mock.patch.object(release, "run", return_value=json.dumps(existing)), \
+             mock.patch.object(Path, "read_text", return_value=json.dumps({"assets": {archive: {}}})), \
+             mock.patch.object(release, "sha", return_value="1" * 64), \
+             mock.patch.object(subprocess, "run") as upload:
+            with self.assertRaisesRegex(SystemExit, "conflict"):
+                release.upload_mac("v1.0.0")
+            upload.assert_not_called()
 
 
 class TestShip(unittest.TestCase):

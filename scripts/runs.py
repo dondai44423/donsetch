@@ -14,13 +14,15 @@ def output(*command):
 def report(commit):
     result = json.loads(output(
         "gh", "run", "list", "--commit", commit, "--limit", "100",
-        "--json", "workflowName,event,databaseId,conclusion,status,url,attempt",
+        "--json", "workflowName,displayTitle,event,databaseId,conclusion,status,url,attempt",
     ))
-    wanted = {"CI": "push", "npm publish": "workflow_dispatch",
+    wanted = {"CI": "push", "npm publish": "workflow_dispatch", "macOS checksums": "workflow_dispatch",
               "Docker publish (GHCR)": "workflow_dispatch"}
     latest = {}
     for run in result:
         name = run["workflowName"]
+        if name == "npm publish" and run["displayTitle"].startswith("macOS checksums"):
+            name = "macOS checksums"
         if run["event"] == wanted.get(name):
             latest.setdefault(name, run)
     if not latest:
@@ -34,16 +36,18 @@ def report(commit):
         attempt = run["attempt"]
         suffix = f" (attempt {attempt})" if attempt > 1 else ""
         lines.append(f"{name}  {state}{suffix}  {run['url']}")
-        if state not in ("success", "cancelled", "skipped"):
+        if state not in ("success", "skipped"):
             job_id = str(run["databaseId"])
             jobs = json.loads(output("gh", "run", "view", job_id, "--json", "jobs"))["jobs"]
             for job in jobs:
+                if job["name"] == "publish" and job["conclusion"] == "success":
+                    lines.append("  GitHub release published. Remaining Mac jobs run independently.")
                 if job["conclusion"] in ("success", "skipped"):
                     continue
                 step = next((s["name"] for s in (job.get("steps") or [])
                              if s["conclusion"] == "failure" or s["status"] == "in_progress"), "")
                 lines.append(f"  {job['name']}  {job['conclusion'] or job['status']}  {step}".rstrip())
-            if state == "failure":
+            if state in ("failure", "cancelled"):
                 if name == "CI" and attempt < MAX_ATTEMPTS and any(
                     job["conclusion"] == "cancelled" and not job.get("steps") for job in jobs
                 ):

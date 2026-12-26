@@ -1,4 +1,5 @@
 name: npm publish
+run-name: ${{ inputs.darwin && 'macOS checksums' || 'npm publish' }} ${{ inputs.tag }}
 
 permissions: {}
 
@@ -10,6 +11,10 @@ on:
         description: 'Release tag to publish (default: the newest published release)'
         required: false
         type: string
+      darwin:
+        description: 'Publish only the deferred macOS pins for this release'
+        type: boolean
+        default: false
       verify_only:
         description: 'Check the published package and GitHub identity without publishing'
         type: boolean
@@ -23,6 +28,7 @@ jobs:
     outputs:
       published: ${{ steps.upload.outputs.published }}
       tag: ${{ steps.release.outputs.tag }}
+      deferred: ${{ steps.release.outputs.deferred }}
     permissions:
       contents: read
       attestations: read
@@ -53,6 +59,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
+          DARWIN: ${{ inputs.darwin }}
         run: |
           if [ -z "$TAG" ]; then
             TAG=$(gh api "repos/$GITHUB_REPOSITORY/releases" \
@@ -64,7 +71,10 @@ jobs:
           fi
           cp scripts/release_assets.py "$RUNNER_TEMP/"
           git switch --detach "refs/tags/$TAG"
-          python3 -I "$RUNNER_TEMP/release_assets.py" npm "$TAG" "$RUNNER_TEMP/verified"
+          mode=npm
+          if [ "$DARWIN" = true ]; then mode=darwin; fi
+          python3 -I "$RUNNER_TEMP/release_assets.py" "$mode" "$TAG" "$RUNNER_TEMP/verified"
+          node -p '"deferred=" + !!require("./npm/package.json").donsetchRelease.deferred' >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Copy LICENSE into npm package
@@ -123,6 +133,7 @@ jobs:
           case "$VERSION" in
             *-*) DIST_TAG=$(printf '%s' "${VERSION#*-}" | cut -d. -f1) ;;
           esac
+          if [[ "$VERSION" == *-darwin.0 ]]; then DIST_TAG=darwin; fi
           echo "publishing donsetch@$VERSION under dist-tag $DIST_TAG"
           npm publish "$RUNNER_TEMP/package/donsetch-$VERSION.tgz" --registry https://registry.npmjs.org/ --ignore-scripts --provenance --access public --tag "$DIST_TAG"
           echo "published=true" >> "$GITHUB_OUTPUT"
@@ -200,7 +211,9 @@ jobs:
   notify-downstream:
     name: notify downstream repositories
     needs: publish
-    if: needs.publish.outputs.published == 'true'
+    # Downstream clients require a complete release. When the Mac pins
+    # arrived separately, announce it from the second publication only.
+    if: needs.publish.outputs.published == 'true' && needs.publish.outputs.deferred != 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Dispatch release notifications

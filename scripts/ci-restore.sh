@@ -9,12 +9,14 @@ prefix="v1-$LANE-$vendor-${compiler:0:8}-"
     exit 1
 }
 paths=(crates/fetch/vendor)
-if [[ "$LANE" == build-* ]]; then
+if [[ "$LANE" == build-* || "$LANE" == test-windows-* || "$LANE" == test-macos-* ]]; then
     if [[ "$RESTORED_KEY" == "$EXPECTED_KEY" && "$RESTORED_KEY" == *-"$(git rev-parse HEAD:crates/fetch)" ]]; then
         paths=(crates/fetch)
     else
         # A dependency or fetch change keeps only the common dependencies.
-        cargo clean -p donsetch-fetch --profile dist-thin
+        profile=fast
+        if [[ "$LANE" == build-* ]]; then profile=dist-thin; fi
+        cargo clean -p donsetch-fetch --profile "$profile"
     fi
 fi
 git diff --exit-code HEAD -- "${paths[@]}"

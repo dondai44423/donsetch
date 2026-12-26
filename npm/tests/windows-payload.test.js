@@ -29,7 +29,14 @@ test('Windows payload gate requires app-local CRT and accepts the complete paylo
   assert.match(result.stdout, /msvcp140.dll missing beside the binary/);
   const runtimes = ['msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcruntime140_1.dll'];
   const updater = fs.readFileSync(join(repo, 'src/cli/update.rs'), 'utf8');
-  const workflow = fs.readFileSync(join(repo, '.github/workflows/ci.yml'), 'utf8');
+  const pipeline = fs.readFileSync(join(repo, '.github/workflows/ci.yml'), 'utf8');
+  const windows = pipeline.split('\n  build:\n')[1].split('\n  mac:\n')[0];
+  assert.match(windows, /name: win32-x64/);
+  assert.match(windows, /uses: \.\/\.github\/actions\/build\s/);
+  const workflow = fs.readFileSync(join(repo, '.github/actions/build/action.yml'), 'utf8');
+  assert.match(workflow, /scripts\/windows-runtime\.ps1/);
+  assert.match(workflow, /sh scripts\/gates\.sh/);
+  assert.match(workflow, /python3 scripts\/check_pdf\.py/);
   assert.match(workflow, /python3 scripts\/release_assets\.py pack/);
   const packaging = fs.readFileSync(join(repo, 'scripts/release_assets.py'), 'utf8');
   const staging = fs.readFileSync(join(repo, 'scripts/windows-runtime.ps1'), 'utf8');

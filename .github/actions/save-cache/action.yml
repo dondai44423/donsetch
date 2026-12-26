@@ -18,13 +18,12 @@ inputs:
 runs:
   using: composite
   steps:
-    # The product always embeds the current commit. Only release jobs
-    # retain the fetch library, keyed by the complete fetch source tree.
+    # Retain the fetch library only in lanes keyed by its source tree.
     - name: Drop this workspace's own artifacts
       shell: bash
       run: |
         packages=(-p donsetch -p donsetch-units)
-        if [[ "${{ inputs.lane }}" != build-* ]]; then
+        if [[ "${{ inputs.lane }}" != build-* && "${{ inputs.lane }}" != test-windows-* && "${{ inputs.lane }}" != test-macos-* ]]; then
           packages+=(-p donsetch-fetch)
         fi
         cargo clean "${packages[@]}" --profile "${{ inputs.profile }}"

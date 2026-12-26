@@ -5,6 +5,7 @@ import base64
 import gzip
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -25,6 +26,9 @@ PLATFORMS = {
 }
 MANIFEST = "checksums.json"
 SBOM = "donsetch.cdx.json"
+MAC_MANIFEST = "checksums-darwin.json"
+MAC_SBOM = "donsetch-darwin.cdx.json"
+MACS = {p for p in PLATFORMS if p.startswith("darwin-")}
 
 
 def check(ok, message):
@@ -88,10 +92,27 @@ def write(path, data):
     path.write_text(json.dumps(data, sort_keys=True, indent=2) + "\n", encoding="utf8")
 
 
-def manifest(version, public_key):
+def select_assets(dest):
+    """Only a Mac still building can be absent from the first publication."""
+    ready = []
+    for p in PLATFORMS:
+        path = dest / archive_name(p)
+        sidecar = path.with_suffix(".gz.sha256")
+        if p in MACS and not path.exists() and not sidecar.exists():
+            continue
+        check(path.is_file() and sidecar.is_file(), f"missing release files for {p}")
+        check(sidecar.read_text().strip() == f"{sha(path)}  {path.name}", f"bad checksum for {p}")
+        ready.append(p)
+    return ready
+
+
+def manifest(version, public_key, supplement=False):
     import tomllib
     dest = Path("artifacts")
-    assets = {archive_name(p): inspect(p, dest / archive_name(p)) for p in PLATFORMS}
+    selected = select_assets(dest) if not supplement else mac_artifacts(version, dest)
+    assets = {archive_name(p): inspect(p, dest / archive_name(p)) for p in selected}
+    missing = sorted(archive_name(p) for p in MACS if p not in selected)
+    sbom = MAC_SBOM if supplement else SBOM
     packages = tomllib.loads(Path("Cargo.lock").read_text(encoding="utf8"))["package"]
     components = []
     for pkg in packages:
@@ -104,12 +125,65 @@ def manifest(version, public_key):
         for name, h in pin["files"].items():
             components.append({"type": "file", "name": f"{archive}/{name}",
                                "hashes": [{"alg": "SHA-256", "content": h}]})
-    write(dest / SBOM, {"bomFormat": "CycloneDX", "specVersion": "1.5", "version": 1,
+    write(dest / sbom, {"bomFormat": "CycloneDX", "specVersion": "1.5", "version": 1,
                         "metadata": {"component": {"type": "application", "name": "donsetch",
                                                    "version": version}}, "components": components})
-    write(dest / MANIFEST, {"version": version, "commit": run("git", "rev-parse", "HEAD"),
-                            "tagKey": Path(public_key).read_text().strip(),
-                            "sbom": sha(dest / SBOM), "assets": assets})
+    pins = {"version": version, "commit": run("git", "rev-parse", "HEAD"),
+            "sbom": sha(dest / sbom), "assets": assets}
+    if not supplement:
+        pins["tagKey"] = Path(public_key).read_text().strip()
+        if missing:
+            pins["deferred"] = missing
+        if os.getenv("GITHUB_OUTPUT"):
+            with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                print(f"deferred={'true' if missing else 'false'}", file=output)
+    write(dest / (MAC_MANIFEST if supplement else MANIFEST), pins)
+
+
+def mac_artifacts(version, dest):
+    """Fetch only the missing Mac archives, from this exact release run."""
+    dest.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        base = verify("v" + version, "index", Path(tmp))
+    check(base["commit"] == run("git", "rev-parse", "HEAD"), "release commit changed")
+    selected = deferred_platforms(base)
+    check(selected, "release has no outstanding Mac archives")
+    for platform in selected:
+        subprocess.run(["gh", "run", "download", os.environ["GITHUB_RUN_ID"],
+                        "-n", f"donsetch-{platform}", "-D", dest], check=True)
+        filename = archive_name(platform)
+        check((dest / (filename + ".sha256")).read_text().strip() ==
+              f"{sha(dest / filename)}  {filename}", f"bad checksum for {platform}")
+    return selected
+
+
+def deferred_platforms(base):
+    names = base.get("deferred", [])
+    missing = [p for p in PLATFORMS if archive_name(p) in names]
+    check(isinstance(names, list) and len(names) == len(missing) and set(missing) <= MACS
+          and set(base["assets"]) == {archive_name(p) for p in PLATFORMS if p not in missing},
+          "unexpected release platform set")
+    return missing
+
+
+def upload_mac(tag):
+    """A partial upload can be resumed. Never replace a published file."""
+    validate_tag(tag)
+    dest = Path("artifacts")
+    files = [MAC_MANIFEST, MAC_SBOM]
+    for name in json.loads((dest / MAC_MANIFEST).read_text())["assets"]:
+        check(name in {archive_name(p) for p in MACS}, "unexpected Mac archive")
+        files += [name, name + ".sha256"]
+    assets = json.loads(run("gh", "api", f"repos/{REPO}/releases/tags/{tag}"))["assets"]
+    existing = {a["name"]: a["digest"] for a in assets}
+    pending = []
+    for name in files:
+        if name in existing:
+            check(existing[name] == "sha256:" + sha(dest / name), f"conflict for {name}")
+        else:
+            pending.append(dest / name)
+    if pending:
+        subprocess.run(["gh", "release", "upload", tag, *pending], check=True)
 
 
 def validate_tag(tag):
@@ -124,39 +198,65 @@ def verify(tag, mode, dest):
     verify_args = ["gh", "attestation", "verify", "--repo", REPO, "--signer-workflow",
                    f"{REPO}/.github/workflows/ci.yml", "--source-ref", "refs/heads/master",
                    "--source-digest", commit]
-    selected = [p for p in PLATFORMS if mode != "docker" or p.startswith("linux-")]
-    names = [MANIFEST, SBOM] + [archive_name(p) for p in selected]
-    subprocess.run(["gh", "release", "download", tag, "-R", REPO, "-D", dest,
-                    *(arg for name in names for arg in ("-p", name))], check=True)
-    # Allow for propagation of the attestation just submitted by the release job.
-    for attempt in range(5):
-        result = subprocess.run([*verify_args, dest / MANIFEST])
-        if result.returncode == 0:
-            break
-        if attempt == 4:
-            result.check_returncode()
-        time.sleep(6)
-    pins = json.loads((dest / MANIFEST).read_text())
-    check(pins["version"] == tag[1:] and pins["commit"] == commit, "wrong release identity")
-    check(sha(dest / SBOM) == pins["sbom"], "SBOM digest mismatch")
+    def download(names):
+        subprocess.run(["gh", "release", "download", tag, "-R", REPO, "-D", dest,
+                        *(arg for name in names for arg in ("-p", name))], check=True)
+
+    def catalog(name, sbom):
+        download([name, sbom])
+        # Newly published provenance can take a few seconds to propagate.
+        for attempt in range(5):
+            result = subprocess.run([*verify_args, dest / name])
+            if result.returncode == 0:
+                break
+            if attempt == 4:
+                result.check_returncode()
+            time.sleep(6)
+        pins = json.loads((dest / name).read_text())
+        check(pins["version"] == tag[1:] and pins["commit"] == commit, "wrong release identity")
+        check(sha(dest / sbom) == pins["sbom"], "SBOM digest mismatch")
+        return pins
+
+    pins = catalog(MANIFEST, SBOM)
+    missing = deferred_platforms(pins)
     with tempfile.TemporaryDirectory() as tmp:
         signers = Path(tmp).absolute() / "signers"
         signers.write_text(f"release {pins['tagKey']}\n")
         subprocess.run(["git", "-c", f"gpg.ssh.allowedSignersFile={signers}",
                         "verify-tag", ref], check=True)
+    if mode == "index":
+        return pins
+    selected = [p for p in PLATFORMS if p not in missing]
+    if mode == "docker":
+        selected = [p for p in selected if p.startswith("linux-")]
+    if mode == "darwin" or (missing and mode == "verify"):
+        check(missing, "no deferred Mac builds in this release")
+        extra = catalog(MAC_MANIFEST, MAC_SBOM)
+        check(set(extra["assets"]) == {archive_name(p) for p in missing}, "wrong Mac platform set")
+        if mode == "darwin":
+            pins, selected = extra, missing
+        else:
+            pins["assets"].update(extra["assets"])
+            selected += missing
+    download([archive_name(p) for p in selected])
     for platform in selected:
         name = archive_name(platform)
         path = dest / name
         pin = pins["assets"][name]
         check(sha(path) == pin["sha256"], f"digest mismatch: {name}")
         check(inspect(platform, path) == pin, f"payload mismatch: {name}")
-        if mode == "verify":
+        if mode in ("verify", "darwin", "recovery"):
             subprocess.run([*verify_args, path], check=True)
-    if mode == "npm":
+    if mode in ("npm", "darwin"):
         pkg = Path("npm/package.json")
         meta = json.loads(pkg.read_text())
         check(meta["version"] == tag[1:] and run("git", "rev-parse", "HEAD") == commit,
               "package checkout does not match the verified tag")
+        if mode == "darwin":
+            # Metadata only. No install scripts, binary entry points or latest tag.
+            meta = {k: meta[k] for k in ("name", "version", "repository", "license")}
+            meta.update(version=tag[1:] + "-darwin.0", files=[],
+                        description="Verified DonSeTch macOS release checksums")
         meta["donsetchRelease"] = pins
         write(pkg, meta)
     return pins
@@ -218,7 +318,7 @@ def recover_npm(tag, run_id):
     check(npm_metadata(version) is None, f"donsetch@{version} is already published")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        pins = verify(tag, "verify", root / "release")
+        pins = verify(tag, "recovery", root / "release")
         subprocess.run(["gh", "run", "download", run_id, "-R", REPO,
                         "-n", f"npm-recovery-{tag}", "-D", root / "package"], check=True)
         archive, bundle = verify_npm_package(root / "package", pins)
@@ -238,7 +338,11 @@ if __name__ == "__main__":
         pack(value, Path("target/dist-thin"), Path.cwd())
     elif op == "manifest":
         manifest(value, *args)
-    elif op in ("npm", "docker"):
+    elif op == "manifest-mac":
+        manifest(value, None, supplement=True)
+    elif op == "upload-mac":
+        upload_mac(value)
+    elif op in ("npm", "docker", "darwin"):
         verify(value, op, Path(args[0]))
     elif op == "recover-npm":
         recover_npm(value, *args)
