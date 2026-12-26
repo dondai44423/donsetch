@@ -245,7 +245,7 @@ Browser reads honor [Chrome startup flags](docs/setup.md#chrome-startup-flags-fo
 
 **Search ranks evidence.** Use `site:example.org/docs` to restrict results to that section. Inside a quoted phrase, `site:` stays part of the text. Quoted symbols such as `"operator<<"` stay distinct from `"operator>>"`. Sources are selected by query type, merged by measured index independence, and ranked with BM25+, RM3, and a compiled linear model for the query types where it won validation. No LLM, embeddings, or model download.
 
-**PDFs use text and pixels together.** PDFium supplies glyphs and rendered pixels from the same document. DonSeTch uses both to recover reading order, table columns, and selected form options. Scans and corrupt text regions can use optional OCR, with uncertainty marked. Set size, page and OCR limits in `donsetch settings fetch`. [PDF reads](docs/tools.md#fetch) flag unread pages as partial. A corrupt, encrypted or oversized PDF returns an error for that file, so other URLs in the batch can still succeed.
+**PDFs keep columns and tables readable.** DonSeTch uses text positions, drawn borders and rendered pixels to recover reading order, table cells and selected form options. Optional OCR reads scans and damaged text layers. Set size, page and OCR limits in `donsetch settings fetch`. [PDF reads](docs/tools.md#fetch) flag unread pages as partial. A corrupt, encrypted or oversized PDF returns an error for that file, so other URLs in the batch can still succeed.
 
 [Architecture, cache behavior, local state, and source map →](docs/architecture.md)
 

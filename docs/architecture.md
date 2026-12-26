@@ -12,7 +12,7 @@ The product at the root (`src/`) uses the fetch engine in `crates/fetch/`. A [te
 | DonSift | HTML extraction, typed content blocks, section breadcrumbs, reading views, link handles | [src/extract](../src/extract/) |
 | DonSeek | Query compilation, keyless source planning, family RRF, BM25+/RM3/LTR ranking, source ledger | [src/search](../src/search/) |
 | DonTread | Site model (`map`), topic-first planner (`plan`), v5 executor & durable jobs (`run`/`resume`), digest & `pN` handles (`get`), dossier delta (`diff`) | [src/crawl](../src/crawl/) |
-| DonSheet | PDFium glyph + pixel fusion, reading order, tables, AcroForms, optional PP-OCR | [src/pdf](../src/pdf/) |
+| DonSheet | PDFium text, paths and pixels, reading order, tables, AcroForms, optional PP-OCR | [src/pdf](../src/pdf/) |
 | Browser | Throwaway Chromium screenshots, `doctor --stealth --parity` captures, and the tier-2 render lanes (owned Bladebro browsers) | [src/browser](../src/browser/), [src/fetch/browser](../src/fetch/browser/) |
 | MCP | Stdio (with crash supervisor) and Streamable HTTP transports, client compatibility folding | [src/mcp](../src/mcp/) |
 
@@ -79,7 +79,7 @@ Google's default adapter (`google-cse`) uses the public search-element bootstrap
 ## Extraction, PDF & screenshots
 
 - **DonSift** converts HTML into typed blocks with section breadcrumbs, strips navigation furniture, and projects `must_contain`, `focus`, `toc`, `section`, or `since_last` views.
-- **DonSheet** runs fetched PDFs in up to two child processes with input, output, CPU, memory and rendering limits. Timeout or cancellation kills the worker and releases capacity after it exits. The engine fuses PDFium glyphs with rendered page pixels to recover reading order, bordered tables, and forms, invoking lazy PP-OCR (`ocr` feature) only on scanned or corrupt regions.
+- **DonSheet** runs fetched PDFs in up to two child processes with input, output, CPU, memory and rendering limits. Timeout or cancellation kills the worker and releases capacity after it exits. The reader aligns PDFium text and drawn borders before classifying tables and paragraphs. It renders pixels on demand for layout and forms, and loads PP-OCR (`ocr` feature) for scans or broken text layers.
 - **Screenshots** launch an isolated Chromium browser to return PNGs and never share state with fetch, search, or crawl.
 
 See [tools.md](tools.md) for caller contracts and [crates/fetch/README.md](../crates/fetch/README.md) for fetch internals.

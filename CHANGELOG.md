@@ -1,5 +1,18 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- PDF columns that share lines now read in sequence, so phrases in one column stay together (#545, thanks to Marco Giamberduca @MarcoG57).
+- Vertical Japanese text written with upright characters reads down the right column first and keeps sideways numbers.
+- PDF tables keep long numeric IDs paired, separate widely spaced cells in scans and use drawn borders to keep wrapped text in its row.
+- PDF reads keep sign-in instructions and tables of field names. Phrase checks ignore the source URL and reader notices. A page over the character limit makes the read partial.
+
+### Dependencies
+
+- Updated httpdate to 1.0.4, tar to 0.4.47, psl to 2.1.282 and deno_core to 0.415.0 (#543, #544).
+
 ## [5.8.5] - 2026-12-25
 
 ### Fixed
