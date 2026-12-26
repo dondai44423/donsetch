@@ -385,6 +385,8 @@ fn finish_pdf(
     if readable < parsed.page_count {
         let reason = if parsed.pages_attempted < parsed.page_count {
             "PDF page limit"
+        } else if parsed.oversized_pages > 0 {
+            "PDF per-page character limit"
         } else if loaded < parsed.pages_attempted {
             "PDF page failed to load"
         } else {

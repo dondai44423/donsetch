@@ -664,6 +664,33 @@ fn pages_past_the_cap_are_reported_not_read() {
 }
 
 #[test]
+fn pdf_character_limit_skips_only_the_oversized_page() {
+    use crate::pdf::engine::TEST_PAGE_CHARS;
+
+    let bytes = audit_pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 6 0 R >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 7 0 R >>".into(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+        audit_stream("BT /F1 12 Tf 72 700 Td (Discarded) Tj ET"),
+        audit_stream("BT /F1 12 Tf 72 700 Td (Survives) Tj ET"),
+    ]);
+    // One character over the limit, then exactly at the limit.
+    let original = TEST_PAGE_CHARS.replace(8);
+    let out = extract_pdf(&bytes);
+    TEST_PAGE_CHARS.set(original);
+    let partial = out.partial.expect("the missing page makes the PDF partial");
+    assert_eq!(partial.reason, "PDF per-page character limit");
+    assert_eq!(partial.items_found, 1);
+    assert_eq!(partial.items_total, Some(2));
+    assert_eq!(out.pdf_pages.unwrap()[0].page, 1);
+    assert!(out.markdown.contains("Survives"), "{}", out.markdown);
+    assert!(!out.markdown.contains("Discard"));
+    assert!(!out.markdown.contains("failed to load"));
+}
+
+#[test]
 fn pdf_page_cap_propagates_partial_content() {
     use crate::extract::view::{self, Term, Verdict, View};
     use crate::extract::{self, ExtractOptions};

@@ -93,8 +93,10 @@ pub struct RawDoc {
     pub meta: RawMeta,
     pub outline: Vec<OutlineItem>,
     pub page_count: usize,
-    /// Pages actually read: `page_count` capped at `MAX_PAGES`.
+    /// Pages attempted, including those skipped or unavailable.
     pub pages_read: usize,
+    /// Pages omitted in full because their text exceeded the per-page limit.
+    pub oversized_pages: usize,
 }
 
 /// Pages parsed per document. Each page is a rasterization (up to
@@ -103,6 +105,14 @@ pub struct RawDoc {
 /// thousand near-empty pages, which is hours of work for a note that
 /// says "scanned". The remainder is reported, not read.
 pub const MAX_PAGES: usize = 500;
+const MAX_PAGE_CHARS: usize = 1_048_576;
+
+// Exercise the same PDFium and partial-read paths with a small test page.
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_PAGE_CHARS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(MAX_PAGE_CHARS) };
+}
 
 /// What the wrapper itself can fail with.
 #[derive(Debug)]
@@ -550,6 +560,7 @@ where
             outline: walk_outlines(doc),
             page_count,
             pages_read,
+            oversized_pages: 0,
         };
         let mut pages_out: Vec<P> = Vec::with_capacity(pages_read);
         let mut font_index: std::collections::HashMap<String, u16> =
@@ -569,6 +580,9 @@ where
         PIXELS.set(0);
         let mut annotations = 0usize;
         let mut characters = 0usize;
+        let page_limit = MAX_PAGE_CHARS;
+        #[cfg(test)]
+        let page_limit = TEST_PAGE_CHARS.get().min(page_limit);
         for pi in 0..pages_read {
             let page = FPDF_LoadPage(doc, pi as i32);
             if page.is_null() {
@@ -614,8 +628,14 @@ where
                 if characters > 8_000_000 {
                     return Err(LoadError::Limit);
                 }
+                // A prefix could look like a complete page and turn a missing
+                // phrase into a false negative. Keep later pages independent.
+                if n > page_limit {
+                    raw.oversized_pages += 1;
+                    continue;
+                }
                 chars.reserve(n.min(262_144));
-                for i in 0..n.min(1_048_576) {
+                for i in 0..n {
                     let i32_i = i as i32;
                     let cp_raw = FPDFText_GetUnicode(tp, i32_i);
                     let cp = char::from_u32(cp_raw).unwrap_or('\0');

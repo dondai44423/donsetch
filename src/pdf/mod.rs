@@ -62,6 +62,8 @@ pub struct ParsedPdf {
     pub page_count: usize,
     /// Pages attempted before the configured page cap.
     pub pages_attempted: usize,
+    /// Attempted pages skipped because their text exceeded the per-page limit.
+    pub oversized_pages: usize,
     /// Loaded pages whose scan or broken text layer still needs OCR.
     pub unread_pages: usize,
     /// Agent-visible notes (scanned pages, unsupported lanes...).
@@ -460,11 +462,15 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
             ocr_candidates - ocr_pages
         ));
     }
-    if pages.len() < raw.pages_read {
+    if raw.oversized_pages > 0 {
         notes.push(format!(
-            "{} PDF page(s) failed to load",
-            raw.pages_read - pages.len()
+            "{} PDF page(s) skipped because they exceeded the per-page character limit",
+            raw.oversized_pages
         ));
+    }
+    let failed_pages = raw.pages_read - pages.len() - raw.oversized_pages;
+    if failed_pages > 0 {
+        notes.push(format!("{failed_pages} PDF page(s) failed to load"));
     }
 
     // ---- Tier A notes: scanned detection runs AFTER OCR arbitration. ----
@@ -661,6 +667,7 @@ pub(crate) fn parse_with(bytes: &[u8], max_pages: usize) -> Result<ParsedPdf, Pd
         outline: raw.outline,
         page_count: raw.page_count,
         pages_attempted: raw.pages_read,
+        oversized_pages: raw.oversized_pages,
         unread_pages: ocr_candidates - ocr_pages,
         notes,
         lang: lang_info.code.clone(),
