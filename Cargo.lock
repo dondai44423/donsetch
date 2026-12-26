@@ -981,9 +981,9 @@ dependencies = [
 
 [[package]]
 name = "deno_core"
-version = "0.414.0"
+version = "0.415.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d4e15856ece38597e21e95e1e4f76e078c01d9e9ea5f20f93c4cdfde8ae8812"
+checksum = "56be6e8be99ca2737ef2fbb4482dac98b5b0660cd6163a070afe3ccc803d6f84"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1047,9 +1047,9 @@ dependencies = [
 
 [[package]]
 name = "deno_ops"
-version = "0.290.0"
+version = "0.291.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d3d6b26bbb576cc7bb9576964a049541830fdfbcd2df981d852a4ba022d06c34"
+checksum = "c103502c7960e680d13ae251bd46337be2f2fb2661dfa23eadff4f03bdd5f8b3"
 dependencies = [
  "indexmap",
  "proc-macro2",
@@ -1088,9 +1088,9 @@ dependencies = [
 
 [[package]]
 name = "deno_v8"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e0198c60938e5d4ab69a4fb10089726c5a6a2bfd1160e92322ce400c95fac47c"
+checksum = "ffa406f840d80d387b835c56d5f304b0183c9a014ffdafff58346699026e8c95"
 dependencies = [
  "v8",
  "v8x",
@@ -3974,9 +3974,9 @@ dependencies = [
 
 [[package]]
 name = "serde_v8"
-version = "0.323.0"
+version = "0.324.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6349532f5adb72d8cac5d7b3dc8a894d8be494ca079bc174337189c227581cf7"
+checksum = "615fa8dbb815b1f6aa073b1b0914f23899e97082994597c0ab64f2301ea240da"
 dependencies = [
  "deno_error",
  "deno_v8",
