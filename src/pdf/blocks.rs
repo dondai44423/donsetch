@@ -12,6 +12,7 @@ use crate::extract::blocks::Block;
 
 use super::layout::{Line, PageLines};
 use super::tables;
+use std::collections::{BTreeMap, HashSet};
 
 /// Per-document font context, derived from the glyphs themselves.
 #[derive(Clone)]
@@ -23,6 +24,8 @@ pub struct FontCtx {
     /// `None` until [`classify`] has seen the document, and when no typeface
     /// earned it; a line is then judged on its shape alone.
     pub earned: Option<Earned>,
+    /// Page, font and size of the prose in columns: never a heading there.
+    pub prose: HashSet<(usize, u16, u32)>,
 }
 
 pub fn font_ctx(lines: &[&Line]) -> FontCtx {
@@ -50,6 +53,7 @@ pub fn font_ctx(lines: &[&Line]) -> FontCtx {
         body_size,
         ladder,
         earned: None,
+        prose: HashSet::new(),
     }
 }
 
@@ -95,7 +99,6 @@ pub struct Earned {
 /// entry and reads as a paragraph; no text is dropped. The first page is exempt (a
 /// title is often alone in its face), and so are numbered sections.
 fn earned_headings(ordered_by_page: &[Vec<Line>], ctx: &FontCtx) -> Option<Earned> {
-    use std::collections::BTreeMap;
     let mut fonts: BTreeMap<u16, usize> = BTreeMap::new();
     let mut sizes: BTreeMap<u32, usize> = BTreeMap::new();
     for lines in ordered_by_page {
@@ -131,14 +134,36 @@ fn earned_headings(ordered_by_page: &[Vec<Line>], ctx: &FontCtx) -> Option<Earne
     (!earned.fonts.is_empty() || !earned.sizes.is_empty()).then_some(earned)
 }
 
+/// The font and size that set most of each column. A line of a column is as
+/// short as a heading, and larger than the body where small print is most of
+/// the document.
+fn column_prose(pages: &[PageLines], ordered_by_page: &[Vec<Line>]) -> HashSet<(usize, u16, u32)> {
+    let mut prose = HashSet::new();
+    for (page, lines) in pages.iter().zip(ordered_by_page) {
+        let mut runs: BTreeMap<usize, BTreeMap<(u16, u32), usize>> = BTreeMap::new();
+        for l in lines {
+            if let Some((run, ..)) = page.columns.get(&l.order) {
+                let styles = runs.entry(*run).or_default();
+                *styles.entry((l.font, style_of(l))).or_default() += l.glyphs;
+            }
+        }
+        for styles in runs.values() {
+            if let Some((&(font, size), _)) = styles.iter().max_by_key(|(_, n)| **n) {
+                prose.insert((page.index, font, size));
+            }
+        }
+    }
+    prose
+}
+
 /// Classify the ordered lines of all pages into semantic blocks.
 pub fn classify(pages: &[PageLines], ordered_by_page: &[Vec<Line>], ctx: &FontCtx) -> Vec<Block> {
     let mut blocks: Vec<Block> = Vec::new();
     let n_pages = pages.len();
-    let ctx = &FontCtx {
-        earned: earned_headings(ordered_by_page, ctx),
-        ..ctx.clone()
-    };
+    let mut ctx = ctx.clone();
+    ctx.prose = column_prose(pages, ordered_by_page);
+    ctx.earned = earned_headings(ordered_by_page, &ctx);
+    let ctx = &ctx;
 
     for pi in 0..n_pages {
         let lines = &ordered_by_page[pi];
@@ -234,8 +259,10 @@ fn classify_page_fused(
                     }
                     break;
                 }
-                // continuation line: indented relative to the marker column
-                if l2.x0 > line.x0 + 0.5 && gap_ok(&lines[j - 1], l2) {
+                // continuation line: indented relative to the marker column,
+                // or the rest of a split word
+                let prev = &lines[j - 1];
+                if prev.hyphen.is_some() || l2.x0 > line.x0 + 0.5 && gap_ok(prev, l2) {
                     if let Some(last) = items.last_mut() {
                         let next = l2.text.trim();
                         if lines[j - 1].hyphen.is_none() {
@@ -361,6 +388,10 @@ fn continue_paragraph(prev: &Line, next: &Line, ctx: &FontCtx, multi_page: bool)
     }
     if next.mono || prev.mono {
         return false;
+    }
+    // The rest of a split word, at the head of the next column.
+    if prev.hyphen.is_some() && next.y1 < prev.y0 {
+        return true;
     }
     if list_marker(&next.text).is_some() {
         return false;
@@ -537,7 +568,7 @@ pub fn is_heading(l: &Line, ctx: &FontCtx) -> bool {
 /// Does the line look like a heading: size ladder + weight + typography signals.
 fn heading_shape(l: &Line, ctx: &FontCtx) -> bool {
     let t = l.text.trim();
-    if t.len() > 140 {
+    if t.len() > 140 || ctx.prose.contains(&(l.page, l.font, style_of(l))) {
         return false;
     }
     // A line that starts with a list marker is a list item. Never a
@@ -787,6 +818,7 @@ mod diagram_row_tests {
             body_size: 10.0,
             ladder: vec![14.0],
             earned: None,
+            prose: HashSet::new(),
         }
     }
 
@@ -881,6 +913,7 @@ mod earned_heading_tests {
             body_size: 10.0,
             ladder: vec![14.0, 20.0],
             earned: None,
+            prose: HashSet::new(),
         }
     }
 
