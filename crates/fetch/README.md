@@ -110,7 +110,7 @@ One V8 isolate mode for challenge credentials, a second data-plane DOM mode for 
 
 | Resource | Mint limit | Content-lane limit | Enforcement |
 |---|---|---|---|
-| Wall clock | 10 s (`V5_ENGINE_WALL_MS`), clamped to the encounter deadline with a 5 s measured-mint floor | 5 s default (`V5_CONTENT_WALL_MS`), raised to an 8 s ceiling when the encounter has the time; clamped to deadline | Watchdog `terminate_execution` |
+| Wall clock | 10 s (`V5_ENGINE_WALL_MS`), clamped to the encounter deadline with a 5 s measured-mint floor | Fetch allows 8 s by default, or 12 s when at least 13 s remain. A reload after a challenge gets up to 10 s. Both runs stop at the request deadline. | Watchdog `terminate_execution` |
 | Memory | 256 MB JS heap · 128 MB typed arrays · 128 MB Wasm | Same | V8 heap callback, custom allocator, Wasm page cap + OS RSS backstop |
 | Execution | 96 ops | 256 ops (`V5_CONTENT_OPS`) | Rust op counter + wall-clock pump bound |
 | Network | `http(s)` public IPs, `<= 5` redirects, 1 MB req, 8 MB/resp, 32 MB total | Same guards, 16 MB/resp, 64 MB total | Enforced in Rust ops; `Deno` global deleted before page code |
@@ -126,7 +126,7 @@ One V8 isolate mode for challenge credentials, a second data-plane DOM mode for 
 5. **Native challenge:** execute `challenge.rs` contract if matched, then re-classify.
 6. **Public interface:** query `datapath.rs` if defined for the URL (`transport: "data"`).
 7. **Mined replay:** execute stored `mine.rs` HTTP template before JS (`transport: "replay"`).
-8. **V8 program:** run the site's own program — challenge mint (AWS WAF upgrades `plain` → `chrome-local`; Cloudflare on the last allowed attempt; Akamai `sec-if-cpt`, DataDome interstitial and Reddit's token form as the class that received them) or the content lane once (`shell` on the receiving identity; `incomplete` after the last identity). A shell served to a plain client is retried as the browser class first (a shell is not the same shell to every client), and the lane's ceiling is 12 s when the caller's deadline allows it, 8 s otherwise. Cookies a response hands back are kept whether or not the session persists, and a wall that changed the cookie header is answered once more by the same identity with what it was given, before any other identity and before any program.
+8. **V8 program:** run the site's own program — challenge mint (AWS WAF upgrades `plain` → `chrome-local`; Cloudflare on the last allowed attempt; Akamai `sec-if-cpt`, DataDome interstitial and Reddit's token form as the class that received them) or the content lane once (`shell` on the receiving identity; `incomplete` after the last identity). If a plain client receives a shell, retry with a browser profile first. Cookies a response hands back are kept whether or not the session persists, and a wall that changed the cookie header is answered once more by the same identity with what it was given, before any other identity and before any program.
 9. **Remember:** merge scores, sticky route, cookies, credentials, and mined contracts to disk.
 
 | Outcome | Wall class | Action / ownership |
@@ -152,5 +152,5 @@ One V8 isolate mode for challenge credentials, a second data-plane DOM mode for 
 | `V5_STATE` | State JSON path (default `<os-cache>/donsetch/v5/state.json`; empty disables disk persistence) |
 | `V5_PERSONA` | Override built-in `personas/chrome-local.json` |
 | `V5_ENGINE_LOG` / `V5_ENGINE_DUMP_DIR` | Print touched V8 surfaces/cookies (`1`) or dump engine HTTP transcripts for inspection |
-| `V5_ENGINE_WALL_MS` / `V5_CONTENT_WALL_MS` / `V5_CONTENT_OPS` | Override mint timeout (`10000`), content-lane timeout (`5000`), or content op cap (`256`) |
+| `V5_ENGINE_WALL_MS` / `V5_CONTENT_WALL_MS` / `V5_CONTENT_OPS` | Set the mint timeout (default 10,000 ms), base content timeout (5,000 ms), or content operation cap (256). During fetch, a larger base timeout can extend the first content run up to the request deadline. A smaller value cannot shorten it. |
 | `RUSTY_V8_ARCHIVE` / `SSL_CERT_FILE` / `SSL_CERT_DIR` | Offline prebuilt V8 static archive; extra PEM trust roots |

@@ -37,7 +37,7 @@ Each profile bundles TLS, HTTP/2 settings, header set/order, and client hints. W
 
 No browser process, CSS cascade, layout, or raster runs here. Before booting V8 on an app shell (`hydrate.rs`), Stage 0 extracts inline JSON/attribute/Apollo state directly into semantic HTML without JavaScript. When V8 runs, native ES module loading and multiplexed HTTP/2 subresource calls execute the app's bundle, `synthesize.rs` fuses verified `2xx` wire payloads into graphical or collapsed DOMs, and `mine.rs` learns `Collection`, `EntityJson`, or `HtmlFragment` request blueprints per `(host, identity, URL shape)` so sibling visits replay plain HTTP without touching V8.
 
-Outside page code, `envelope.rs` enforces hard limits: 256 MB JS heap, 128 MB typed-array store, 128 MB WebAssembly memory, 96 mint / 256 content ops, one active V8 isolate per process, 10 s mint / 5 s content wall ceilings, and URL, DNS, redirect and byte limits. Up to eight concurrent transfers share one decoded-byte budget, including module loads and speculative downloads. The native cookie jar applies host, path, Secure and HttpOnly checks before exposing any cookie to scripts.
+Rust enforces the [V8 resource and time limits](../crates/fetch/README.md#7--engine-envelope-envelopers) outside page code. Only one V8 isolate runs per process. Up to eight concurrent transfers share one decoded-byte budget, including module loads and speculative downloads. The native cookie jar applies host, path, Secure and HttpOnly checks before exposing any cookie to scripts.
 
 ### Tier 2: one owned browser that renders
 

@@ -41,17 +41,19 @@ The full run files and private corpus are not distributed with the repository. T
 
 ## Five-site wall witness (5.5.7)
 
-Recorded 18 November 2026 from the same home IP with the cold product binary (`dist-thin`), two rounds per site, a fresh state directory per round. These are the five sites a 5.5.6 reader reproduced as unchanged; the run records what the caller now gets.
+The 18 November 2026 run used the same home IP, a cold `dist-thin` binary and a fresh state directory per round, without a browser or proxy. The table counts the two recorded rounds per site. The deadline was 20 seconds per read and 60 seconds for TikTok.
 
 | Site | Rounds | Result | Content | Wall clock |
 |---|---|---|---|---|
 | TikTok profile | 2 | content 2/2 | 213 chars (`97M Followers`, `469.2M Likes`) | 11.1–11.4 s |
-| LinkedIn company | 5 | content 5/5 | 6,251 chars (`34,759,394 followers`) | 1.4–1.9 s |
+| LinkedIn company | 2 | content 2/2 | 6,251 chars (`34,759,394 followers`) | 1.4–1.9 s |
 | Google SERP | 2 | incomplete 2/2 | — | 0.5 s |
 | Instagram profile | 2 | incomplete 2/2 | — | 1.0 s |
 | Best Buy search | 2 | incomplete 2/2 | — | 1.4–2.1 s |
 
-The incomplete sites are honest refusals: Google serves a JS-required notice and Best Buy a country chooser, both of which 5.5.6 returned as `content_ok` with the notice's own text. Instagram returns the real profile on the runs where its app renders it (506 chars, `686M Followers`) and the locale picker otherwise; the picker is now refused instead of served. Captures: `~/Projects/donsetch-evidence/five-2026-11-18/`. Conditions: no browser, no proxy, cold state per round, `--deadline-ms` 20 s (60 s for TikTok); TinyFish's recorded times on the same pages were 25.4 s for TikTok and 11.3 s for LinkedIn.
+Version 5.5.6 marked Google's JavaScript notice and Best Buy's country chooser as `content_ok`. Version 5.5.7 rejected both, along with Instagram's locale picker. When Instagram rendered the profile, the reader extracted 506 characters including `686M Followers`.
+
+The private evidence archive holds the captures under `five-2026-11-18/`. A separate LinkedIn smoke check also succeeded. TinyFish's recorded times on the same pages were 25.4 s for TikTok and 11.3 s for LinkedIn.
 
 ## Separate live-web field test
 
