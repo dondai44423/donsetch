@@ -14,6 +14,11 @@
 
 - Full reads reuse the document in memory. PDF pages skip unnecessary column detection and searches for split words.
 
+### Releases
+
+- Pull requests no longer wait for a Mac. Linux, Windows, npm and container releases can ship while Mac runners are queued. Late Mac downloads use separately verified checksums tied to the same release commit.
+- On macOS, an updater older than 5.8.6 can miss a delayed download. Once the archive is available, upgrade with `npm install -g donsetch@latest` or update the Hermes plugin.
+
 ### Dependencies
 
 - Updated httpdate to 1.0.4, tar to 0.4.47, psl to 2.1.282 and deno_core to 0.415.0 (#543, #544).

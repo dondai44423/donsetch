@@ -68,7 +68,9 @@ npm install -g donsetch
 donsetch setup
 ```
 
-The first `donsetch` command downloads a release binary [verified against the npm package’s SHA-256 pin](SECURITY.md#verify-a-release) (including the native Bladebro tier-2 companion) and opens the interactive agent setup UI. No install scripts to approve and no Rust toolchain needed. Linux, macOS, and Windows are supported.
+The first `donsetch` command downloads a release binary [verified against the SHA-256 checksum published on npm](SECURITY.md#verify-a-release) (including the native Bladebro tier-2 companion) and opens the interactive agent setup UI. No install scripts to approve and no Rust toolchain needed. Linux, macOS, and Windows are supported.
+
+**macOS** builds can arrive after Linux and Windows. If an older updater reports a missing checksum for a delayed Mac download, use `npm install -g donsetch@latest` once the Mac archive appears. The new launcher checks the Mac checksum for that exact release.
 
 | Platform / Agent | Install or connect |
 |---|---|
