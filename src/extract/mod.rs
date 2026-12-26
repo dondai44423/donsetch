@@ -855,7 +855,7 @@ fn downstream(
     neutral_identity: Option<String>,
     page: Option<crate::detect::substance::Verdict>,
 ) -> Result<Extracted, ExtractError> {
-    let identity = neutral_identity.unwrap_or_else(|| {
+    let mut identity = neutral_identity.unwrap_or_else(|| {
         render::render(
             meta,
             url,
@@ -930,13 +930,12 @@ fn downstream(
         None => kept,
     };
 
-    // Render markdown (frontmatter + blocks) then paginate.
-    // Fast path: when focus is unset and include_links is false (the default),
-    // `identity` was already rendered from the exact same `all_blocks` with
-    // `ExtractOptions::default()` — reuse it instead of running `collapse_repeats`
-    // and full markdown serialization a second time.
+    // Measure the unfiltered document before adding any reader notes. The
+    // default read can then reuse its buffer through to the final result.
+    let source_len = identity.len();
+    let fingerprint = crate::pages::history::PageHistory::fingerprint(&identity);
     let mut full = if opts.focus.is_none() && !opts.include_links {
-        identity.clone()
+        std::mem::take(&mut identity)
     } else {
         render::render(meta, url, &kept, opts)
     };
@@ -950,8 +949,14 @@ fn downstream(
 
     // Engine notes first (PDF scan flags etc.) : they frame any
     // other trust signal that follows.
-    for note in &notes {
-        full = format!("*[pdf: {note}]*\n\n{full}");
+    if !notes.is_empty() {
+        let mut prefix = String::new();
+        for note in notes.iter().rev() {
+            prefix.push_str("*[pdf: ");
+            prefix.push_str(note);
+            prefix.push_str("]*\n\n");
+        }
+        full.insert_str(0, &prefix);
     }
 
     // Focus miss → agent must not quote wrong content.
@@ -971,32 +976,22 @@ fn downstream(
 
     // Broad matches can cost more than a plain read once context and the
     // omission manifest are included. Preserve explicit miss/engine notes.
-    let neutral = ExtractOptions {
-        include_links: opts.include_links,
-        ..Default::default()
-    };
-    let unfocused = if opts.focus.is_some() && opts.include_links {
-        std::borrow::Cow::Owned(render::render(
-            meta,
-            url,
-            &all_blocks.iter().collect::<Vec<_>>(),
-            &neutral,
-        ))
-    } else {
-        std::borrow::Cow::Borrowed(identity.as_str())
-    };
-    if opts.focus.is_some()
-        && !focus_fell_back
-        && notes.is_empty()
-        && full.len().saturating_mul(5) > unfocused.len().saturating_mul(4)
-    {
-        full = format!(
-            "*[focus: less than 20% saving : showing full content]*\n\n{}",
-            unfocused
-        );
-        blocks_shown = blocks_total;
-        focus_omitted = false;
-        kept = all_blocks.iter().collect();
+    if opts.focus.is_some() && !focus_fell_back && notes.is_empty() {
+        let unfocused = if opts.include_links {
+            let neutral = ExtractOptions {
+                include_links: true,
+                ..Default::default()
+            };
+            render::render(meta, url, &all_blocks.iter().collect::<Vec<_>>(), &neutral)
+        } else {
+            identity
+        };
+        if full.len().saturating_mul(5) > unfocused.len().saturating_mul(4) {
+            full = format!("*[focus: less than 20% saving : showing full content]*\n\n{unfocused}");
+            blocks_shown = blocks_total;
+            focus_omitted = false;
+            kept = all_blocks.iter().collect();
+        }
     }
     // JS-shell warning: the agent must know the content
     // below is likely incomplete : the local engine could
@@ -1026,7 +1021,6 @@ fn downstream(
     // return the full page instead of the section).
     // Shell detection measures source yield, never the deliberately narrowed
     // focus projection. Otherwise a successful focus would read as a shell.
-    let source_len = identity.len();
     let density = if raw_len > 0 {
         source_len as f64 / raw_len as f64
     } else {
@@ -1073,7 +1067,12 @@ fn downstream(
         };
         full = format!("*[note: {note}]*\n\n{full}");
     }
-    let (slice, next) = paginate(&full, opts.offset, max_chars);
+    let total_chars = full.len();
+    let (slice, next) = if opts.offset == 0 && total_chars <= max_chars {
+        (full, None)
+    } else {
+        paginate(&full, opts.offset, max_chars)
+    };
     let tokens_est = slice.len() / 4;
 
     let content_kind = classify(&kept);
@@ -1086,7 +1085,7 @@ fn downstream(
         byline: meta.byline.clone(),
         published: meta.published.clone(),
         site: meta.site.clone(),
-        total_chars: full.len(),
+        total_chars,
         next_offset: next,
         blocks_total,
         blocks_shown,
@@ -1101,7 +1100,7 @@ fn downstream(
         quality,
         pdf_pages,
         images,
-        fingerprint: Some(crate::pages::history::PageHistory::fingerprint(&identity)),
+        fingerprint: Some(fingerprint),
         via: None,
         partial: None,
     })
