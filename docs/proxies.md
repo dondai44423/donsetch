@@ -17,7 +17,7 @@ donsetch proxy list
 donsetch proxy check
 ```
 
-`add` validates, tests, and saves the proxy. `check` opens a real tunnel to `api.ipify.org` and reports the exit IP and latency. An accepted TCP connection alone is not a pass.
+`add` saves a valid address even if its live check fails. `check` tests the merged pool, or the HTTPS forward proxy for `api.ipify.org` if the pool is empty. A pass requires a trusted HTTPS connection, HTTP 200 and a single IPv4 or IPv6 address. The check reports the exit IP and latency. If all checks fail, the shared IP service may be unavailable.
 
 **Restart the MCP server after editing the pool.** The pool is loaded at startup. `list` masks credentials.
 
@@ -35,7 +35,21 @@ With fetch pool rotation enabled, a host stays on its selected lane and rotates 
 
 **A pool is not an IP-concealment guarantee for crawl.** The host's initial direct request has already happened before pool lanes can take over. To exclude a host entirely, set a [local deny rule](rules.md).
 
-With private egress blocked, fetch resolves the target locally and asks the proxy for the approved IP. The original hostname stays in HTTP and TLS. That requires local DNS and a proxy that supports numeric destinations. HTTP proxies must accept CONNECT even for plaintext pages. A redirect that would change the proxy or cross a `NO_PROXY` boundary stops before sending the next request.
+## Who resolves the destination
+
+By default DonSeTch checks the site's DNS answers locally and sends an approved IP to the proxy. The HTTP Host header and TLS server name (SNI) keep the site name. In this mode HTTP proxies must accept CONNECT for plaintext pages too. A local proxy such as `http://localhost:8888` can relay public pages with private egress blocked.
+
+If the proxy log shows a CONNECT and SNI mismatch, or only the proxy can resolve the site, enable **Let Proxies Resolve Hostnames** in `donsetch settings proxies`. The command-line equivalent is
+
+```bash
+donsetch settings set proxy.remote_dns true
+```
+
+Restart MCP after saving. For a single process use `DONSETCH_PROXY__REMOTE_DNS=true`. To restore local DNS, turn the setting off and remove the environment override.
+
+**Enable this only if every selected proxy blocks destinations that resolve to private networks.** DonSeTch cannot inspect the proxy's DNS answers. Keep `fetch.allow_private_egress` off. Local rules, private IP literals and localhost names stay blocked as before. Direct connections, including configured bypasses, retain local DNS checks.
+
+The setting covers configured forward proxies and pool entries. HTTPS sends `CONNECT name:port`, plaintext HTTP uses the full URL, and SOCKS5 sends a domain name. Both SOCKS spellings follow the setting. The guarded browser uses the configured forward proxy for its tunnels. A fetch redirect that would change the selected proxy or cross a configured bypass stops before the next request.
 
 ## Supported addresses
 
@@ -82,7 +96,7 @@ Three sources merge into the pool:
 | Environment | `DONSEEK_PROXIES="http://first.example:8080,socks5://second.example:1080"` |
 | Config | `[proxy] pool = ["http://first.example:8080"]` |
 
-Environment/config entries replace saved-file entries at the same `host:port`. The saved file contains credentials and uses mode 0600 on Unix; protect exported copies too.
+Environment and config entries replace saved entries at the same `host:port`. `proxy list` labels overrides as `config`. Edit those at their source. The numbered entries come from the saved file. `remove`, `clear` and `export` operate on that file. It contains credentials and uses mode 0600 on Unix. Protect exported copies too.
 
 ## Environment proxies
 
@@ -95,7 +109,7 @@ export NO_PROXY='localhost,127.0.0.1,.internal.example'
 donsetch fetch https://example.com
 ```
 
-`HTTPS_PROXY`, `HTTP_PROXY`, and `ALL_PROXY` are supported, including lowercase names. `NO_PROXY` supports host suffixes, `*`, `host:port`, and CIDR exclusions. `DONSETCH_NO_ENV_PROXY=1` disables environment-proxy handling.
+Uppercase and lowercase proxy variables are supported. `NO_PROXY` matches host suffixes, `*` and literal IPs or CIDRs. A `host:port` entry bypasses that host on all ports. `DONSETCH_NO_ENV_PROXY=1` or `proxy.from_environment = false` ignores ambient proxy and bypass variables. Explicit proxy settings and `proxy.no_proxy` still apply.
 
 The config-file equivalent:
 
@@ -104,6 +118,7 @@ The config-file equivalent:
 https = "http://user:pass@proxy.example:8080"
 http = "http://user:pass@proxy.example:8080"
 # all = "socks5://user:pass@proxy.example:1080"
+remote_dns = false
 ```
 
 Keep credential-bearing config private. This is distinct from the rotating pool: choose the route you intend, then verify it with `doctor --deep`.
@@ -118,7 +133,9 @@ Install the organization's root through the OS trust store, or supply `SSL_CERT_
 |---|---|
 | Pool added, but fetch still uses your IP | Run `donsetch proxy fetch on`, then restart MCP. |
 | New proxy is missing from an agent session | Restart its MCP server; the pool is read at startup. |
-| Proxy accepts TCP but cannot fetch | Run `proxy check`; it verifies a tunnel and exit IP. |
+| Proxy accepts TCP but cannot fetch | Run `donsetch proxy check` to test HTTPS and the exit IP. |
+| HTTPS fails with an unexpected EOF | Check proxy logs for a CONNECT and SNI mismatch before changing [proxy DNS](#who-resolves-the-destination). |
+| Certificate verification fails | Check the certificate chain and the [trusted CA](#tls-inspecting-networks). |
 | Authentication fails | Confirm the scheme, provider credentials, and URL encoding of `@`, `%`, and other reserved characters. |
 | Requests unexpectedly use a proxy | Inspect `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, and `donsetch config show`. |
 | A configured lane dies | Inspect the named failure; DonSeTch does not replace it with a direct request to that host. |

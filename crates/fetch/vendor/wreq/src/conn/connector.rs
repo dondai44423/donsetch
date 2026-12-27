@@ -53,7 +53,6 @@ struct Config {
 /// Builder for `Connector`.
 pub struct ConnectorBuilder {
     config: Config,
-    #[cfg(feature = "socks")]
     resolver: DynResolver,
     http: HttpConnector,
     builder: TlsConnectorBuilder,
@@ -70,7 +69,6 @@ pub enum Connector {
 #[derive(Clone)]
 pub struct ConnectorService {
     config: Config,
-    #[cfg(feature = "socks")]
     resolver: DynResolver,
     tls: TlsConnector,
     http: HttpConnector,
@@ -136,7 +134,6 @@ impl ConnectorBuilder {
     ) -> crate::Result<Connector> {
         let mut service = ConnectorService {
             config: self.config,
-            #[cfg(feature = "socks")]
             resolver: self.resolver.clone(),
             http: self.http,
             tls: self
@@ -205,7 +202,6 @@ impl Connector {
                 tls_info: false,
                 timeout: None,
             },
-            #[cfg(feature = "socks")]
             resolver: resolver.clone(),
             http: HttpConnector::new(resolver, TcpConnector::new()),
             builder: TlsConnector::builder(),
@@ -353,7 +349,7 @@ impl ConnectorService {
     }
 
     async fn connect_via_proxy(
-        self,
+        mut self,
         mut descriptor: ConnectionDescriptor,
         proxy: Intercepted,
     ) -> Result<Conn, BoxError> {
@@ -372,6 +368,10 @@ impl ConnectorService {
                     let mut addr = resolver.call(crate::dns::Name::new(host.into())).await?
                         .next().ok_or("no approved proxy target")?;
                     addr.set_port(uri.port_or_default());
+                    // Only this connection's next TCP dial goes to the configured
+                    // proxy. It may be on the LAN. Keep the destination resolver
+                    // separate, even when both names happen to be identical.
+                    self.http.set_resolver(DynResolver::new(Arc::new(crate::dns::GaiResolver::new())));
                     http::Uri::builder().scheme(uri.scheme_str().ok_or("missing scheme")?)
                         .authority(addr.to_string()).path_and_query("/").build()?
                 } else {

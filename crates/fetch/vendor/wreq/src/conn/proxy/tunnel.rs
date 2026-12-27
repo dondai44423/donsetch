@@ -38,7 +38,8 @@ pub enum TunnelError {
     MissingHost,
     ProxyAuthRequired,
     TunnelUnexpectedEof,
-    TunnelUnsuccessful,
+    TunnelUnsuccessful(u16),
+    ResponseHeadTooLarge,
 }
 
 impl<C> TunnelConnector<C> {
@@ -177,10 +178,16 @@ where
     conn.write_all(&buf).await.map_err(TunnelError::Io)?;
     conn.flush().await.map_err(TunnelError::Io)?;
 
+    // A CONNECT proxy may keep streaming an incomplete header until timeout.
+    // Bound it independently of the destination response body limit.
+    let mut head = (&mut conn).take(64 * 1024);
     let mut buf = BytesMut::with_capacity(8192);
 
     loop {
-        if conn.read_buf(&mut buf).await.map_err(TunnelError::Io)? == 0 {
+        if head.limit() == 0 {
+            return Err(TunnelError::ResponseHeadTooLarge);
+        }
+        if head.read_buf(&mut buf).await.map_err(TunnelError::Io)? == 0 {
             return Err(TunnelError::TunnelUnexpectedEof);
         }
 
@@ -191,7 +198,8 @@ where
             httparse::Status::Complete(_) => match res.code {
                 Some(200) => return Ok(conn),
                 Some(407) => return Err(TunnelError::ProxyAuthRequired),
-                Some(_) | None => return Err(TunnelError::TunnelUnsuccessful),
+                Some(status) => return Err(TunnelError::TunnelUnsuccessful(status)),
+                None => return Err(TunnelError::Parse(httparse::Error::Status)),
             },
         }
     }
@@ -206,7 +214,10 @@ impl std::fmt::Display for TunnelError {
             TunnelError::ProxyAuthRequired => "proxy authorization required",
             TunnelError::Parse(_) => "invalid proxy response",
             TunnelError::TunnelUnexpectedEof => "unexpected end of file",
-            TunnelError::TunnelUnsuccessful => "unsuccessful",
+            TunnelError::TunnelUnsuccessful(status) => {
+                return write!(f, "unsuccessful (proxy HTTP {status})");
+            }
+            TunnelError::ResponseHeadTooLarge => "proxy response headers exceed 64 KiB",
             TunnelError::ConnectFailed(_) => "failed to create underlying connection",
             TunnelError::Io(_) => "io error establishing tunnel",
         })

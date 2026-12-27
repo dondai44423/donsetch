@@ -72,7 +72,7 @@ Eight measured client profiles carry matching TLS (JA4/peetprint), HTTP/2 frames
 
 ### 3 · Strict page cache (`cache.rs`)
 
-Stores verified HTTP 200 content (`<= 8 MiB`) under `pages/` (`256 MiB` LRU) keyed by `(identity, egress, URL)`. Repeat reads send Chrome-ordered `If-None-Match`/`If-Modified-Since` (no `Cache-Control`).
+Stores verified HTTP 200 content (`<= 8 MiB`) under `pages/` (`256 MiB` LRU) keyed by identity, proxy, proxy DNS mode and URL. Repeat reads send Chrome-ordered `If-None-Match`/`If-Modified-Since` (no `Cache-Control`).
 
 - **Earned freshness:** `max-age`/`Expires` (capped at 60 s) serves without a request only after a prior read inside the window validated unchanged, alternating fresh serve and network check.
 - **Validator audits:** forces full re-fetch after 2 (`unproven`) or 4 (`proven`, or 1 h) 304s; origins that mutate body text under unchanged validators or inside `max-age` lose trust for 7 days. Honors `no-store`, `Vary: *`, and `Vary: Cookie`. Reports `fresh`, `revalidated`, or `changed`.
@@ -115,6 +115,8 @@ One V8 isolate mode for challenge credentials, a second data-plane DOM mode for 
 | Execution | 96 ops | 256 ops (`V5_CONTENT_OPS`) | Rust op counter + wall-clock pump bound |
 | Network | `http(s)` public IPs, `<= 5` redirects, 1 MB req, 8 MB/resp, 32 MB total | Same guards, 16 MB/resp, 64 MB total | Enforced in Rust ops; `Deno` global deleted before page code |
 | Concurrency | 1 active V8 engine per process | Same | Process-wide permit |
+
+By default the connector checks DNS answers locally and pins the proxy tunnel to an approved IP. `Policy::proxy_remote_dns` delegates destination lookup and private DNS filtering to the selected proxy. Set it only for [trusted proxies](../../docs/proxies.md#who-resolves-the-destination). Direct connections keep their resolver guard. Cookie and replay checks use the same route via `Session::prove_cookies_via` and `Session::prove_contract_via`.
 
 ## Encounter lifecycle & outcome classes
 

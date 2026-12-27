@@ -54,7 +54,7 @@ When every local route comes back a wall or an empty shell, one owned [Bladebro]
 ### State & caching
 
 - **Fetch state (`<cache>/donsetch/v5/state.json`):** up to 4,096 LRU origins holding identity scores, vendor priors, sticky routes, pacing timestamps, cookies, credentials, mined contracts, and cache trust, merged under a file lock (`DONSEEK_NO_DISK_STATE=1` keeps state in memory; [setup guide](setup.md#configuration)).
-- **Page cache (`pages/`):** verified HTTP 200 responses keyed by `(identity, egress, URL)`. Repeat reads revalidate conditionally; unvalidated `max-age` reuse must be earned via unchanged checks, caps at 60 s, and distrusts lying origins for 7 days.
+- **Page cache (`pages/`):** verified HTTP 200 responses keyed by identity, egress (including [proxy DNS mode](proxies.md#who-resolves-the-destination)) and URL. Repeat reads revalidate conditionally; unvalidated `max-age` reuse must be earned via unchanged checks, caps at 60 s, and distrusts lying origins for 7 days.
 - **Rendered pages** in `<cache>/browser/renders/` are keyed by URL and locale. Up to 256 snapshots share a 64 MiB budget. A cache hit reports `browser:cache` and `rendered_age_ms`. Revalidation and `since_last` request a live read. A full browser reset clears the snapshots after all lanes stop.
 - **Product history:** tracks page fingerprints separately for `since_last` diffs. No login credentials or imported browser sessions are ever stored.
 

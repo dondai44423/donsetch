@@ -3040,7 +3040,7 @@ impl App {
                 if let Some(px) = self.proxies.get(*idx) {
                     out.push(term::fg_white_bold(&px.id()));
                     out.push(term::fg_crimson(match px.scheme {
-                        ProxyScheme::Socks5 => "SOCKS5 (remote DNS, stealth-preserving)",
+                        ProxyScheme::Socks5 => "SOCKS5",
                         ProxyScheme::Http => "HTTP CONNECT",
                     }));
                     out.push(String::new());
@@ -3682,6 +3682,10 @@ impl App {
                     (
                         "c / x (Browser)",
                         "Clear host contracts only · Reset host keeping cookies",
+                    ),
+                    (
+                        "Proxies",
+                        "Select proxy DNS, press Space to toggle, then s to save",
                     ),
                     ("q / Esc", "Quit (prompts if unsaved changes exist)"),
                 ] {

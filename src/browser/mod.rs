@@ -753,7 +753,7 @@ impl HeadlessSession {
     /// From now until the session closes, each request the `Fetch`
     /// domain pauses on the page's own target (the navigation, each
     /// redirect hop, subresources, `fetch()`) leaves the browser only if
-    /// `ensure_url_safe` accepts its URL; a refused one fails with
+    /// the browser guard accepts its URL; a refused one fails with
     /// `BlockedByClient`. See [`cdp::Cdp::spawn_request_guard`]. A
     /// dedicated worker's requests are paused too. The socket proxy also
     /// covers workers, frames, WebSockets and speculative TCP connections.

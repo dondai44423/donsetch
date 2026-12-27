@@ -303,9 +303,11 @@ Restart the MCP server after changing the pool. The important part is what uses 
 |---|---|---|
 | Search | Uses pool lanes for engine requests | Automatic |
 | Crawl | Starts direct; later reads can spread across pool lanes | `donsetch proxy crawl off` disables pool use |
-| Fetch | Uses your own IP | `donsetch proxy fetch on` enables the pool |
+| Fetch | Starts outside the pool | `donsetch proxy fetch on` enables the pool |
 
-“Direct” here means outside the pool. A configured `HTTPS_PROXY`, `HTTP_PROXY`, or `ALL_PROXY` can still route that request. A failed configured proxy is reported; it does not silently fall back to your IP.
+“Direct” here means outside the pool. A configured `HTTPS_PROXY`, `HTTP_PROXY`, or `ALL_PROXY` can still carry the request. If that proxy fails, DonSeTch reports the failure without switching to your IP.
+
+**Does your proxy require the CONNECT hostname to match the TLS name (SNI)?** DonSeTch sends a locally checked IP by default. If every proxy you use blocks private DNS answers, run `donsetch settings set proxy.remote_dns true` and restart MCP. See [who resolves the destination](docs/proxies.md#who-resolves-the-destination).
 
 **Crawl contacts the seed directly before pool lanes take over.** To keep a site entirely out of scope, use a [local deny rule](docs/rules.md).
 

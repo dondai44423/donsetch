@@ -379,6 +379,7 @@ pub struct Guard {
     /// The explicit private-egress opt-out. When false, even the page's own
     /// host must resolve to a public address before the engine dials it.
     allow_private_page: bool,
+    pub(crate) proxy_remote_dns: bool,
     ops: AtomicU32,
     bytes: AtomicUsize,
     delivered: AtomicUsize,
@@ -395,7 +396,7 @@ impl Guard {
     /// Build a guard with the caller's private-egress policy. Production passes
     /// `false`; a deliberate private read or a local fixture passes `true`.
     pub fn with_policy(limits: Limits, page_host: &str, allow_private_page: bool) -> Arc<Self> {
-        Self::with_route(limits, page_host, allow_private_page, None)
+        Self::with_route(limits, page_host, allow_private_page, None, false)
     }
 
     pub(crate) fn with_route(
@@ -403,9 +404,11 @@ impl Guard {
         page_host: &str,
         allow_private_page: bool,
         route: Option<crate::http::RequestStart>,
+        proxy_remote_dns: bool,
     ) -> Arc<Self> {
         Arc::new(Self {
             route,
+            proxy_remote_dns,
             limits,
             page_host: page_host.to_ascii_lowercase(),
             allow_private_page,

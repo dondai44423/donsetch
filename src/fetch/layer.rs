@@ -285,6 +285,7 @@ impl LayerFetcher {
         request.policy = donsetch_fetch::Policy {
             engine_url: Some(engine_policy(routing.clone())),
             hop: Some(hop_guard(Arc::clone(&refusal), document.gate, routing)),
+            proxy_remote_dns: crate::config::cfg().proxy.remote_dns,
             request_start: request_start(Arc::clone(&refusal)),
             response_head: REQUEST_RESPONSE.try_with(Arc::clone).ok(),
             navigation: navigation_headers(document.referer, document.url),
@@ -294,7 +295,8 @@ impl LayerFetcher {
         let started = Instant::now();
         let session = Arc::clone(&self.session);
         let outcome = blocking(cancel, move || session.fetch(&request)).await;
-        let mut out = into_outcome(outcome, document.route, &refusal)?;
+        let mut out = into_outcome(outcome, document.route, &refusal)
+            .map_err(|err| tunnel_context(err, document.url, document.proxy.as_ref()))?;
         self.fill_price_tables(&mut out, document.proxy.as_ref())
             .await;
         out.elapsed = started.elapsed();
@@ -467,7 +469,7 @@ impl LayerFetcher {
         cookies: &[donsetch_fetch::state::StoredCookie],
         timeout: Duration,
     ) -> donsetch_fetch::CookieProof {
-        if crate::fetch::guards::ensure_url_safe(url).await.is_err() {
+        let Ok(request) = proof_request(url, timeout).await else {
             return donsetch_fetch::CookieProof {
                 ok: false,
                 status: 0,
@@ -475,15 +477,13 @@ impl LayerFetcher {
                 headers: Vec::new(),
                 body: Vec::new(),
             };
-        }
+        };
         let session = Arc::clone(&self.session);
-        let url = url.to_string();
         let host = host.to_string();
         let identity = identity.to_string();
         let cookies = cookies.to_vec();
-        let allow_private = crate::config::cfg().fetch.allow_private_egress;
         tokio::task::spawn_blocking(move || {
-            session.prove_cookies(&url, &host, &identity, &cookies, allow_private, timeout)
+            session.prove_cookies_via(&request, &host, &identity, &cookies)
         })
         .await
         .unwrap_or_else(|_| donsetch_fetch::CookieProof {
@@ -505,29 +505,57 @@ impl LayerFetcher {
         extra_cookies: &[donsetch_fetch::state::StoredCookie],
         timeout: Duration,
     ) -> donsetch_fetch::ContractProof {
-        if crate::fetch::guards::ensure_url_safe(doc_url)
-            .await
-            .is_err()
-        {
+        let Ok(request) = proof_request(doc_url, timeout).await else {
             return donsetch_fetch::ContractProof::default();
-        }
-        if let Some((req_url, _, _)) = contract.materialize(doc_url, doc_url)
-            && crate::fetch::guards::ensure_url_safe(&req_url)
-                .await
-                .is_err()
-        {
-            return donsetch_fetch::ContractProof::default();
-        }
+        };
+        // The engine checks the materialized URL and every redirect against
+        // this same route before dialing, including the resolved IP on direct.
         let session = Arc::clone(&self.session);
-        let doc_url = doc_url.to_string();
         let contract = contract.clone();
         let extra_cookies = extra_cookies.to_vec();
-        let allow_private = crate::config::cfg().fetch.allow_private_egress;
         tokio::task::spawn_blocking(move || {
-            session.prove_contract(&doc_url, &contract, &extra_cookies, allow_private, timeout)
+            session.prove_contract_via(&request, &contract, &extra_cookies)
         })
         .await
         .unwrap_or_default()
+    }
+
+    /// Read the exit IP over the same DNS, CONNECT, TLS and policy path as
+    /// a page. An error page or captive portal must not count as a working proxy.
+    pub(crate) async fn proxy_exit_ip(
+        &self,
+        proxy: &Proxy,
+        timeout: Duration,
+    ) -> Result<std::net::IpAddr, FetchError> {
+        crate::fetch::guards::validate_url_basic(EXIT_IP_URL)?;
+        let cancel = donsetch_fetch::Cancel::new();
+        let once = donsetch_fetch::Once {
+            identity: Some(ONCE_IDENTITY.into()),
+            proxy: engine_proxy(Some(proxy))?,
+            timeout,
+            cap: Some(8192),
+            allow_private: crate::fetch::guards::private_egress_allowed(),
+            policy: donsetch_fetch::Policy {
+                follow: false,
+                proxy_remote_dns: crate::config::cfg().proxy.remote_dns,
+                request_max: timeout,
+                cancel: Some(cancel.clone()),
+                ..Default::default()
+            },
+            ..donsetch_fetch::Once::new(EXIT_IP_URL)
+        };
+        let session = Arc::clone(&self.session);
+        let reply = tokio::time::timeout(timeout, blocking(cancel, move || session.once(&once)))
+            .await
+            .map_err(|_| FetchError::Timeout)?
+            .map_err(|raw| tunnel_context(map_error(raw), EXIT_IP_URL, Some(proxy)))?;
+        if reply.status != 200 {
+            return Err(FetchError::Http(format!(
+                "exit IP service returned HTTP {}",
+                reply.status
+            )));
+        }
+        parse_exit_ip(&reply.bytes)
     }
 
     /// Fetch an untrusted image URL for on-demand OCR: cookie-less (`cookies: false`),
@@ -565,6 +593,7 @@ impl LayerFetcher {
             cap: Some(max_bytes),
             policy: donsetch_fetch::Policy {
                 hop: Some(hop_guard(Arc::clone(&refusal), None, routing)),
+                proxy_remote_dns: crate::config::cfg().proxy.remote_dns,
                 request_start: request_start(Arc::clone(&refusal)),
                 request_max: timeout,
                 cancel: Some(cancel.clone()),
@@ -576,7 +605,7 @@ impl LayerFetcher {
         let session = Arc::clone(&self.session);
         let reply = blocking(cancel, move || session.once(&once))
             .await
-            .map_err(|raw| refused_or(raw, &refusal))?;
+            .map_err(|raw| tunnel_context(refused_or(raw, &refusal), url, lane.as_ref()))?;
         if !(200..300).contains(&reply.status) || reply.bytes.len() > max_bytes {
             return Err(FetchError::Http(format!("HTTP {}", reply.status)));
         }
@@ -704,6 +733,7 @@ impl LayerFetcher {
             cap: REQUEST_COUNT.try_with(|_| 3 << 20).ok(),
             policy: donsetch_fetch::Policy {
                 hop: Some(hop_guard(Arc::clone(&refusal), None, routing)),
+                proxy_remote_dns: crate::config::cfg().proxy.remote_dns,
                 request_start: request_start(Arc::clone(&refusal)),
                 response_head: REQUEST_RESPONSE.try_with(Arc::clone).ok(),
                 request_max: Duration::MAX,
@@ -718,7 +748,7 @@ impl LayerFetcher {
         let session = Arc::clone(&self.session);
         let reply = blocking(cancel, move || session.once(&once))
             .await
-            .map_err(|raw| refused_or(raw, &refusal))?;
+            .map_err(|raw| tunnel_context(refused_or(raw, &refusal), shot.url, lane.as_ref()))?;
         let verdict = walls::detect(reply.status, &reply.headers, &reply.bytes);
         let cookies = reply.cookies;
         Ok((
@@ -805,6 +835,31 @@ pub(crate) fn configured_roots(file: &str, dir: &str) -> Vec<Vec<u8>> {
             }
         })
         .collect()
+}
+
+async fn proof_request(
+    url: &str,
+    timeout: Duration,
+) -> Result<donsetch_fetch::Request, FetchError> {
+    let route = RequestRoute::configured();
+    let lane = route.proxy_for(url)?;
+    crate::fetch::guards::ensure_url_safe_via(url, lane.as_ref()).await?;
+    let mut request = donsetch_fetch::Request::new(url);
+    request.proxy = engine_proxy(lane.as_ref())?;
+    request.allow_private = crate::fetch::guards::private_egress_allowed();
+    request.deadline = timeout;
+    request.policy.engine_url = Some(engine_policy(Some((route, lane))));
+    request.policy.proxy_remote_dns = crate::config::cfg().proxy.remote_dns;
+    Ok(request)
+}
+
+pub(crate) const EXIT_IP_URL: &str = "https://api.ipify.org/";
+
+fn parse_exit_ip(bytes: &[u8]) -> Result<std::net::IpAddr, FetchError> {
+    std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .ok_or_else(|| FetchError::Http("exit IP service returned an invalid address".into()))
 }
 
 /// The URL v5 is handed for `proxy`; with none the read is direct. A proxy
@@ -1100,6 +1155,50 @@ const TARGET_REFUSALS: &[&str] = &[
     "error during socks handshake: ttl expired",
     "tunnel error: unsuccessful",
 ];
+
+// A close after CONNECT is consistent with several causes. Only suggest
+// checking the TLS name for a hostname actually sent through an IP tunnel.
+#[derive(Debug)]
+struct TunnelClosed(std::io::Error);
+
+impl std::fmt::Display for TunnelClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "HTTPS connection closed through an IP-based CONNECT tunnel ({})",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for TunnelClosed {}
+
+fn tunnel_context(error: FetchError, url: &str, proxy: Option<&Proxy>) -> FetchError {
+    let FetchError::Io(io) = &error else {
+        return error;
+    };
+    if !proxy.is_some_and(Proxy::is_http_connect)
+        || crate::config::cfg().proxy.remote_dns
+        || crate::fetch::guards::private_egress_allowed()
+        || !url::Url::parse(url).is_ok_and(|u| u.scheme() == "https" && u.domain().is_some())
+    {
+        return error;
+    }
+    let detail = io.to_string().to_ascii_lowercase();
+    if detail.contains("client error (connect)")
+        && (detail.contains("unexpected eof") || detail.contains("connection reset"))
+        && let FetchError::Io(inner) = error
+    {
+        return FetchError::Io(std::io::Error::other(TunnelClosed(inner)));
+    }
+    error
+}
+
+/// Advice tied to the actual route. An EOF alone cannot diagnose SNI filtering.
+pub(crate) fn proxy_dns_hint(error: &FetchError) -> Option<&'static str> {
+    matches!(error, FetchError::Io(io) if io.get_ref().is_some_and(|inner| inner.is::<TunnelClosed>()))
+        .then_some("Check the proxy log for a CONNECT and TLS name (SNI) mismatch. If confirmed and all proxies block private destinations, run `donsetch settings set proxy.remote_dns true` and restart MCP.")
+}
 
 /// A proxy's refusal of the target (`TARGET_REFUSALS`), carried inside
 /// `FetchError::Io` with the message it would have had without the mark.
@@ -1948,6 +2047,75 @@ mod tests {
                 std::env::set_var(name, value);
             }
         }
+    }
+
+    #[test]
+    fn proxy_settings_ignore_ambient_bypasses_when_environment_is_off() {
+        set_proxy_environment(&[("NO_PROXY", "*")]);
+        install_config(|config| {
+            config.proxy.from_environment = false;
+            config.proxy.https = "http://localhost:1234".into();
+            config.proxy.no_proxy = "bypass.invalid".into();
+        });
+        let route = RequestRoute::configured();
+        assert!(route.proxy_for("https://bypass.invalid").unwrap().is_none());
+        assert!(
+            route
+                .proxy_for("https://proxied.invalid")
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn proxy_disabled_environment_ignores_no_proxy_wildcard() {
+        set_proxy_environment(&[("NO_PROXY", "*")]);
+        install_config(|config| {
+            config.proxy.from_environment = false;
+            config.proxy.https = "http://localhost:1234".into();
+        });
+        assert!(
+            RequestRoute::configured()
+                .proxy_for("https://proxied.invalid")
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn proxy_exit_ip_rejects_error_pages_and_multiple_addresses() {
+        for ip in ["192.0.2.1", "2001:db8::1"] {
+            assert_eq!(
+                parse_exit_ip(format!(" {ip}\r\n").as_bytes())
+                    .unwrap()
+                    .to_string(),
+                ip
+            );
+        }
+        for invalid in ["", "<html>Sign in</html>", "1.1.1.1\n2.2.2.2"] {
+            assert!(parse_exit_ip(invalid.as_bytes()).is_err());
+        }
+        assert!(parse_exit_ip(&[0xff]).is_err());
+    }
+
+    #[test]
+    fn proxy_dns_advice_only_for_an_interrupted_pinned_https_tunnel() {
+        install_config(|c| c.fetch.allow_private_egress = false);
+        let proxy = Proxy::parse("http://localhost:2345").unwrap();
+        let eof = "connect: client error (Connect): unexpected EOF";
+        let advise = |msg: &str, url, p| {
+            proxy_dns_hint(&tunnel_context(map_error(msg.into()), url, p)).is_some()
+        };
+        assert!(advise(eof, "https://example.com/", Some(&proxy)));
+        assert!(!advise(eof, "https://example.com/", None));
+        assert!(!advise(eof, "https://8.8.8.8/", Some(&proxy)));
+        assert!(!advise(eof, "http://example.com/", Some(&proxy)));
+        assert!(!advise("proxy: 407", "https://example.com/", Some(&proxy)));
+        assert!(!advise(
+            "tls: certificate verify failed",
+            "https://example.com/",
+            Some(&proxy)
+        ));
     }
 
     /// A document read and a one-shot read of `url`, neither given a lane:

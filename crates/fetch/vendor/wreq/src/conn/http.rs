@@ -172,6 +172,10 @@ impl<R, S> HttpConnector<R, S> {
         }
     }
 
+    pub(crate) fn set_resolver(&mut self, resolver: R) {
+        self.resolver = resolver;
+    }
+
     fn config_mut(&mut self) -> &mut TcpOptions {
         // If the are HttpConnector clones, this will clone the inner
         // config. So mutating the config won't ever affect previous

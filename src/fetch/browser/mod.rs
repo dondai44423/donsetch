@@ -564,7 +564,7 @@ impl Tier2 {
             }
         }
         for target in reached_urls {
-            if let Err(err) = crate::fetch::guards::ensure_url_safe(target).await {
+            if let Err(err) = crate::browser::egress::browser_url(target).await {
                 if !tab_parked {
                     let _ = cdp::park_lane_tab(&lease.home()).await;
                 }

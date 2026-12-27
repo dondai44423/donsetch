@@ -951,7 +951,7 @@ pub fn print_top_help() {
         ),
         (
             "proxy",
-            "Manage SOCKS5/HTTP proxy pool (add, list, check, fetch, crawl)",
+            "Manage HTTP/SOCKS5 proxies and check DNS routing (settings proxies)",
         ),
         (
             "keys",

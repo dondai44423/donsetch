@@ -292,6 +292,42 @@ fn an_empty_export_explains_itself_on_stderr() {
     );
 }
 
+#[test]
+fn proxy_list_includes_config_entries_and_diagnostics_hide_credentials() {
+    let sb = Sandbox::new("proxy-credentials");
+    let out = sb.run_with(
+        &["proxy", "list"],
+        &[(
+            "DONSEEK_PROXIES",
+            "http://:not-for-output@relay.example:8000",
+        )],
+    );
+    let text = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(
+        out.status.success() && text.contains("relay.example:8000") && text.contains("config"),
+        "{text}"
+    );
+    assert!(!text.contains("not-for-output") && !text.contains("no auth"));
+    for args in [
+        &[
+            "proxy",
+            "add",
+            "http://user:not-for-output@relay.example:bad",
+            "--no-check",
+        ][..],
+        &[
+            "proxy",
+            "remove",
+            "http://user:not-for-output@relay.example:8080",
+        ],
+    ] {
+        let out = sb.run(args);
+        assert!(
+            !stdout(&out).contains("not-for-output") && !stderr(&out).contains("not-for-output")
+        );
+    }
+}
+
 /// No stale Proxy-Seller line is printed on the CLI, and `DONSETCH_NO_SPONSOR`
 /// stays reserved in the config layer without emitting warnings.
 #[test]

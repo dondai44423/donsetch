@@ -1210,19 +1210,18 @@ impl Searcher {
                 }
                 let id = proxy.id();
                 let started = Instant::now();
-                let probe = this.fetcher.fetch_once_via(
-                    "https://api.ipify.org/",
-                    &[],
-                    Some(&proxy),
-                    false,
-                    None,
-                );
-                match tokio::time::timeout(PROBE_TIMEOUT.min(remaining), probe).await {
-                    Ok(Ok(o)) if o.status == 200 => {
+                let probe = this
+                    .fetcher
+                    .layer()
+                    .proxy_exit_ip(&proxy, PROBE_TIMEOUT.min(remaining));
+                match probe.await {
+                    Ok(_) => {
                         echo_available = true;
                         this.pool.observe_rtt(&id, started.elapsed());
                     }
-                    Ok(Err(e)) if format!("{e}").contains("CONNECT -> 407") => {
+                    Err(crate::error::FetchError::Http(msg))
+                        if msg.starts_with("CONNECT -> 407") =>
+                    {
                         this.pool.report_auth_fail(&id);
                     }
                     _ => {

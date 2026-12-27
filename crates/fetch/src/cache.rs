@@ -482,7 +482,20 @@ pub fn validators_tracked(old: &Entry, new: &Entry) -> bool {
 
 /// The cache key: one client (identity and egress) and one URL.
 pub fn key(identity: &str, proxy: Option<&str>, url: &str) -> String {
+    route_key(identity, proxy, url, false)
+}
+
+/// Never reuse pages from proxy DNS after local address checks are restored.
+pub(crate) fn route_key(
+    identity: &str,
+    proxy: Option<&str>,
+    url: &str,
+    remote_dns: bool,
+) -> String {
     match proxy {
+        Some(proxy) if remote_dns => {
+            format!("{identity}|remote-{:016x}|{url}", hash(proxy.as_bytes()))
+        }
         // The lane is named by a hash: proxy credentials are never written down.
         Some(proxy) => format!("{identity}|{:016x}|{url}", hash(proxy.as_bytes())),
         None => format!("{identity}|direct|{url}"),

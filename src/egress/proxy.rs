@@ -5,9 +5,8 @@
 //! Two protocols: HTTP CONNECT (RFC 7231 §4.3.6) and
 //! SOCKS5 (RFC 1928 + RFC 1929 auth). SOCKS5 matters
 //! because many residential-proxy providers offer
-//! SOCKS5-only lines : and SOCKS5 sends the target host
-//! as a domain name so the PROXY resolves DNS, not us
-//! (no local DNS leak = stealth-preserving).
+//! SOCKS5-only lines. Both accept numeric targets or, with proxy.remote_dns,
+//! hostnames for the proxy to resolve.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -39,10 +38,12 @@ pub(crate) fn no_proxy_value() -> String {
     let cfg = crate::config::cfg();
     if !cfg.proxy.no_proxy.is_empty() {
         cfg.proxy.no_proxy.clone()
-    } else {
-        std::env::var("NO_PROXY")
-            .or_else(|_| std::env::var("no_proxy"))
+    } else if cfg.proxy.from_environment {
+        env_proxy_var("NO_PROXY")
+            .or_else(|| env_proxy_var("no_proxy"))
             .unwrap_or_default()
+    } else {
+        String::new()
     }
 }
 
@@ -661,12 +662,8 @@ impl Proxy {
         self.url_with_scheme(scheme_str(self.scheme))
     }
 
-    /// The URL the v5 engine takes for this lane. SOCKS5 hands the TARGET
-    /// NAME to the proxy (`socks5h` = remote resolve — what the old
-    /// transport sent too: ATYP=3 domain), so the egress lane resolves and
-    /// the host is never leaked to the local resolver. `to_url` stays the
-    /// config/display form. Credentials are percent-encoded: the engine
-    /// decodes userinfo and sends `user` and `pass` byte for byte.
+    /// The fetch engine pins the IP by default. When proxy DNS is enabled,
+    /// socks5h lets SOCKS5 carry a name. Both forms preserve credentials.
     pub fn wire_url(&self) -> String {
         let scheme = match self.scheme {
             ProxyScheme::Http => "http",
@@ -835,8 +832,11 @@ pub fn load_env() -> Vec<Proxy> {
 /// duplicates by host:port. This is what the MCP server and
 /// search engine call at startup.
 pub fn load_all() -> Vec<Proxy> {
-    let mut proxies = load_config();
-    for ep in load_env() {
+    merged_pool(load_config(), load_env())
+}
+
+pub(crate) fn merged_pool(mut proxies: Vec<Proxy>, configured: Vec<Proxy>) -> Vec<Proxy> {
+    for ep in configured {
         if let Some(pos) = proxies.iter().position(|p| p.id() == ep.id()) {
             proxies[pos] = ep;
         } else {

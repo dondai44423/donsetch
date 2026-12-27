@@ -658,6 +658,9 @@ pub(super) fn next_action_for(verdict: Option<Verdict>, status: u16, kind: &str)
 /// `next_action_for` advice, except for a chain refused by the
 /// compromised-CA blocklist, which gets advice of its own.
 pub(super) fn transport_next_action(e: &FetchError, kind: &str) -> String {
+    if let Some(hint) = crate::fetch::layer::proxy_dns_hint(e) {
+        return hint.into();
+    }
     match e {
         FetchError::SlowTransfer(_) => {
             "the server is sending: retry with a larger deadline_ms (up to 600000) so the transfer can finish".into()

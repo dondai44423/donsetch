@@ -174,9 +174,11 @@ where
                 .map_err(Into::into)
                 .map_err(SocksError::ConnectFailed)?;
 
-            // Resolve the target address using the provided resolver.
-            let target_addr = match dns_resolve {
-                DnsResolve::Local => {
+            // A numeric target is already resolved, including a pinned address.
+            // Never turn it back into a DNS name or look it up a second time.
+            let target_addr = match (host.parse::<std::net::IpAddr>(), dns_resolve) {
+                (Ok(ip), _) => TargetAddr::Ip(std::net::SocketAddr::new(ip, port)),
+                (Err(_), DnsResolve::Local) => {
                     let mut socket_addr = resolve(&mut resolver, Name::new(host.into()))
                         .await
                         .map(|mut s| s.next())
@@ -187,7 +189,7 @@ where
                     socket_addr.set_port(port);
                     TargetAddr::Ip(socket_addr)
                 }
-                DnsResolve::Remote => TargetAddr::Domain(Cow::Borrowed(host), port),
+                (Err(_), DnsResolve::Remote) => TargetAddr::Domain(Cow::Borrowed(host), port),
             };
 
             match version {

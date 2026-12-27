@@ -286,7 +286,7 @@ impl Cdp {
     /// Start answering the page's `Fetch.requestPaused` events; the
     /// caller enables `Fetch` afterwards, so no pause is missed.
     ///
-    /// Each paused URL goes through `fetch::guards::ensure_url_safe`
+    /// Each paused URL goes through the browser URL guard
     /// (scheme, credentials, the operator's rules, SSRF and DNS checks;
     /// a `data:` URL is let through unchecked) and is answered with
     /// `Fetch.continueRequest`, or with `Fetch.failRequest`
@@ -376,7 +376,7 @@ impl Cdp {
         let checked = if request.url.starts_with("data:") {
             Ok(())
         } else {
-            crate::fetch::guards::ensure_url_safe(&request.url)
+            crate::browser::egress::browser_url(&request.url)
                 .await
                 .map(drop)
         };

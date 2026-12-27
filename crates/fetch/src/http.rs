@@ -208,7 +208,7 @@ pub struct SharedPool {
     clients: std::sync::Mutex<std::collections::HashMap<SharedClientKey, wreq::Client>>,
 }
 
-pub type SharedClientKey = (&'static str, Option<String>, Option<String>, bool);
+pub type SharedClientKey = (&'static str, Option<String>, Option<bool>, bool);
 
 impl Default for SharedPool {
     fn default() -> Self {
@@ -259,7 +259,7 @@ impl SharedPool {
         let key: SharedClientKey = (
             identity.name,
             proxy.map(str::to_string),
-            guard.map(|_| String::new()),
+            guard.map(|g| g.proxy_remote_dns),
             http1_only,
         );
         if cacheable {
@@ -273,6 +273,7 @@ impl SharedPool {
                     runtime: WireRuntime::Shared(handle),
                     max_body: None,
                     guarded: None,
+                    remote_guard: guard.filter(|g| g.proxy_remote_dns).cloned(),
                     policy: std::sync::Mutex::new(Policy::default()),
                 });
             }
@@ -300,6 +301,7 @@ impl SharedPool {
             runtime: WireRuntime::Shared(handle),
             max_body: None,
             guarded: None,
+            remote_guard: guard.filter(|g| g.proxy_remote_dns).cloned(),
             policy: std::sync::Mutex::new(Policy::default()),
         })
     }
@@ -325,6 +327,9 @@ pub struct Wire {
     /// The engine's client: its guard follows redirects inside the client.
     /// Every other wire follows them itself, one hop at a time, under `policy`.
     guarded: Option<Arc<Guard>>,
+    /// With remote DNS the connector cannot check the destination. Enforce
+    /// literal and localhost checks on each hop even for standalone callers.
+    remote_guard: Option<Arc<Guard>>,
     /// How the requests of the fetch in progress treat redirects and what a
     /// navigation carries besides the identity's own headers.
     policy: std::sync::Mutex<Policy>,
@@ -361,6 +366,9 @@ pub type CookieLookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 pub struct Policy {
     /// Follow redirects (each hop asked of `hop` first); off returns the 3xx.
     pub follow: bool,
+    /// Trust the selected proxy to resolve names and filter its DNS answers.
+    /// Direct connections always use the normal resolver guard.
+    pub proxy_remote_dns: bool,
     pub hop: Option<HopGuard>,
     /// Nonblocking URL policy for the page's own requests and redirects.
     /// The crawl navigation gate may wait on a runtime and cannot run here.
@@ -387,6 +395,7 @@ impl std::fmt::Debug for Policy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Policy")
             .field("follow", &self.follow)
+            .field("proxy_remote_dns", &self.proxy_remote_dns)
             .field("hop", &self.hop.as_ref().map(|_| "guard"))
             .field(
                 "request_start",
@@ -460,6 +469,7 @@ impl Default for Policy {
     fn default() -> Self {
         Self {
             follow: true,
+            proxy_remote_dns: false,
             hop: None,
             engine_url: None,
             request_start: None,
@@ -917,11 +927,13 @@ fn build_client(
         if guard_redirects {
             builder = builder.redirect(guard.redirect_policy());
         }
-        builder = builder.dns_resolver(guard.resolver());
+        // With proxy DNS only the operator's proxy endpoint needs a local lookup.
+        if proxy.is_none() || !guard.proxy_remote_dns {
+            builder = builder.dns_resolver(guard.resolver());
+        }
     }
     if let Some(proxy) = proxy {
-        // With private egress disabled the resolver pins the numeric target
-        // on the CONNECT or SOCKS tunnel, retaining the URL host for TLS.
+        // The guarded default pins the CONNECT or SOCKS target, preserving TLS names.
         // wreq accepts a proxy URL its matcher cannot read, keeps no proxy
         // for it and dials the target direct, so it is only ever handed
         // the URL `proxy_url` read. Its own error is stripped of the URL,
@@ -1045,6 +1057,9 @@ impl Wire {
             // A document client with a resolver guard still returns each 3xx
             // to the caller's hop loop.
             guarded: guard.cloned().filter(|_| guard_redirects),
+            remote_guard: guard
+                .filter(|g| !guard_redirects && g.proxy_remote_dns)
+                .cloned(),
             policy: std::sync::Mutex::new(Policy::default()),
         })
     }
@@ -1220,6 +1235,14 @@ impl Wire {
             .find(|(n, _)| n.eq_ignore_ascii_case("referer"))
             .map(|(_, v)| (*v).to_string());
         for hop in 0..=REDIRECTS_MAX {
+            if let Some(guard) = &self.remote_guard {
+                guard
+                    .check_url(&url)
+                    .map_err(|reason| format!("denied: {reason}"))?;
+                if policy.engine_url.as_ref().is_some_and(|check| !check(&url)) {
+                    return Err(format!("denied: {url}"));
+                }
+            }
             let here = host_and_scheme(&url);
             let same = here.is_some() && here == first;
             let same_origin = first_origin.is_some() && origin_tuple(&url) == first_origin;

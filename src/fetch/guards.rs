@@ -224,29 +224,9 @@ pub(crate) fn validate_url_basic_with_policy(
     Ok(url)
 }
 
-/// Async URL safety check that includes DNS resolution.
-///
-/// Does everything `validate_url_basic` does, plus:
-/// - resolves the hostname via the shared resolver cache (`egress::dns`)
-/// - rejects if ANY resolved address is SSRF (private/loopback/etc.)
-/// - **fail-closed** on DNS resolution failure/timeout for
-///   network/browser navigation (the `ensure_url_safe` path).
-///   The synchronous `validate_url_basic` is the explicitly
-///   justified offline-only path (no DNS, no network) and is used
-///   by the fetch tier's initial literal check.
-///
-/// # DNS rebinding / TOCTOU limitation
-///
-/// This is a point-in-time check. DNS can change between this
-/// validation and the actual TCP connect (DNS rebinding / TOCTOU).
-/// The old transport re-validated resolved addresses at connect time;
-/// that layer is gone (the wire is the engine, which resolves on its
-/// own), so the guard is the app-side DNS check. Full DNS pinning
-/// (forcing the dial onto the validated addresses) is still not
-/// implemented. Redirect targets ARE re-validated before they are dialed:
-/// on the app's own hop loop per hop via `validate_redirect_url` (sync),
-/// and on engine-followed chains via the hop consult that re-runs the same
-/// sync gate (`fetch::client::doc_fetch` / `wire_once`).
+/// Direct navigation checks the URL, rules and all local DNS answers.
+/// The transport also checks the addresses at connect time. A successful
+/// preflight is never permission to dial an unchecked answer later.
 pub async fn ensure_url_safe(url_str: &str) -> Result<url::Url, crate::error::FetchError> {
     let allow_private_egress = private_egress_allowed();
     let url = validate_url_basic_with_policy(url_str, allow_private_egress, crate::rules::rules())?;
@@ -271,8 +251,8 @@ pub async fn ensure_url_safe(url_str: &str) -> Result<url::Url, crate::error::Fe
     Ok(url)
 }
 
-/// Proxied names are resolved and pinned by the guarded tunnel connector.
-/// Keep the initial literal and policy checks ahead of the connection.
+/// Proxied names are pinned by the connector unless the upstream is
+/// trusted with DNS. Both modes check literals and rules before connecting.
 pub async fn ensure_url_safe_via(
     url_str: &str,
     proxy: Option<&crate::egress::proxy::Proxy>,
@@ -1062,6 +1042,97 @@ mod proxied_read_tests {
         let document = fetcher.fetch_via(url, proxy).await;
         let once = fetcher.fetch_once_via(url, &[], proxy, false, None).await;
         [document, once].map(|result| result.map(|out| out.status))
+    }
+
+    #[tokio::test]
+    async fn proxy_dns_only_delegates_names_on_the_selected_proxy() {
+        let mut config = crate::config::DonsetchConfig::default();
+        config.proxy.from_environment = false;
+        config.proxy.remote_dns = true;
+        crate::config::install(config).unwrap();
+        let (socks_port, socks, socks_task) = socks5_proxy().await;
+        let (http_port, http, http_task) = http_proxy().await;
+        let before = lookups();
+        for address in [
+            format!("socks5://127.0.0.1:{socks_port}"),
+            format!("http://127.0.0.1:{http_port}"),
+        ] {
+            let proxy = Proxy::parse(&address).unwrap();
+            let named = both_paths(Some(&proxy), &format!("http://{NAME}/page")).await;
+            assert!(named.iter().all(|r| matches!(r, Ok(200))), "{named:?}");
+            let literal = both_paths(Some(&proxy), "http://10.0.0.1/").await;
+            assert!(
+                literal
+                    .iter()
+                    .all(|r| matches!(r, Err(FetchError::Ssrf(_)))),
+                "{literal:?}"
+            );
+        }
+        assert_eq!(before, lookups());
+        assert_eq!(*socks.lock().unwrap(), vec![format!("name {NAME}:80"); 2]);
+        assert_eq!(
+            *http.lock().unwrap(),
+            vec![format!("GET http://{NAME}/page HTTP/1.1"); 2]
+        );
+        crate::egress::dns::remember(PRIVATE_NAME, 80, &["127.0.0.1:80".parse().unwrap()]);
+        let direct = both_paths(None, &format!("http://{PRIVATE_NAME}/")).await;
+        assert!(
+            direct.iter().all(|r| matches!(r, Err(FetchError::Ssrf(_)))),
+            "{direct:?}"
+        );
+        socks_task.abort();
+        http_task.abort();
+    }
+
+    #[tokio::test]
+    async fn proxy_cookie_proof_uses_the_configured_route() {
+        let (port, http, task) = http_proxy().await;
+        let mut config = crate::config::DonsetchConfig::default();
+        config.proxy.from_environment = false;
+        config.proxy.remote_dns = true;
+        config.proxy.http = format!("http://127.0.0.1:{port}");
+        crate::config::install(config).unwrap();
+        let layer = crate::fetch::layer::LayerFetcher::new(false);
+        let timeout = std::time::Duration::from_secs(3);
+        let proof = layer
+            .prove_cookies(
+                &format!("http://{NAME}/proof"),
+                NAME,
+                "chrome-local",
+                &[],
+                timeout,
+            )
+            .await;
+        assert_eq!(proof.status, 200);
+        let blocked = layer
+            .prove_cookies(
+                "http://localhost/",
+                "localhost",
+                "chrome-local",
+                &[],
+                timeout,
+            )
+            .await;
+        assert_eq!(blocked.status, 0);
+        assert_eq!(
+            *http.lock().unwrap(),
+            [format!("GET http://{NAME}/proof HTTP/1.1")]
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_named_local_proxy_can_relay_a_pinned_public_ip() {
+        install(false);
+        let (port, socks, task) = socks5_proxy().await;
+        let proxy = Proxy::parse(&format!("socks5://localhost:{port}")).unwrap();
+        let results = both_paths(Some(&proxy), &format!("http://{PUBLIC_NAME}/page")).await;
+        assert!(results.iter().all(|r| matches!(r, Ok(200))), "{results:?}");
+        assert_eq!(
+            *socks.lock().unwrap(),
+            vec![format!("address {PUBLIC_NAME}:80"); 2]
+        );
+        task.abort();
     }
 
     /// An unresolvable name must not reach a proxy which would answer it.

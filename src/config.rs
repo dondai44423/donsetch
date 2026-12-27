@@ -72,6 +72,8 @@ section!(StateSection {
 
 section!(ProxySection {
     from_environment: bool = true,
+    /// Trust the selected proxy to resolve names and reject private destinations.
+    remote_dns: bool = false,
     http: String = String::new(),
     https: String = String::new(),
     all: String = String::new(),
@@ -79,12 +81,10 @@ section!(ProxySection {
     pool: Vec<String> = Vec::new(),
     egress_persist: bool = true,
     /// Opt-in (default false): web_fetch rides proxy-pool lanes,
-    /// sticky per host, rotating on 429/407/dead/timeout. Off, fetch
-    /// rides the home IP; search and crawl are the pool's default
-    /// users. Enable with `donsetch proxy fetch on`.
+    /// sticky per host, rotating on 429/407/dead/timeout. Off skips
+    /// the pool and keeps configured forward proxies.
     fetch_rotate: bool = false,
-    /// Crawl rides proxy-pool lanes by default. Off keeps every
-    /// crawl request on the home IP. `donsetch proxy crawl off`.
+    /// Crawl uses the pool by default. Off keeps configured forward proxies.
     crawl_rotate: bool = true,
 });
 
@@ -1846,6 +1846,13 @@ pub(crate) fn fieldbook() -> &'static Fieldbook {
         ),
         (
             "proxy",
+            "remote_dns",
+            FieldKind::Bool,
+            "false",
+            "send hostnames to trusted HTTP and SOCKS5 proxies that block private destinations",
+        ),
+        (
+            "proxy",
             "http",
             FieldKind::Str,
             "(ambient)",
@@ -1891,14 +1898,14 @@ pub(crate) fn fieldbook() -> &'static Fieldbook {
             "fetch_rotate",
             FieldKind::Bool,
             "false",
-            "opt-in: web_fetch rides proxy-pool lanes (sticky per host; rotate on 429/407/dead/timeout); off = home IP (`donsetch proxy fetch on`)",
+            "use the pool for fetches, rotating on 429, 407, connection failure or timeout (`donsetch proxy fetch on`)",
         ),
         (
             "proxy",
             "crawl_rotate",
             FieldKind::Bool,
             "true",
-            "crawl rides proxy-pool lanes; off = crawl on the home IP (`donsetch proxy crawl off`)",
+            "use the pool for crawl requests. Forward proxies still apply when off (`donsetch proxy crawl off`)",
         ),
         // tls
         (

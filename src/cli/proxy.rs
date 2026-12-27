@@ -3,28 +3,26 @@
 //! Subcommands:
 //!   add <url> [url...] [--no-check]  Add proxies (validated, optionally probed)
 //!   remove <id> [id...]              Remove proxies by host:port or URL
-//!   list                             Show all configured proxies
-//!   check                            Probe all proxies (connectivity + exit IP)
-//!   clear                            Remove all proxies
+//!   list                             Show saved and configured pool entries
+//!   check                            Test the pool or HTTPS forward proxy and verify exit IPs
+//!   clear                            Remove all saved proxies
 //!   test <url>                       Test a single proxy without adding
 //!   import <file>                    Import proxies from file (one URL per line)
 //!   export [file]                    Export to file (default: stdout)
 //!   fetch on|off                     web_fetch rides pool lanes (opt-in; default off)
-//!   crawl on|off                     crawl rides pool lanes (default on; off = home IP)
+//!   crawl on|off                     crawl uses the pool by default. Off keeps forward proxies
 //!
 //! Config: cache_dir/proxies.txt (one URL per line, # comments)
 //! Env: DONSEEK_PROXIES (comma-separated, overrides config for same host:port)
 
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use crate::fetch::layer::LayerFetcher;
 
 use crate::DISPLAY_NAME;
 use crate::cli;
 use crate::egress::proxy::{self, Proxy, ProxyScheme};
 
-const PROBE_HOST: &str = "api.ipify.org";
-const PROBE_PORT: u16 = 80;
 const SLOW_THRESHOLD: Duration = Duration::from_secs(3);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -148,12 +146,12 @@ async fn cmd_pool_toggle(args: &[String], which: &str) {
     let (on_line, off_line) = if fetch {
         (
             "web_fetch rides the proxy pool lanes",
-            "web_fetch stays on your IP (the default)",
+            "web_fetch skips the pool (the default)",
         )
     } else {
         (
             "crawl rides the proxy pool lanes (the default)",
-            "crawl stays on your IP",
+            "crawl skips the pool",
         )
     };
     let value = match args.get(3).map(|s| s.as_str()) {
@@ -167,7 +165,7 @@ async fn cmd_pool_toggle(args: &[String], which: &str) {
                 if current {
                     "pool lanes (on)"
                 } else {
-                    "your IP (off)"
+                    "outside the pool (off)"
                 },
             );
             println!();
@@ -225,13 +223,13 @@ async fn cmd_add(args: &[String]) {
     enum Status {
         New(Proxy),
         Duplicate(Proxy),
-        Invalid(String, String), // (raw_url, error_msg)
+        Invalid(usize, String), // Input index only. A rejected URL can contain secrets.
     }
 
     let mut entries: Vec<Status> = Vec::new();
     let mut seen_ids: Vec<String> = Vec::new();
 
-    for url in &urls {
+    for (index, url) in urls.iter().enumerate() {
         match Proxy::parse(url) {
             Ok(p) => {
                 let id = p.id();
@@ -243,7 +241,7 @@ async fn cmd_add(args: &[String]) {
                 }
             }
             Err(e) => {
-                entries.push(Status::Invalid(url.to_string(), e.to_string()));
+                entries.push(Status::Invalid(index + 1, e.to_string()));
             }
         }
     }
@@ -287,13 +285,10 @@ async fn cmd_add(args: &[String]) {
             Status::New(p) => {
                 to_save.push(p.clone());
                 added += 1;
-                let detail = if check && probe_idx < probe_results.len() {
-                    let r = &probe_results[probe_idx];
-                    probe_idx += 1;
-                    format_probe_detail(r)
-                } else {
-                    String::new()
-                };
+                let probe = probe_results.get(probe_idx);
+                probe_idx += 1;
+                let failed = probe.is_some_and(|r| !r.alive);
+                let detail = probe.map(format_probe_detail).unwrap_or_default();
                 if detail.is_empty() {
                     println!(
                         "  {} {:<7} {:<30} added",
@@ -304,7 +299,11 @@ async fn cmd_add(args: &[String]) {
                 } else {
                     println!(
                         "  {} {:<7} {:<30} added  {}",
-                        cli::icon_pass(),
+                        if failed {
+                            cli::icon_warn()
+                        } else {
+                            cli::icon_pass()
+                        },
                         scheme_str(p),
                         p.id(),
                         detail
@@ -320,12 +319,12 @@ async fn cmd_add(args: &[String]) {
                     p.id()
                 );
             }
-            Status::Invalid(url, e) => {
+            Status::Invalid(index, e) => {
                 skipped += 1;
                 println!(
                     "  {} {}",
                     cli::icon_fail(),
-                    cli::dim(&format!("{url}  invalid: {e}"))
+                    cli::dim(&format!("input {index} invalid: {e}"))
                 );
             }
         }
@@ -388,7 +387,13 @@ async fn cmd_remove(args: &[String]) {
                 to_remove.push(idx);
             }
             _ => {
-                not_found_args.push(arg.clone());
+                not_found_args.push(if arg.parse::<usize>().is_ok() {
+                    arg.clone()
+                } else {
+                    Proxy::parse(arg)
+                        .map(|p| p.id())
+                        .unwrap_or_else(|_| "invalid proxy URL".into())
+                });
                 not_found += 1;
             }
         }
@@ -421,24 +426,29 @@ async fn cmd_list() {
     cli::print_title(&format!("{DISPLAY_NAME} Proxy Configuration"));
     println!();
 
-    let proxies = proxy::load_config();
+    let configured = proxy::load_env();
+    let overrides: std::collections::HashSet<_> = configured.iter().map(Proxy::id).collect();
+    let proxies = proxy::merged_pool(proxy::load_config(), configured);
     if proxies.is_empty() {
-        println!("  No proxies configured.");
-        println!("  Use `donsetch proxy add <url>` to add one.");
-        println!();
+        println!("  The pool is empty. Use `donsetch proxy add <url>` to add a proxy.");
+        println!("  Forward proxies are separate. Check them with `donsetch doctor`.");
         cli::print_footer();
         return;
     }
 
     for (i, p) in proxies.iter().enumerate() {
-        let auth = if p.user.is_empty() {
+        let auth = if p.user.is_empty() && p.pass.is_empty() {
             cli::dim("no auth")
         } else {
             cli::green("auth")
         };
         println!(
-            "  {:>3}  {:<7}  {:<30}  {}",
-            i + 1,
+            "  {:>6}  {:<7}  {:<30}  {}",
+            if overrides.contains(&p.id()) {
+                "config".into()
+            } else {
+                (i + 1).to_string()
+            },
             scheme_str(p),
             p.id(),
             auth
@@ -446,6 +456,9 @@ async fn cmd_list() {
     }
 
     println!();
+    if !overrides.is_empty() {
+        println!("  Edit config entries in [proxy] pool or DONSEEK_PROXIES.");
+    }
     let n = proxies.len();
     let word = if n == 1 { "proxy" } else { "proxies" };
     println!("  {} {} configured", n, word);
@@ -460,13 +473,25 @@ async fn cmd_check() {
     cli::print_title(&format!("{DISPLAY_NAME} Proxy Check"));
     println!();
 
-    let proxies = proxy::load_config();
+    let mut proxies = proxy::load_all();
     if proxies.is_empty() {
-        println!("  No proxies configured.");
-        println!("  Use `donsetch proxy add <url>` to add one.");
-        println!();
-        cli::print_footer();
-        return;
+        match proxy::from_env_for(crate::fetch::layer::EXIT_IP_URL) {
+            Ok(Some(proxy)) => {
+                println!("  Empty pool. Checking the HTTPS forward proxy for api.ipify.org.");
+                proxies.push(proxy);
+            }
+            Ok(None) => {
+                println!(
+                    "  No pool or HTTPS proxy for api.ipify.org. Check NO_PROXY or add a proxy."
+                );
+                cli::print_footer();
+                return;
+            }
+            Err(e) => {
+                crate::diag!("  {e}");
+                std::process::exit(1);
+            }
+        }
     }
 
     let total = proxies.len();
@@ -755,110 +780,42 @@ async fn cmd_export(args: &[String]) {
 
 // ── Probe ────────────────────────────────────────────────────
 
-/// Connect through the proxy to api.ipify.org:80 via HTTP/1.0.
-/// No TLS : we're testing the tunnel, not the TLS stack. The
-/// response body is the exit IP address.
+/// Check the same HTTPS route used by search preflight.
 pub(crate) async fn probe_proxy(px: &Proxy) -> ProbeResult {
-    let t0 = Instant::now();
+    probe_with(&LayerFetcher::new(false), px).await
+}
 
-    // Step 1: tunnel through the proxy to the probe endpoint.
-    let connect = px.connect(PROBE_HOST, PROBE_PORT);
-    let mut stream = match tokio::time::timeout(PROBE_TIMEOUT, connect).await {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
-            return ProbeResult {
-                alive: false,
-                exit_ip: None,
-                latency: t0.elapsed(),
-                error: Some(e.to_string()),
-            };
-        }
-        Err(_) => {
-            return ProbeResult {
-                alive: false,
-                exit_ip: None,
-                latency: t0.elapsed(),
-                error: Some("connection timeout".into()),
-            };
-        }
-    };
-
-    // Step 2: HTTP/1.0 GET (server closes after response).
-    let req = format!("GET / HTTP/1.0\r\nHost: {PROBE_HOST}\r\nConnection: close\r\n\r\n");
-    let write_fut = stream.write_all(req.as_bytes());
-    if tokio::time::timeout(Duration::from_secs(5), write_fut)
-        .await
-        .is_err()
-    {
-        return ProbeResult {
-            alive: false,
-            exit_ip: None,
-            latency: t0.elapsed(),
-            error: Some("write timeout".into()),
-        };
-    }
-
-    // Step 3: read response until EOF (HTTP/1.0 closes connection).
-    let mut buf = Vec::with_capacity(2048);
-    let mut tmp = [0u8; 2048];
-    let read_loop = async {
-        loop {
-            match stream.read(&mut tmp).await {
-                Ok(0) => break,
-                Ok(n) => {
-                    buf.extend_from_slice(&tmp[..n]);
-                    if buf.len() > 8192 {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-    };
-    let _ = tokio::time::timeout(Duration::from_secs(5), read_loop).await;
-
-    let latency = t0.elapsed();
-    let body = String::from_utf8_lossy(&buf);
-
-    // Body is after \r\n\r\n. api.ipify.org returns just the IP.
-    let ip_str = body.split("\r\n\r\n").nth(1).unwrap_or("").trim();
-
-    if !ip_str.is_empty() && ip_str.parse::<std::net::IpAddr>().is_ok() {
-        ProbeResult {
-            alive: true,
-            exit_ip: Some(ip_str.to_string()),
-            latency,
-            error: None,
-        }
-    } else {
-        ProbeResult {
-            alive: false,
-            exit_ip: None,
-            latency,
-            error: Some(if ip_str.is_empty() {
-                "no exit IP returned".into()
-            } else {
-                let snippet: String = ip_str.chars().take(80).collect();
-                format!("invalid response: {snippet}")
+async fn probe_with(layer: &LayerFetcher, px: &Proxy) -> ProbeResult {
+    let started = Instant::now();
+    let result = layer.proxy_exit_ip(px, PROBE_TIMEOUT).await;
+    ProbeResult {
+        alive: result.is_ok(),
+        exit_ip: result.as_ref().ok().map(ToString::to_string),
+        latency: started.elapsed(),
+        error: result
+            .err()
+            .map(|e| match crate::fetch::layer::proxy_dns_hint(&e) {
+                Some(hint) => format!("{e}. {hint}"),
+                None => e.to_string(),
             }),
-        }
     }
 }
 
 /// Probe all proxies in parallel, notifying `on_each` as each finishes.
 async fn probe_all_progress<F: Fn(&str) + Sync>(proxies: &[Proxy], on_each: F) -> Vec<ProbeResult> {
-    let futures: Vec<_> = proxies
-        .iter()
-        .map(|p| {
-            let on_each = &on_each;
-            async move {
-                let res = probe_proxy(p).await;
-                on_each(&p.id());
-                res
-            }
+    use futures_util::StreamExt;
+    let layer = LayerFetcher::new(false);
+    let layer = &layer;
+    let on_each = &on_each;
+    futures_util::stream::iter(proxies)
+        .map(|p| async move {
+            let res = probe_with(layer, p).await;
+            on_each(&p.id());
+            res
         })
-        .collect();
-    futures_util::future::join_all(futures).await
+        .buffered(8)
+        .collect()
+        .await
 }
 
 #[allow(dead_code)]
@@ -913,7 +870,7 @@ fn format_probe_detail(r: &ProbeResult) -> String {
         }
     } else {
         let err = r.error.as_deref().unwrap_or("unknown");
-        format!("{} {}", cli::red("dead"), cli::dim(err))
+        format!("{} {}", cli::red("check failed"), cli::dim(err))
     }
 }
 
@@ -943,15 +900,15 @@ pub fn help() {
         cli::cyan("remove <id> [id...]")
     );
     println!(
-        "    {}                             Show all configured proxies",
+        "    {}                             Show saved and configured pool entries",
         cli::cyan("list")
     );
     println!(
-        "    {}                            Probe all proxies (connectivity + exit IP)",
+        "    {}                            Test the pool or HTTPS forward proxy and verify exit IPs",
         cli::cyan("check")
     );
     println!(
-        "    {}                            Remove all proxies",
+        "    {}                            Remove all saved proxies",
         cli::cyan("clear")
     );
     println!(
@@ -959,11 +916,11 @@ pub fn help() {
         cli::cyan("fetch on|off")
     );
     println!(
-        "    {}                     crawl rides pool lanes (default on; off = home IP)",
+        "    {}                     crawl uses the pool by default. Off keeps forward proxies",
         cli::cyan("crawl on|off")
     );
     println!(
-        "    {}                       Test a proxy without adding it",
+        "    {}                       Check one proxy over HTTPS without adding it",
         cli::cyan("test <url>")
     );
     println!(
@@ -976,12 +933,19 @@ pub fn help() {
     );
 
     cli::print_section("Proxy URL Format");
-    println!("    socks5://user:pass@host:port     SOCKS5 with auth (remote DNS, no leak)");
+    println!("    socks5://user:pass@host:port     SOCKS5 with auth");
     println!("    socks5://host:port               SOCKS5 without auth");
     println!("    http://user:pass@host:port       HTTP CONNECT with auth");
     println!("    http://host:port                 HTTP CONNECT without auth");
     println!("    user:pass@host:port              Bare = HTTP CONNECT (backward compat)");
     println!("    host:port                        No auth, HTTP CONNECT");
+
+    println!("    Only numbered entries are saved locally. Edit config entries at their source.");
+    cli::print_section("Proxy DNS");
+    println!("    By default, the proxy receives a locally checked IP address.");
+    println!("    If CONNECT must match the TLS name (SNI), use donsetch settings proxies");
+    println!("    or run donsetch settings set proxy.remote_dns true. Restart MCP after saving.");
+    println!("    All selected proxies must then block names that resolve to private addresses.");
 
     cli::print_section("Examples");
     println!("    donsetch proxy add socks5://user:pass@1.2.3.4:1080");
@@ -989,12 +953,12 @@ pub fn help() {
     println!("    donsetch proxy remove 1          # remove first proxy from list");
     println!("    donsetch proxy check");
     println!("    donsetch proxy fetch on          # opt web_fetch into the pool");
-    println!("    donsetch proxy crawl off         # keep crawl on your IP");
+    println!("    donsetch proxy crawl off         # skip the pool for crawl");
     println!();
     println!(
         "  {}",
         cli::dim(
-            "Config: cache_dir/proxies.txt  ·  Env: DONSEEK_PROXIES (comma-separated)\n  Pool use: search and crawl ride the lanes; fetch opts in (`fetch on`); `crawl off` stays on home IP."
+            "Config: cache_dir/proxies.txt  ·  Env: DONSEEK_PROXIES (comma-separated)\n  Search and crawl use the pool by default. Fetch opts in with `fetch on`. Forward proxies still apply outside the pool."
         )
     );
     println!();

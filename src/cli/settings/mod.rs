@@ -600,7 +600,7 @@ pub fn help() {
     );
     cli::print_opt(
         "Keys & Proxies",
-        "Add/reset/remove BYOK keys & plugins, manage/probe proxies, and reset burned proxy health",
+        "Manage keys, plugins, proxy DNS, tunnel checks and proxy health",
     );
     cli::print_opt(
         "MCP & Rules",
@@ -629,6 +629,10 @@ pub fn help() {
         "List or apply a preset (slow-network, balanced, low-memory)",
     );
     cli::print_opt("path", "Print the active donsetch.toml target path");
+    cli::print_opt(
+        "donsetch settings set proxy.remote_dns true",
+        "Let trusted proxies resolve site names and block private addresses. See donsetch settings proxies.",
+    );
 
     println!();
     println!(

@@ -1829,7 +1829,7 @@ pub(crate) fn mint_with_jar(
     seed: Vec<StoredCookie>,
     proxy: Option<&str>,
     allow_private: bool,
-    route: Option<crate::http::RequestStart>,
+    policy: Option<&crate::http::Policy>,
 ) -> Result<Mint, MintError> {
     let (value, cost, _) = run_within(
         Mode::Mint,
@@ -1841,7 +1841,7 @@ pub(crate) fn mint_with_jar(
         proxy,
         0,
         allow_private,
-        route,
+        policy,
     )?;
     mint_from(value, cost)
 }
@@ -1901,7 +1901,7 @@ pub(crate) fn content_with_jar(
     proxy: Option<&str>,
     text_target: usize,
     allow_private: bool,
-    route: Option<crate::http::RequestStart>,
+    policy: Option<&crate::http::Policy>,
 ) -> Result<Content, MintError> {
     let (value, cost, loader_logs) = run_within(
         Mode::Content,
@@ -1913,7 +1913,7 @@ pub(crate) fn content_with_jar(
         proxy,
         text_target,
         allow_private,
-        route,
+        policy,
     )?;
     content_from(value, cost, loader_logs)
 }
@@ -1929,7 +1929,7 @@ fn run_within(
     proxy: Option<&str>,
     text_target: usize,
     allow_private: bool,
-    route: Option<crate::http::RequestStart>,
+    policy: Option<&crate::http::Policy>,
 ) -> Result<(serde_json::Value, Cost, Vec<String>), MintError> {
     let _slot = envelope::slot();
     envelope::init_v8().map_err(MintError::Runtime)?;
@@ -1939,7 +1939,13 @@ fn run_within(
         .ok()
         .and_then(|parsed| parsed.host_str().map(str::to_string))
         .unwrap_or_default();
-    let guard = Guard::with_route(limits.clone(), &page_host, allow_private, route);
+    let guard = Guard::with_route(
+        limits.clone(),
+        &page_host,
+        allow_private,
+        policy.and_then(|p| p.engine_url.clone()),
+        policy.is_some_and(|p| p.proxy_remote_dns),
+    );
     guard.jar().seed(url, seed);
     let wire = Wire::guarded(identity, &guard, proxy).map_err(MintError::Runtime)?;
     let wire_handle = wire.handle();

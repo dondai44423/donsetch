@@ -102,6 +102,14 @@ pub struct Request {
 }
 
 impl Request {
+    fn proof(url: &str, allow_private: bool, deadline: std::time::Duration) -> Self {
+        Self {
+            allow_private,
+            deadline,
+            ..Self::new(url)
+        }
+    }
+
     /// A learning, direct fetch that keeps the body.
     pub fn new(url: impl Into<String>) -> Self {
         Self {
@@ -611,19 +619,23 @@ impl Session {
         allow_private: bool,
         timeout: std::time::Duration,
     ) -> CookieProof {
-        let mut worker = lock(&self.idle).pop().unwrap_or_else(|| {
-            fetch::Worker::learning_pooled(
-                state::State::default(),
-                std::sync::Arc::clone(&self.cache),
-                std::sync::Arc::clone(&self.pool),
-            )
-        });
-        let snapshot = lock(&self.state).clone();
-        worker.swap_state(snapshot);
-        let proof = worker.prove_cookies(url, host, identity, cookies, allow_private, timeout);
-        let _ = worker.swap_state(state::State::default());
-        lock(&self.idle).push(worker);
-        proof
+        self.prove_cookies_via(
+            &Request::proof(url, allow_private, timeout),
+            host,
+            identity,
+            cookies,
+        )
+    }
+
+    /// Test cookies using the document's route, URL guard and deadline.
+    pub fn prove_cookies_via(
+        &self,
+        request: &Request,
+        host: &str,
+        identity: &str,
+        cookies: &[state::StoredCookie],
+    ) -> CookieProof {
+        self.with_proof_worker(|worker| worker.prove_cookies_via(request, host, identity, cookies))
     }
 
     /// Prove a mined contract against the session's current cookie jar (plus any
@@ -637,6 +649,24 @@ impl Session {
         allow_private: bool,
         timeout: std::time::Duration,
     ) -> ContractProof {
+        self.prove_contract_via(
+            &Request::proof(doc_url, allow_private, timeout),
+            contract,
+            extra_cookies,
+        )
+    }
+
+    /// Test a saved request using the document's route, URL guard and deadline.
+    pub fn prove_contract_via(
+        &self,
+        request: &Request,
+        contract: &MinedContract,
+        extra_cookies: &[state::StoredCookie],
+    ) -> ContractProof {
+        self.with_proof_worker(|worker| worker.prove_contract_via(request, contract, extra_cookies))
+    }
+
+    fn with_proof_worker<T>(&self, run: impl FnOnce(&mut fetch::Worker) -> T) -> T {
         let mut worker = lock(&self.idle).pop().unwrap_or_else(|| {
             fetch::Worker::learning_pooled(
                 state::State::default(),
@@ -646,9 +676,9 @@ impl Session {
         });
         let snapshot = lock(&self.state).clone();
         worker.swap_state(snapshot);
-        let proof = worker.prove_contract(doc_url, contract, extra_cookies, allow_private, timeout);
+        let proof = run(&mut worker);
         let _ = worker.swap_state(state::State::default());
-        lock(&self.idle).push(worker);
+        return_worker(&self.idle, worker);
         proof
     }
 

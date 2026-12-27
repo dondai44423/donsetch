@@ -34,6 +34,61 @@ fn request(url: String) -> Request {
 }
 
 #[test]
+fn proxy_dns_does_not_carry_over_to_the_next_request() {
+    let proxy = Server::start(|_| Reply::Full {
+        status: 200,
+        headers: vec![("Cache-Control".into(), "public, max-age=3600".into())],
+        body: page("Proxy").into_bytes(),
+    });
+    let name = "proxy-only.invalid";
+    crate::envelope::test_hosts::pin(name, [127, 0, 0, 1].into());
+    let mut req = request(format!("http://{name}/"));
+    req.allow_private = false;
+    req.proxy = Some(proxy.url(""));
+    req.policy.proxy_remote_dns = true;
+    let session = Session::new(false);
+    let first = session.fetch(&req);
+    assert_eq!(first.class, Class::Content, "{:?}", first.failures);
+    assert_eq!(proxy.hit_count(), 1);
+    req.policy.proxy_remote_dns = false;
+    let pinned = session.fetch(&req);
+    assert_ne!(pinned.class, Class::Content);
+    assert_eq!(proxy.hit_count(), 1, "pinned fetch sent a private target");
+}
+
+#[test]
+fn proxy_dns_cannot_relay_private_literals_or_redirects() {
+    let proxy = Server::start(|_| Reply::Redirect("http://127.0.0.1/private".into()));
+    let session = Session::new(false);
+    for url in [
+        "http://localhost/",
+        "http://[::1]/",
+        "http://public.invalid/",
+    ] {
+        let mut req = once_via(proxy.url(""), url.into());
+        req.allow_private = false;
+        req.policy.proxy_remote_dns = true;
+        let err = session.once(&req).unwrap_err();
+        assert!(err.starts_with("denied:"), "{err}");
+    }
+    assert_eq!(proxy.hit_count(), 1);
+}
+
+#[test]
+fn proxy_connect_refusals_show_status_and_limit_header_size() {
+    for (size, expected) in [(100, "proxy HTTP 403"), (70000, "headers exceed 64 KiB")] {
+        let proxy = Server::start(move |_| Reply::Full {
+            status: 403,
+            headers: vec![("X-Detail".into(), "a".repeat(size))],
+            body: vec![],
+        });
+        let req = once_via(proxy.url(""), "https://example.invalid/".into());
+        let err = Session::new(false).once(&req).unwrap_err();
+        assert!(err.contains(expected), "{err}");
+    }
+}
+
+#[test]
 fn a_session_is_shared_by_threads() {
     fn shared<T: Send + Sync + 'static>() {}
     shared::<Session>();

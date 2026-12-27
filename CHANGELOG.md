@@ -1,5 +1,15 @@
 # Changelog
 
+## [5.8.7] - 2026-12-27
+
+### Fixed
+
+- Proxies that require the CONNECT hostname to match the TLS server name can now resolve destinations. Enable `proxy.remote_dns` only when all selected proxies block private DNS answers. Local IP checks remain the default (#546, thanks to @asychev).
+- Local proxies named `localhost` can relay public pages with private access disabled. Turning off environment proxies also ignores ambient `NO_PROXY`.
+- Browser tunnels and checks for saved cookies and replay requests respect the configured proxy. Switching DNS modes separates cached pages and connections.
+- `doctor` and fetch errors distinguish an interrupted tunnel from certificate verification failures. Rejected proxy URLs no longer print credentials.
+- `proxy check` verifies HTTPS and a valid exit IP, includes configured pool entries and checks the HTTPS forward proxy when the pool is empty. CONNECT failures report the HTTP status and oversized proxy headers are rejected.
+
 ## [5.8.6] - 2026-12-26
 
 ### Fixed

@@ -85,7 +85,7 @@ There is no telemetry endpoint. The data sent depends on the command.
 
 | Operation | Destination and data |
 |---|---|
-| Fetch, crawl and screenshot | Requested sites, their redirects, page resources and selected interfaces receive requests. Browsers also load site scripts. Configured proxies see destination addresses. |
+| Fetch, crawl and screenshot | Requested sites, their redirects, page resources and selected interfaces receive requests. Browsers also load site scripts. Configured proxies see destinations. With [proxy DNS](docs/proxies.md#who-resolves-the-destination) enabled, each proxy must block names that resolve to private networks. |
 | Search | Queries go to the [enabled sources and providers](docs/tools.md#search), including keyless endpoints. Use `donsetch search --sources` to inspect the installed set. Reading results contacts their sites. |
 | Diagnostics | The stealth check contacts `tls.peet.ws`. Proxy tests query `api.ipify.org` through the chosen proxy. |
 | Install and update | GitHub release feeds, API and asset hosts supply versions and archives. npm supplies package metadata and pins. Optional standalone Bladebro installation uses a fixed GitHub release verified against built-in digests. |

@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use super::Daemon;
 use super::errors::{policy_error_value, tool_error, tool_error_structured};
 use crate::error::FetchError;
-use crate::fetch::guards::{ensure_url_safe, validate_url_basic};
+use crate::fetch::guards::validate_url_basic;
 
 const WAIT_MS_MAX: u64 = 5000;
 
@@ -133,7 +133,7 @@ pub async fn web_screenshot_tool(
     // notifications/cancelled (the launch is killed on drop).
     let work = async {
         let inner: Result<serde_json::Value, serde_json::Value> = async {
-            let target = ensure_url_safe(target.as_str())
+            let target = crate::browser::egress::browser_url(target.as_str())
                 .await
                 .map_err(|error| fetch_failure(&error, &url_in, ToString::to_string))?;
             let capture =

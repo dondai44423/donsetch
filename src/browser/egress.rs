@@ -1,6 +1,6 @@
 //! One network boundary for all Chromium targets, including workers and
-//! speculative connects. SOCKS5 carries the original name. Only numeric,
-//! vetted addresses ever reach the dialer or a configured upstream proxy.
+//! speculative connects. SOCKS5 carries the original name. Only a trusted
+//! upstream with proxy DNS enabled can resolve it on Chromium's behalf.
 use crate::fetch::guards::{is_ssrf_ip, private_egress_allowed, validate_url_basic};
 use std::{
     io,
@@ -149,6 +149,19 @@ fn approved(addrs: &[SocketAddr], own: SocketAddr, private: bool) -> bool {
             .all(|a| *a != own && (private || !is_ssrf_ip(&a.ip())))
 }
 
+/// The pre-navigation gate and the SOCKS boundary must agree about who
+/// resolves a proxied name. A direct connection still needs local DNS checks.
+pub(crate) async fn browser_url(raw: &str) -> Result<url::Url, crate::error::FetchError> {
+    if crate::config::cfg().proxy.remote_dns {
+        let url = validate_url_basic(raw)?;
+        let route = crate::egress::request_route::RequestRoute::configured();
+        if route.proxy_for(url.as_str())?.is_some() {
+            return Ok(url);
+        }
+    }
+    crate::fetch::guards::ensure_url_safe(raw).await
+}
+
 async fn open(
     socket: &mut TcpStream,
     own: SocketAddr,
@@ -170,18 +183,34 @@ async fn open(
     } else {
         ("http", "https")
     };
-    validate_url_basic(&format!("{other}://{host}:{port}/")).map_err(io::Error::other)?;
+    let alt = validate_url_basic(&format!("{other}://{host}:{port}/")).map_err(io::Error::other)?;
     let url =
         validate_url_basic(&format!("{scheme}://{host}:{port}/")).map_err(io::Error::other)?;
     let host = url.host_str().ok_or(io::ErrorKind::InvalidData)?;
+    let route = crate::egress::request_route::RequestRoute::configured();
+    let mut upstream = route.proxy_for(url.as_str()).map_err(io::Error::other)?;
+    // A SOCKS request for an alternate TLS port carries no scheme. Do not
+    // fall back to a direct connection when only an HTTPS proxy was set.
+    if !matches!(port, 80 | 443) && upstream.is_none() {
+        upstream = route.proxy_for(alt.as_str()).map_err(io::Error::other)?;
+    }
+    if crate::config::cfg().proxy.remote_dns
+        && let Some(proxy) = &upstream
+        && let Some(name) = url.domain()
+    {
+        return proxy
+            .connect(name, port)
+            .await
+            .map(Some)
+            .map_err(io::Error::other);
+    }
     let addrs = crate::egress::dns::resolve(host, port)
         .await
         .map_err(io::Error::other)?;
     if !approved(&addrs, own, private_egress_allowed()) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    let route = crate::egress::request_route::RequestRoute::configured();
-    if let Some(proxy) = route.proxy_for(url.as_str()).map_err(io::Error::other)? {
+    if let Some(proxy) = upstream {
         let ip = addrs.iter().find(|a| a.is_ipv4()).unwrap_or(&addrs[0]).ip();
         return proxy
             .connect(&ip.to_string(), port)
@@ -224,6 +253,48 @@ mod tests {
         ));
         assert!(!approved(&[], own, true));
         assert!(!approved(&[own], own, true));
+    }
+
+    #[tokio::test]
+    async fn browser_proxy_receives_the_name_only_on_a_trusted_route() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = crate::config::DonsetchConfig::default();
+        cfg.proxy.from_environment = false;
+        cfg.proxy.remote_dns = true;
+        cfg.proxy.https = format!("http://{}", listener.local_addr().unwrap());
+        cfg.proxy.no_proxy = "direct.invalid".to_string();
+        crate::config::install(cfg).unwrap();
+        let name = "upstream-only.invalid";
+        browser_url(&format!("https://{name}:8443/")).await.unwrap();
+        crate::egress::dns::remember("direct.invalid", 443, &["127.0.0.1:443".parse().unwrap()]);
+        assert!(browser_url("https://direct.invalid/").await.is_err());
+        assert!(browser_url("https://localhost/").await.is_err());
+        let upstream = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            while !buf.ends_with(b"\r\n\r\n") {
+                buf.push(stream.read_u8().await.unwrap());
+            }
+            assert!(buf.starts_with(b"CONNECT upstream-only.invalid:8443 HTTP/1.1\r\n"));
+            stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+        });
+        let boundary = Boundary::start().await.unwrap();
+        let mut socket = TcpStream::connect(boundary.server.trim_start_matches("socks5://"))
+            .await
+            .unwrap();
+        socket
+            .write_all(&[5, 1, 0, 5, 1, 0, 3, name.len() as u8])
+            .await
+            .unwrap();
+        socket.write_all(name.as_bytes()).await.unwrap();
+        socket.write_u16(8443).await.unwrap();
+        let mut reply = [0; 12];
+        tokio::time::timeout(Duration::from_secs(3), socket.read_exact(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&reply[..4], &[5, 0, 5, 0]);
+        upstream.await.unwrap();
     }
 
     #[tokio::test]

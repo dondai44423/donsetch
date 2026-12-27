@@ -584,45 +584,42 @@ fn check_binary() -> CheckResult {
     ))
 }
 
+fn network_hint(error: &crate::error::FetchError) -> &'static str {
+    use crate::error::FetchError;
+    if let Some(hint) = crate::fetch::layer::proxy_dns_hint(error) {
+        return hint;
+    }
+    match error {
+        FetchError::Tls(msg) if crate::error::is_blocked_ca_failure(msg) => {
+            "The certificate chain contains a blocked CA. Do not change the trust store."
+        }
+        FetchError::Tls(msg) if crate::error::is_cert_verify_failure(msg) => {
+            "Check the certificate chain. If your network re-signs HTTPS, set SSL_CERT_FILE or tls.cert_file to its trusted CA bundle."
+        }
+        FetchError::ProxyConfig(_) => "Correct the proxy settings shown under Fetch egress.",
+        FetchError::Http(msg) if msg.starts_with("CONNECT -> 407") => {
+            "The proxy requires authentication. Check the username and password."
+        }
+        FetchError::Dns(_) | FetchError::DnsTimeout(_) => {
+            "Check the resolver for the failing name. Trusted proxies can resolve destination names with proxy.remote_dns enabled."
+        }
+        FetchError::Denied { .. } => "Review your local rules for example.com.",
+        _ if matches!(
+            crate::egress::proxy::from_env_for("https://example.com"),
+            Ok(Some(_))
+        ) =>
+        {
+            "Check the proxy address, connectivity and logs for example.com. See Fetch egress for the active route."
+        }
+        _ => "Check the network, DNS and any NO_PROXY exclusions for example.com.",
+    }
+}
+
 async fn check_network(fetcher: &Fetcher) -> CheckResult {
     let generic = match fetcher.fetch("https://example.com").await {
         Ok(out) if out.status == 200 => out,
         Ok(out) => return CheckResult::Warn(format!("example.com returned HTTP {}", out.status)),
-        Err(e) => {
-            // Egress-filter environments are the one common case
-            // where a "network is fine" box still fails every
-            // fetch: curl works via the env proxy, direct sockets
-            // get reset. Surface the fix instead of a generic
-            // "check your connection".
-            // The advice must match what the daemon actually does:
-            // a proxy comes from the ambient env vars OR the [proxy]
-            // slots in donsetch.toml (from_env_for consults the
-            // config layer first; the pool lane adds proxy.pool).
-            let proxy_configured = [
-                "HTTPS_PROXY",
-                "https_proxy",
-                "HTTP_PROXY",
-                "http_proxy",
-                "ALL_PROXY",
-                "all_proxy",
-            ]
-            .iter()
-            .any(|v| std::env::var_os(v).is_some())
-                || {
-                    let p = &crate::config::cfg().proxy;
-                    !p.https.trim().is_empty()
-                        || !p.http.trim().is_empty()
-                        || !p.all.trim().is_empty()
-                        || !p.pool.is_empty()
-                };
-            let hint = if proxy_configured {
-                "A proxy is configured (env vars or [proxy] in donsetch.toml) and the direct fetch still failed: this looks like a TLS-intercepting egress network. donsetch honors it automatically (see 'Fetch egress'); if it still fails, export SSL_CERT_FILE=<the network's CA bundle> or set [tls] cert_file in donsetch.toml so the re-signed certificates verify, then re-run doctor."
-                    .to_string()
-            } else {
-                "Check your network connection and DNS. Behind an egress proxy? Set [proxy] https/http in donsetch.toml or export HTTPS_PROXY/HTTP_PROXY (NO_PROXY accepted).".into()
-            };
-            return CheckResult::Fail(e.to_string(), hint);
-        }
+        Err(e) => return CheckResult::Fail(e.to_string(), network_hint(&e).into()),
     };
     // The tool lane is a SEPARATE call chain into the same dialer:
     // fetch_persona, the navigation identity that every MCP
@@ -653,9 +650,7 @@ async fn check_network(fetcher: &Fetcher) -> CheckResult {
 /// Local-only: no network, stays in fast mode.
 fn check_fetch_egress() -> CheckResult {
     let proxy = &crate::config::cfg().proxy;
-    let slot_set = !proxy.https.trim().is_empty()
-        || !proxy.http.trim().is_empty()
-        || !proxy.all.trim().is_empty();
+    let slot_set = !proxy.https.trim().is_empty() || !proxy.all.trim().is_empty();
     // from_env_for already consults the [proxy] slots first and
     // gates only the ambient env read on from_environment: call it
     // unconditionally so the doctor's view matches the daemon's
@@ -687,13 +682,27 @@ fn check_fetch_egress() -> CheckResult {
 
     let mut bits = Vec::new();
     if let Some(p) = resolved {
-        bits.push(format!("egress via {} proxy {}:{} ({}; SOCKS5 keeps TLS end-to-end, HTTP CONNECT gets the interception-safe handshake)", if p.is_http_connect() { "http" } else { "socks5" }, p.host, p.port, if slot_set { "config" } else { "env" }));
+        let dns = if proxy.remote_dns || crate::config::cfg().fetch.allow_private_egress {
+            "proxy resolves destination hostnames"
+        } else {
+            "local DNS, proxy receives an IP address"
+        };
+        bits.push(format!(
+            "egress via {} proxy {} ({}). {dns}",
+            if p.is_http_connect() {
+                "HTTP"
+            } else {
+                "SOCKS5"
+            },
+            p.id(),
+            if slot_set { "config" } else { "env" }
+        ));
     } else {
         bits.push(if !proxy.from_environment {
             "direct egress (proxy.from_environment = false disables the env-proxy convention; [proxy] slots in donsetch.toml stay live)"
                 .into()
         } else {
-            "direct egress (no proxy env vars; export HTTPS_PROXY/HTTP_PROXY to route fetches)"
+            "direct egress for https://example.com (no selected proxy or matched NO_PROXY)"
                 .into()
         });
     }
@@ -767,7 +776,7 @@ fn check_proxy_pool() -> CheckResult {
     let mut bits = Vec::new();
     if lane_n == 0 {
         bits.push(
-            "pool empty (`donsetch proxy add <url>`, [proxy] pool or DONSEEK_PROXIES; direct-only egress)"
+            "pool empty (`donsetch proxy add <url>`, [proxy] pool or DONSEEK_PROXIES. Forward proxies still apply)"
                 .to_string(),
         );
     } else {
@@ -903,9 +912,7 @@ async fn check_egress_lanes(deep: bool) -> CheckResult {
         .unwrap_or_else(|| std::sync::Arc::new(crate::search::egress::EgressPool::from_env()));
     let summary = pool.lane_summary();
     if summary.is_empty() || (summary.len() == 1 && summary[0].is_direct) {
-        return CheckResult::Pass(
-            "direct-only egress (no proxy pool; every tool rides the home IP)".into(),
-        );
+        return CheckResult::Pass("no proxy pool (configured forward proxies still apply)".into());
     }
     let mut bits: Vec<String> = Vec::new();
     let mut bad = 0usize;
@@ -1032,12 +1039,7 @@ async fn check_tls(fetcher: &Fetcher) -> CheckResult {
             // check service is just unavailable. Don't alarm users.
             CheckResult::Pass("TLS connected (fingerprint service unavailable)".into())
         }
-        Err(_) => {
-            // Can't reach the fingerprint service at all. Still
-            // don't warn : the service may be down or blocked,
-            // and the TLS stack is fine (we use it for every fetch).
-            CheckResult::Pass("TLS stack active (fingerprint service unreachable)".into())
-        }
+        Err(e) => CheckResult::Warn(format!("TLS fingerprint check unavailable ({e})")),
     }
 }
 
