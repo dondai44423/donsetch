@@ -242,49 +242,256 @@ fn find_years(text: &str) -> Vec<String> {
     years
 }
 
-/// Apply coverage penalties and homonym sense disambiguation to results.
-/// Modifies `.score` in-place.
-pub fn penalize(query: &str, results: &mut [Merged]) {
-    let (anchors, specifiers) = extract_entities(query);
-    let sense = detect_tech_homonym_sense(query);
-    if anchors.is_empty() && specifiers.is_empty() && sense.is_none() {
-        return;
+/// Penalty for missing a user-quoted phrase (`"failed to solve"`).
+const QUOTED_PHRASE_MISS_PENALTY: f64 = 0.35;
+
+/// Penalty for missing an explicit diagnostic/exit code (`exit code 100`, `E0382`).
+const ERROR_CODE_MISS_PENALTY: f64 = 0.45;
+
+/// Penalty for a candidate that misses every named anchor in the query and
+/// matches less than half of the query's content terms (e.g. a dictionary entry
+/// matching only a modifier word like "current").
+const OFF_TOPIC_ANCHOR_PENALTY: f64 = 0.20;
+
+/// Penalty for a generic `/downloads` landing page on a multi-term query that
+/// is not asking to download or install software.
+const GENERIC_DOWNLOAD_PENALTY: f64 = 0.30;
+
+/// Penalty for dictionary/translation pages on non-definition multi-term queries.
+const DICTIONARY_NOISE_PENALTY: f64 = 0.20;
+
+/// Lower floor on combined coverage multipliers so partial matches still stay
+/// ordered above zero-match misses and log-penalties stay bounded.
+const MIN_PENALTY_FLOOR: f64 = 0.08;
+
+/// Bilingual and lexical dictionary hosts that frequently pollute localized
+/// SERPs when one common modifier word ("current", "release") appears in a query.
+const DICTIONARY_HOSTS: &[&str] = &[
+    "dict.leo.org",
+    "dict.cc",
+    "linguee.com",
+    "linguee.de",
+    "pons.com",
+    "wordreference.com",
+    "merriam-webster.com",
+    "dictionary.com",
+    "thesaurus.com",
+    "collinsdictionary.com",
+    "oxfordlearnersdictionaries.com",
+    "dictionary.cambridge.org",
+    "vocabulary.com",
+    "wiktionary.org",
+];
+
+/// Extract positive quoted phrases (`"failed to solve"`) from the query.
+/// Negated phrases (`-"foo bar"`) and single short tokens are excluded.
+fn extract_quoted_phrases(compiled_text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for token in super::query::tokens(compiled_text) {
+        if token.starts_with('-') {
+            continue;
+        }
+        if let Some(rest) = token.strip_prefix('"') {
+            let phrase = rest.strip_suffix('"').unwrap_or(rest).trim().to_lowercase();
+            let word_count = phrase.split_whitespace().count();
+            if word_count >= 2 || phrase.chars().count() >= 5 {
+                out.push(phrase);
+            }
+        }
+    }
+    out
+}
+
+/// Extract explicit error/exit codes from the query (`exit code 100`, `E0382`,
+/// `ORA-01017`, `ERR_CONNECTION_REFUSED`, `0x80070005`).
+fn extract_error_codes(compiled_text: &str) -> Vec<Entity> {
+    let mut codes = Vec::new();
+    let lower = compiled_text.to_ascii_lowercase();
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    for win in words.windows(3) {
+        if (win[0] == "exit" && matches!(win[1], "code" | "status"))
+            || (win[0] == "return" && win[1] == "code")
+            || (win[0] == "error" && win[1] == "code")
+        {
+            let num = win[2].trim_matches(|c: char| !c.is_ascii_digit());
+            if !num.is_empty() && num.len() <= 5 {
+                codes.push(Entity {
+                    variants: vec![
+                        format!("{} {} {}", win[0], win[1], num),
+                        format!("{}: {}", win[1], num),
+                        format!("{} {}", win[1], num),
+                        format!("exited with {num}"),
+                    ],
+                });
+            }
+        }
+    }
+    for raw in compiled_text.split_whitespace() {
+        if raw.starts_with('-') {
+            continue;
+        }
+        if super::authority::is_error_code_token(raw) {
+            let clean = raw
+                .trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
+                .to_ascii_lowercase();
+            if !codes.iter().any(|e| e.variants.contains(&clean)) {
+                codes.push(Entity {
+                    variants: vec![clean],
+                });
+            }
+        }
+    }
+    codes
+}
+
+fn is_dictionary_host(url: &str) -> bool {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| h.trim_start_matches("www.").to_ascii_lowercase())
+        })
+        .is_some_and(|h| {
+            DICTIONARY_HOSTS
+                .iter()
+                .any(|d| h == *d || h.ends_with(&format!(".{d}")))
+        })
+}
+
+fn asks_for_definition(query_lower: &str) -> bool {
+    [
+        "define",
+        "definition",
+        "meaning",
+        "translate",
+        "translation",
+        "synonym",
+        "antonym",
+        "dictionary",
+        "übersetzung",
+        "bedeutung",
+        "etymology",
+        "pronunciation",
+    ]
+    .iter()
+    .any(|w| query_lower.contains(w))
+}
+
+fn asks_for_download(query_lower: &str) -> bool {
+    [
+        "download",
+        "install",
+        "setup",
+        "installer",
+        "binary",
+        "binaries",
+        "tarball",
+        "release",
+        "releases",
+        "get started",
+    ]
+    .iter()
+    .any(|w| query_lower.contains(w))
+}
+
+fn is_generic_download_path(url: &str) -> bool {
+    let Ok(u) = url::Url::parse(url) else {
+        return false;
+    };
+    let path = u.path().trim_matches('/').to_ascii_lowercase();
+    matches!(path.as_str(), "download" | "downloads" | "get" | "install")
+}
+
+/// Precomputed per-query coverage context so evaluating every candidate in a
+/// pool parses the query only once.
+pub(crate) struct Context {
+    facts: super::query::QueryFacts,
+    anchors: Vec<Entity>,
+    quoted_phrases: Vec<String>,
+    error_codes: Vec<Entity>,
+    query_versions: Vec<String>,
+    query_years: Vec<String>,
+    sense: Option<TechHomonym>,
+    term_count: usize,
+    has_operators: bool,
+    wants_definition: bool,
+    wants_download: bool,
+}
+
+impl Context {
+    pub(crate) fn new(query: &str) -> Self {
+        let facts = super::query::QueryFacts::new(query);
+        let (anchors, specifiers) = extract_entities(query);
+        let sense = detect_tech_homonym_sense(query);
+        let compiled = facts.compiled();
+        let quoted_phrases = extract_quoted_phrases(&compiled.text);
+        let error_codes = extract_error_codes(&compiled.text);
+        let query_versions = specifiers
+            .iter()
+            .filter_map(|e| parse_version(&e.variants[0]))
+            .collect();
+        let query_years = specifiers
+            .iter()
+            .filter_map(|e| {
+                let v = &e.variants[0];
+                if is_year(v) { Some(v.clone()) } else { None }
+            })
+            .collect();
+        let lower = compiled.text.to_lowercase();
+        let term_count = facts.terms().count();
+        let has_operators = compiled.has_operators();
+        Self {
+            facts,
+            anchors,
+            quoted_phrases,
+            error_codes,
+            query_versions,
+            query_years,
+            sense,
+            term_count,
+            has_operators,
+            wants_definition: asks_for_definition(&lower),
+            wants_download: asks_for_download(&lower),
+        }
     }
 
-    // Separate version specifiers from year specifiers.
-    let query_versions: Vec<String> = specifiers
-        .iter()
-        .filter_map(|e| parse_version(&e.variants[0]))
-        .collect();
-    let query_years: Vec<String> = specifiers
-        .iter()
-        .filter_map(|e| {
-            let v = &e.variants[0];
-            if is_year(v) { Some(v.clone()) } else { None }
-        })
-        .collect();
-
-    for r in results.iter_mut() {
-        // Check title + snippet + URL for entity coverage.
+    /// Combined objective coverage multiplier (`MIN_PENALTY_FLOOR..=1.0`) for
+    /// one candidate. `1.0` means no coverage defect was observed.
+    pub(crate) fn multiplier(&self, r: &Merged) -> f64 {
         let text = format!("{} {} {}", r.title, r.snippet, r.url);
         let text_lower = text.to_lowercase();
-        let mut penalty = 1.0;
+        let mut penalty = 1.0_f64;
 
-        // Anchor penalty: missing a hyphenated compound = off-topic.
-        for anchor in &anchors {
+        // Hyphenated compound / model-code anchor penalty.
+        for anchor in &self.anchors {
             if !entity_covered(anchor, &text_lower) {
                 penalty *= ANCHOR_MISS_PENALTY;
             }
         }
 
-        // Version specifier: only penalize if NO query version
-        // appears in the result. Handles "python 3.12 vs 3.11"
-        // : a result mentioning 3.11 matches one query version.
-        let any_version_matches = query_versions
+        // Quoted phrase penalty: an explicit `"quoted phrase"` missing from
+        // title/snippet/URL is a clear relevance miss (especially exact errors).
+        for phrase in &self.quoted_phrases {
+            if !super::query::matches(phrase, &text) {
+                penalty *= QUOTED_PHRASE_MISS_PENALTY;
+            }
+        }
+
+        // Explicit diagnostic/exit code penalty (`exit code 100`, `E0382`, ...).
+        for code in &self.error_codes {
+            if !entity_covered(code, &text_lower) {
+                penalty *= ERROR_CODE_MISS_PENALTY;
+            }
+        }
+
+        // Version specifier: only penalize if NO query version appears in the
+        // result and a different minor of the same major is present.
+        let any_version_matches = self
+            .query_versions
             .iter()
             .any(|v| version_at_boundary(&text_lower, v));
         if !any_version_matches {
-            for qv in &query_versions {
+            for qv in &self.query_versions {
                 let query_major = qv.split('.').next().unwrap_or("");
                 let found = find_versions(&text);
                 let mismatch = found
@@ -292,29 +499,66 @@ pub fn penalize(query: &str, results: &mut [Merged]) {
                     .any(|fv| fv != qv && fv.split('.').next().unwrap_or("") == query_major);
                 if mismatch {
                     penalty *= SPECIFIER_MISMATCH_PENALTY;
-                    break; // one mismatch is enough
+                    break;
                 }
             }
         }
 
-        // Year specifier: only penalize if NO query year appears (at digit
-        // boundaries, never as a substring of a larger number like `12026999`)
-        // and a different year is present.
-        if !query_years.is_empty() {
+        // Year specifier: only penalize if NO query year appears and a different
+        // year is present.
+        if !self.query_years.is_empty() {
             let found = find_years(&text);
-            let any_year_matches = found.iter().any(|fy| query_years.contains(fy));
+            let any_year_matches = found.iter().any(|fy| self.query_years.contains(fy));
             if !any_year_matches && !found.is_empty() {
                 penalty *= SPECIFIER_MISMATCH_PENALTY;
             }
         }
 
-        // Candidate-side homonym sense disambiguation: demote off-domain senses
-        // (e.g. Facepunch's Rust video game on "rust 2026 edition changes").
-        if let Some(homonym) = sense {
+        // Candidate-side homonym sense disambiguation.
+        if let Some(homonym) = self.sense {
             penalty *= homonym_sense_penalty(homonym, &r.url, &text_lower);
         }
 
-        r.score *= penalty;
+        // Zero-anchor off-topic hit: a candidate matching none of the query's
+        // capitalized entities/quotes AND covering less than half its terms
+        // (e.g. a dictionary page matching only the modifier "current").
+        if !self.facts.anchors().is_empty() {
+            let (any_anchor, _) = self.facts.anchor_state(&text);
+            if !any_anchor && self.facts.coverage(&text) < 0.5 {
+                penalty *= OFF_TOPIC_ANCHOR_PENALTY;
+            }
+        }
+
+        // Bilingual/word dictionary noise on non-definition multi-term queries.
+        if self.term_count >= 2 && !self.wants_definition && is_dictionary_host(&r.url) {
+            penalty *= DICTIONARY_NOISE_PENALTY;
+        }
+
+        // Generic `/downloads` landing portals on specific multi-word queries
+        // that do not ask to download or install software. (Bare domain roots
+        // on multi-word queries are vetoed upfront in `contract::veto_lane`.)
+        if self.term_count >= 5
+            && !self.has_operators
+            && !self.wants_download
+            && is_generic_download_path(&r.url)
+        {
+            penalty *= GENERIC_DOWNLOAD_PENALTY;
+        }
+
+        if penalty < 1.0 {
+            penalty.max(MIN_PENALTY_FLOOR)
+        } else {
+            1.0
+        }
+    }
+}
+
+/// Apply coverage penalties and homonym sense disambiguation to results.
+/// Modifies `.score` in-place.
+pub fn penalize(query: &str, results: &mut [Merged]) {
+    let ctx = Context::new(query);
+    for r in results.iter_mut() {
+        r.score *= ctx.multiplier(r);
     }
 }
 
@@ -1063,5 +1307,107 @@ mod tests {
             "12026999 must not satisfy year 2026: {}",
             dated[0].score
         );
+    }
+
+    #[test]
+    fn exact_quoted_errors_and_exit_codes_separate_direct_matches_from_generic_docs() {
+        let q = r#"docker build "failed to solve" "did not complete successfully" apt-get install exit code 100"#;
+        let mut results = vec![
+            merged(
+                "Dockerfile reference",
+                "Reference guide for building Docker images with apt-get install.",
+                "https://docs.docker.com/reference/dockerfile/",
+                1.0,
+            ),
+            merged(
+                "Dockerfile cannot run apt-get (exit code: 100)",
+                r#"ERROR: failed to solve: process "/bin/sh -c apt-get install" did not complete successfully: exit code: 100"#,
+                "https://stackoverflow.com/questions/77970393/dockerfile-cannot-run-apt-get",
+                1.0,
+            ),
+        ];
+        penalize(q, &mut results);
+        assert_eq!(results[1].score, 1.0, "exact error match stays unpenalized");
+        assert!(
+            results[0].score < 0.25,
+            "generic docs missing quoted errors and exit code must drop sharply: {}",
+            results[0].score
+        );
+    }
+
+    #[test]
+    fn downloads_and_dictionaries_are_demoted_on_specific_queries() {
+        let q = "python asyncio TaskGroup cancel remaining tasks when one task raises exception";
+        // Bare homepage on a long technical query is vetoed by contract::veto_lane.
+        let facts = crate::search::query::QueryFacts::new(q);
+        let bare = crate::search::engines::Hit {
+            title: "Welcome to Python.org".into(),
+            url: "https://www.python.org/".into(),
+            snippet: "The official home of the Python Programming Language".into(),
+            rank: 0,
+            published: None,
+        };
+        assert_eq!(
+            crate::search::contract::veto_lane(&facts, &bare),
+            Some(crate::search::contract::Veto::Shape)
+        );
+        // Short navigational query still allows the bare homepage.
+        let nav_facts = crate::search::query::QueryFacts::new("python official site");
+        assert_eq!(crate::search::contract::veto_lane(&nav_facts, &bare), None);
+
+        let mut results = vec![
+            merged(
+                "Download Python",
+                "Download the latest version of Python",
+                "https://www.python.org/downloads/",
+                1.0,
+            ),
+            merged(
+                "Coroutines and Tasks — Python 3.15 documentation",
+                "asyncio.TaskGroup cancels remaining tasks when a task raises an exception.",
+                "https://docs.python.org/3/library/asyncio-task.html",
+                1.0,
+            ),
+        ];
+        penalize(q, &mut results);
+        assert_eq!(results[1].score, 1.0);
+        assert!(
+            results[0].score <= 0.35,
+            "downloads portal: {}",
+            results[0].score
+        );
+
+        // Bilingual dictionary noise matching only a modifier word ("Current").
+        let mut ceo = vec![
+            merged(
+                "Current - LEO: Übersetzung im Englisch Deutsch Wörterbuch",
+                "Lernen Sie die Übersetzung für Current in LEOs Wörterbuch.",
+                "https://dict.leo.org/englisch-deutsch/Current",
+                1.0,
+            ),
+            merged(
+                "Lip-Bu Tan",
+                "Lip-Bu Tan is chief executive officer of Intel Corporation.",
+                "https://intel.com/biography/lip-bu-tan.html",
+                1.0,
+            ),
+        ];
+        penalize("who is the current CEO of Intel", &mut ceo);
+        assert_eq!(ceo[1].score, 1.0, "Intel CEO bio stays unpenalized");
+        assert!(
+            ceo[0].score <= 0.15,
+            "dictionary noise must drop: {}",
+            ceo[0].score
+        );
+
+        // Negative control: explicit translation/definition query does NOT penalize dictionary.
+        let mut def = vec![merged(
+            "Current - LEO",
+            "Übersetzung für current",
+            "https://dict.leo.org/englisch-deutsch/Current",
+            1.0,
+        )];
+        penalize("translate current to german", &mut def);
+        assert_eq!(def[0].score, 1.0);
     }
 }

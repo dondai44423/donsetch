@@ -456,8 +456,11 @@ pub(crate) fn pool(
             if !bad(&hit_title) && (bad(&entry.title) || better()) {
                 entry.title = hit_title.clone();
             }
-            if entry.published.is_none() && hit.published.is_some() {
-                entry.published = hit.published.clone();
+            let hit_date =
+                super::authority::extract_iso_date(hit.published.as_deref(), &hit_snippet);
+            if hit_date.is_some() {
+                entry.published =
+                    super::authority::fresher_iso(entry.published.as_deref(), hit_date.as_deref());
             }
             entry.sources.push((engine.clone(), hit.rank));
         }
@@ -507,9 +510,9 @@ pub(crate) fn pool(
     // "binary tree" ≠ "B-tree" no matter how well the words match.
     crate::search::coverage::penalize(query, &mut results);
 
-    // Dated news items rank fresh ones up and stale ones down; nothing else
-    // about a result's host or title moves it.
-    crate::search::authority::freshen(intent, &mut results);
+    // Dated news and current-state items rank fresh ones up and stale ones down;
+    // undated pages remain strictly neutral.
+    crate::search::authority::freshen_for_query(query, intent, &mut results);
 
     // Admission classes, not score multipliers. Two things are proof enough to
     // lead: the resolver's own record, and (for a code query) a package
@@ -573,8 +576,28 @@ pub(crate) fn pool(
 pub(crate) fn order(pool: &mut Pool, model: Option<&super::rank_weights::Weights>) {
     if let Some(weights) = model.filter(|w| w.ranks(pool.facts.shape())) {
         let x = super::ltr::features(&pool.facts, &pool.items);
+        let cov = super::coverage::Context::new(&pool.query);
+        let current_state = super::authority::freshness_mode(&pool.query, Intent::Web)
+            == super::authority::FreshnessMode::CurrentState;
         for (r, x) in pool.items.iter_mut().zip(&x) {
-            r.score = super::ltr::score(weights, x);
+            let mut s = super::ltr::score(weights, x);
+            // Objective coverage violations (missing quoted error phrases,
+            // missing error codes, missing hyphenated model/compound anchors,
+            // wrong versions/years, bare homepages on multi-term queries) must
+            // not be overridden by additive kind/host LTR terms. On clean 1.0x
+            // candidates this term is exactly 0.0.
+            let mult = cov.multiplier(r);
+            if mult < 0.999 {
+                s += 0.65 * mult.ln();
+            }
+            if current_state {
+                let fresh =
+                    super::authority::current_state_mult(r.published.as_deref(), &r.snippet);
+                if (fresh - 1.0).abs() > 1e-6 {
+                    s += 0.40 * fresh.ln();
+                }
+            }
+            r.score = s;
         }
     }
     // Stable: candidates the score cannot separate keep first-seen order, so a

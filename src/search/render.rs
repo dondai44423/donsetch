@@ -436,7 +436,12 @@ pub(super) fn evidence_snippets(results: &[super::rank::Merged]) -> Vec<String> 
                 .and_then(|raw| raw.get(..10))
                 .filter(|date| super::contract::day_of(date).is_some());
             let text = match date {
-                Some(date) if !r.snippet.starts_with(date) => format!("{date} · {}", r.snippet),
+                Some(date)
+                    if !r.snippet.starts_with(date)
+                        && !super::evidence::has_lead_date(&r.snippet) =>
+                {
+                    format!("{date} · {}", r.snippet)
+                }
                 _ => r.snippet.clone(),
             };
             clip_snippet(&text, snippet_limit(i, r))

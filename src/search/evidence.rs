@@ -208,19 +208,99 @@ pub(crate) fn quote(text: &str, max: usize) -> String {
 }
 
 /// A date a SERP puts in front of the description ("Mar 10, 2020 · ...",
-/// "3 days ago — ..."). Keep it attached to whichever passage is selected;
-/// removing it made dated search results unusable as evidence of a recent event.
+/// "17 Nov 2026 ... ...", "2026-11-17 · ...", "3 days ago — ..."). Keep it
+/// attached to whichever passage is selected; removing it made dated search
+/// results unusable as evidence of a recent event.
 fn split_lead_date(s: &str) -> (&str, &str) {
     static LEAD: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = LEAD.get_or_init(|| {
         regex::Regex::new(
-            r"^(?:[A-Z][a-z]{2,8}\.? \d{1,2}, \d{4}|\d{1,2} [A-Z][a-z]{2,8}\.? \d{4}|\d+ (?:hours?|days?|weeks?|months?|years?) ago)\s*[·—–-]\s*",
+            r"^(?:\d{4}-\d{2}-\d{2}|[A-Z][a-z]{2,8}\.? \d{1,2}, \d{4}|\d{1,2} [A-Z][a-z]{2,8}\.? \d{4}|\d+ (?:hours?|days?|weeks?|months?|years?) ago)\s*(?:[·—–-]|\.{2,3}|…)\s*",
         )
         .expect("lead-date pattern")
     });
     match re.find(s) {
         Some(m) => (&s[..m.end()], &s[m.end()..]),
         None => ("", s),
+    }
+}
+
+/// True when `s` already begins with a recognized displayed date prefix.
+pub(crate) fn has_lead_date(s: &str) -> bool {
+    !split_lead_date(s).0.is_empty()
+}
+
+/// Parse a snippet's leading date prefix into an ISO `YYYY-MM-DD` string, if
+/// recognized. Supports `YYYY-MM-DD`, `Mon DD, YYYY`, `DD Mon YYYY`, and
+/// relative ages (`N hours/days/weeks/months/years ago`).
+pub(crate) fn lead_date_iso(s: &str) -> Option<String> {
+    let (prefix, _) = split_lead_date(s.trim());
+    if prefix.is_empty() {
+        return None;
+    }
+    let clean = prefix
+        .trim_end_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '·' | '—' | '–' | '-' | '.' | '…')
+        })
+        .trim();
+    // 1. ISO `YYYY-MM-DD`
+    if clean.len() == 10 && super::authority::iso_days_ago(clean).is_some() {
+        return Some(clean.to_string());
+    }
+    // 2. Relative age (`3 days ago`, `2 weeks ago`, `5 months ago`, `2 years ago`)
+    if let Some(rest) = clean.strip_suffix(" ago") {
+        let mut parts = rest.split_whitespace();
+        let n: i64 = parts.next()?.parse().ok()?;
+        let unit = parts.next()?.to_ascii_lowercase();
+        let days = match unit.as_str() {
+            "hour" | "hours" => 0,
+            "day" | "days" => n,
+            "week" | "weeks" => n.saturating_mul(7),
+            "month" | "months" => n.saturating_mul(30),
+            "year" | "years" => n.saturating_mul(365),
+            _ => return None,
+        };
+        let target = super::authority::epoch_days_now().saturating_sub(days);
+        return Some(super::authority::civil_from_days(target));
+    }
+    // 3. `Mon DD, YYYY` or `DD Mon YYYY`
+    let tokens: Vec<&str> = clean.split_whitespace().collect();
+    if tokens.len() != 3 {
+        return None;
+    }
+    let (y, m, d) = if let Some(month) = parse_month(tokens[0]) {
+        let day: u32 = tokens[1].trim_end_matches(',').parse().ok()?;
+        let year: u32 = tokens[2].parse().ok()?;
+        (year, month, day)
+    } else {
+        let month = parse_month(tokens[1])?;
+        let day: u32 = tokens[0].parse().ok()?;
+        let year: u32 = tokens[2].parse().ok()?;
+        (year, month, day)
+    };
+    if !(1900..=2100).contains(&y) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let iso = format!("{y:04}-{m:02}-{d:02}");
+    super::authority::iso_days_ago(&iso).map(|_| iso)
+}
+
+fn parse_month(tok: &str) -> Option<u32> {
+    let norm = tok.trim_end_matches('.').to_ascii_lowercase();
+    match norm.as_str() {
+        "jan" | "january" => Some(1),
+        "feb" | "february" => Some(2),
+        "mar" | "march" => Some(3),
+        "apr" | "april" => Some(4),
+        "may" => Some(5),
+        "jun" | "june" => Some(6),
+        "jul" | "july" => Some(7),
+        "aug" | "august" => Some(8),
+        "sep" | "sept" | "september" => Some(9),
+        "oct" | "october" => Some(10),
+        "nov" | "november" => Some(11),
+        "dec" | "december" => Some(12),
+        _ => None,
     }
 }
 
@@ -262,8 +342,8 @@ pub(crate) fn is_teaser(s: &str) -> bool {
 }
 
 /// The snippet to show for a result: across every source's snippet, the window
-/// that covers the query's topic best. With no candidate that covers any of it,
-/// the first sentence of the most informative one.
+/// that covers the query's topic best. On recency-sensitive queries, fresher
+/// dated snippets win ties over stale cached snippets for the same URL.
 pub fn pick(query: &str, candidates: &[String], max: usize) -> String {
     let topic = topic(query);
     let usable: Vec<&String> = candidates.iter().filter(|c| !is_stub(c)).collect();
@@ -272,6 +352,8 @@ pub fn pick(query: &str, candidates: &[String], max: usize) -> String {
     } else {
         usable
     };
+    let prefer_fresh = super::authority::freshness_mode(query, super::intent::Intent::Web)
+        != super::authority::FreshnessMode::None;
     let mut best: Option<(f64, String)> = None;
     for c in pool {
         let (date, body) = split_lead_date(c);
@@ -279,10 +361,21 @@ pub fn pick(query: &str, candidates: &[String], max: usize) -> String {
         if room == 0 {
             continue;
         }
-        if let Some((score, w)) = best_window(&topic, body, room)
-            && best.as_ref().is_none_or(|(s, _)| score > *s + 1e-9)
-        {
-            best = Some((score, format!("{date}{w}")));
+        if let Some((mut score, w)) = best_window(&topic, body, room) {
+            if prefer_fresh
+                && let Some(iso) = lead_date_iso(c)
+                && let Some(days) = super::authority::iso_days_ago(&iso)
+            {
+                score += match days {
+                    ..=180 => 0.08,
+                    181..=365 => 0.03,
+                    366..=730 => -0.04,
+                    _ => -0.08,
+                };
+            }
+            if best.as_ref().is_none_or(|(s, _)| score > *s + 1e-9) {
+                best = Some((score, format!("{date}{w}")));
+            }
         }
     }
     best.map(|(_, w)| w).unwrap_or_default()
@@ -701,5 +794,42 @@ mod tests {
         let got = command_excerpt(console).unwrap();
         assert_eq!(got, "$ tool install \\\n  --stable\n…\n$ tool use stable");
         assert!(command_excerpt("```sh\nprintf '$value'\n```").is_none());
+    }
+
+    #[test]
+    fn lead_date_parser_and_pick_prefer_fresh_snippets_on_current_state_queries() {
+        assert_eq!(
+            lead_date_iso("17 Nov 2026 ... Nvidia Reports Strong Revenue"),
+            Some("2026-11-17".into())
+        );
+        assert_eq!(
+            lead_date_iso("Mar 10, 2020 · Intel announces new plans"),
+            Some("2020-03-10".into())
+        );
+        assert_eq!(
+            lead_date_iso("2026-07-27 · Lip-Bu Tan is CEO of Intel."),
+            Some("2026-07-27".into())
+        );
+        assert!(has_lead_date("17 Nov 2026 ... Nvidia"));
+        assert!(!has_lead_date("Nvidia Reports Strong Revenue"));
+
+        let now = super::super::authority::epoch_days_now();
+        let fresh = format!(
+            "{} · Lip-Bu Tan is the current CEO of Intel Corporation.",
+            super::super::authority::civil_from_days(now - 20)
+        );
+        let stale = format!(
+            "{} · Pat Gelsinger is the current CEO of Intel Corporation.",
+            super::super::authority::civil_from_days(now - 1800)
+        );
+        let picked = pick(
+            "who is the current CEO of Intel",
+            &[stale, fresh.clone()],
+            PASSAGE_CHARS,
+        );
+        assert!(
+            picked.contains("Lip-Bu Tan"),
+            "fresh snippet must beat equal-coverage stale snippet: {picked}"
+        );
     }
 }

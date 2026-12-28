@@ -247,10 +247,91 @@ pub fn official_domains(query: &str) -> Vec<&'static str> {
     out
 }
 
+/// True when a query is troubleshooting a specific runtime/build/compiler error
+/// where open-web Q&A and issue trackers (StackOverflow, forums, GitHub Issues)
+/// answer better than scoping a general engine to `site:docs.<tool>`.
+pub(crate) fn is_diagnostic_error_query(query: &str) -> bool {
+    let lower = query.to_ascii_lowercase();
+    let has_quote = query.contains('"');
+    let has_error_cue = [
+        "exit code",
+        "error code",
+        "errno",
+        "traceback",
+        "stack trace",
+        "segfault",
+        "segmentation fault",
+        "econnrefused",
+        "eaddrinuse",
+        "eacces",
+        "enoent",
+        "err_",
+        "raises exception",
+        "failed to solve",
+        "did not complete successfully",
+        "command not found",
+        "permission denied",
+        "cannot find module",
+        "modulenotfounderror",
+    ]
+    .iter()
+    .any(|cue| lower.contains(cue));
+    if has_error_cue {
+        return true;
+    }
+    if has_quote
+        && [
+            "error",
+            "failed",
+            "exception",
+            "fatal",
+            "cannot",
+            "unable to",
+            "refused",
+            "denied",
+            "panic",
+        ]
+        .iter()
+        .any(|w| lower.contains(w))
+    {
+        return true;
+    }
+    // Compiler/database/OS error codes like E0382, TS2322, ORA-01017, 0x80070005.
+    query.split_whitespace().any(is_error_code_token)
+}
+
+/// True for structured diagnostic codes (`E0382`, `TS2322`, `ORA-01017`,
+/// `ERR_TLS_CERT`, `0x80070005`).
+pub(crate) fn is_error_code_token(raw: &str) -> bool {
+    let clean = raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_');
+    if clean.len() < 4 {
+        return false;
+    }
+    if let Some(hex) = clean
+        .strip_prefix("0x")
+        .or_else(|| clean.strip_prefix("0X"))
+    {
+        return hex.len() >= 6 && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    if clean.starts_with("ERR_") && clean.len() >= 6 {
+        return true;
+    }
+    if let Some((prefix, digits)) = clean.split_once('-') {
+        return prefix.len() >= 2
+            && prefix.len() <= 5
+            && prefix.bytes().all(|b| b.is_ascii_uppercase())
+            && digits.len() >= 4
+            && digits.bytes().all(|b| b.is_ascii_digit());
+    }
+    let alpha_len = clean.bytes().take_while(|b| b.is_ascii_uppercase()).count();
+    let rest = &clean[alpha_len..];
+    (1..=3).contains(&alpha_len) && rest.len() >= 4 && rest.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Bounded operator-only recall: preserve the caller's words and retrieve
 /// actual engine hits from matching primary sources. Explicit site wins.
 pub(super) fn official_queries(compiled: &super::query::CompiledQuery) -> Vec<String> {
-    if compiled.has_operators() {
+    if compiled.has_operators() || is_diagnostic_error_query(&compiled.text) {
         return Vec::new();
     }
     let mut domains: Vec<&str> = Vec::new();
@@ -270,6 +351,115 @@ pub(super) fn official_queries(compiled: &super::query::CompiledQuery) -> Vec<St
         .into_iter()
         .map(|domain| format!("{} site:{domain}", compiled.text))
         .collect()
+}
+
+/// Which freshness curve (if any) applies to a query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FreshnessMode {
+    /// Timeless or historical query — publication dates stay neutral.
+    None,
+    /// News intent — steep day-scale decay.
+    News,
+    /// Current-state, pricing, earnings, release, or recent-year query —
+    /// lift recent results and demote multi-year-stale claims while leaving
+    /// undated canonical pages neutral.
+    CurrentState,
+}
+
+/// Decide whether a query expects fresh/current information.
+pub(crate) fn freshness_mode(query: &str, intent: Intent) -> FreshnessMode {
+    if intent == Intent::News {
+        return FreshnessMode::News;
+    }
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return FreshnessMode::None;
+    }
+    let lower = trimmed.to_lowercase();
+    let cur_year = current_calendar_year();
+
+    // Explicit historical framing stays timeless (unless a recent year is also named).
+    let has_recent_year = ((cur_year - 1)..=(cur_year + 1)).any(|y| {
+        let ys = y.to_string();
+        has_word_token(&lower, &ys)
+    });
+    if !has_recent_year
+        && (lower.starts_with("who was ")
+            || lower.starts_with("what was ")
+            || lower.contains("history of ")
+            || has_old_year(&lower, cur_year - 2))
+    {
+        return FreshnessMode::None;
+    }
+
+    if has_recent_year {
+        return FreshnessMode::CurrentState;
+    }
+
+    const CURRENT_PHRASES: &[&str] = &[
+        "right now",
+        "as of",
+        "this year",
+        "this month",
+        "this week",
+        "release date",
+        "what is new",
+        "what's new",
+        "best price",
+        "quarterly earnings",
+    ];
+    if CURRENT_PHRASES.iter().any(|p| lower.contains(p)) {
+        return FreshnessMode::CurrentState;
+    }
+
+    const CURRENT_WORDS: &[&str] = &[
+        "current",
+        "currently",
+        "incumbent",
+        "latest",
+        "newest",
+        "today",
+        "now",
+        "earnings",
+        "quarterly",
+        "price",
+        "prices",
+        "pricing",
+        "deal",
+        "deals",
+    ];
+    if CURRENT_WORDS.iter().any(|w| has_word_token(&lower, w)) {
+        return FreshnessMode::CurrentState;
+    }
+
+    FreshnessMode::None
+}
+
+fn has_word_token(lower: &str, needle: &str) -> bool {
+    lower
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|tok| tok == needle)
+}
+
+fn has_old_year(lower: &str, cutoff: i64) -> bool {
+    lower
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|tok| tok.len() == 4)
+        .filter_map(|tok| tok.parse::<i64>().ok())
+        .any(|y| (1800..=cutoff).contains(&y))
+}
+
+fn current_calendar_year() -> i64 {
+    let now = epoch_days_now();
+    let z = now + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 { y + 1 } else { y }
 }
 
 /// Freshness multiplier for News intent from an ISO
@@ -294,9 +484,60 @@ fn freshness_mult(published: &Option<String>) -> f64 {
     }
 }
 
+/// Gentle freshness multiplier for non-News current-state queries ("who is the
+/// current CEO of Intel", "Python 3.15 release date", "Sony WH-1000XM6 price").
+/// Lifts recent pages and demotes multi-year-stale claims while keeping undated
+/// canonical pages (official bios, Wikipedia) strictly neutral (`1.0`).
+pub(crate) fn current_state_mult(published: Option<&str>, snippet: &str) -> f64 {
+    let Some(iso) = extract_iso_date(published, snippet) else {
+        return 1.0;
+    };
+    let Some(days_old) = iso_days_ago(&iso) else {
+        return 1.0;
+    };
+    match days_old {
+        ..=180 => 1.20,
+        181..=365 => 1.08,
+        366..=730 => 0.90,
+        731..=1460 => 0.72,
+        _ => 0.55,
+    }
+}
+
+/// Extract an ISO `YYYY-MM-DD` date from either `published` or a leading SERP
+/// date in `snippet` (`2026-11-17 · ...`, `17 Nov 2026 ...`, `Mar 10, 2020 · ...`,
+/// `3 days ago — ...`).
+pub(crate) fn extract_iso_date(published: Option<&str>, snippet: &str) -> Option<String> {
+    if let Some(p) = published
+        && iso_days_ago(p).is_some()
+    {
+        return Some(
+            p.trim()
+                .split(['T', 't', ' '])
+                .next()
+                .unwrap_or(p)
+                .to_string(),
+        );
+    }
+    super::evidence::lead_date_iso(snippet)
+}
+
+/// Return the fresher of two optional ISO dates (falling back to whichever parses).
+pub(crate) fn fresher_iso(a: Option<&str>, b: Option<&str>) -> Option<String> {
+    match (
+        a.and_then(|s| iso_days_ago(s).map(|d| (d, s))),
+        b.and_then(|s| iso_days_ago(s).map(|d| (d, s))),
+    ) {
+        (Some((da, sa)), Some((db, sb))) => Some(if db < da { sb } else { sa }.to_string()),
+        (Some((_, sa)), None) => Some(sa.to_string()),
+        (None, Some((_, sb))) => Some(sb.to_string()),
+        (None, None) => a.or(b).map(str::to_string),
+    }
+}
+
 /// Days between an ISO date prefix and today (negative = future,
 /// clamped to fresh).
-fn iso_days_ago(iso: &str) -> Option<i64> {
+pub(crate) fn iso_days_ago(iso: &str) -> Option<i64> {
     // Strip any ISO-8601 time/zone suffix (`2026-12-15T14:30:00Z` -> `2026-12-15`).
     let date = iso.trim().split(['T', 't', ' ']).next().unwrap_or(iso);
     let mut it = date.split('-');
@@ -326,16 +567,15 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146097 + doe - 719468
 }
 
-fn epoch_days_now() -> i64 {
+pub(crate) fn epoch_days_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64 / 86_400)
         .unwrap_or(0)
 }
 
-/// Inverse of days_from_civil for tests: epoch days → ISO date.
-#[cfg(test)]
-fn civil_from_days(z: i64) -> String {
+/// Inverse of days_from_civil: epoch days → ISO `YYYY-MM-DD`.
+pub(crate) fn civil_from_days(z: i64) -> String {
     let z = z + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = z - era * 146_097;
@@ -351,12 +591,28 @@ fn civil_from_days(z: i64) -> String {
 
 /// Lift fresh dated items and sink stale ones, for News intent only. An item with
 /// no date, or one that does not parse, is neutral.
+#[cfg(test)]
 pub fn freshen(intent: Intent, results: &mut [Merged]) {
-    if intent != Intent::News {
-        return;
-    }
-    for r in results.iter_mut() {
-        r.score *= freshness_mult(&r.published);
+    freshen_for_query("", intent, results);
+}
+
+/// Lift fresh dated items and demote stale ones for News intent AND for
+/// current-state/recent-year queries across all intents. Undated items stay
+/// neutral (`1.0`).
+pub(crate) fn freshen_for_query(query: &str, intent: Intent, results: &mut [Merged]) {
+    match freshness_mode(query, intent) {
+        FreshnessMode::None => {}
+        FreshnessMode::News => {
+            for r in results.iter_mut() {
+                let iso = extract_iso_date(r.published.as_deref(), &r.snippet);
+                r.score *= freshness_mult(&iso);
+            }
+        }
+        FreshnessMode::CurrentState => {
+            for r in results.iter_mut() {
+                r.score *= current_state_mult(r.published.as_deref(), &r.snippet);
+            }
+        }
     }
 }
 
@@ -578,5 +834,64 @@ mod tests {
             domains.contains(&"learn.microsoft.com"),
             "expected learn.microsoft.com in {domains:?}"
         );
+    }
+
+    #[test]
+    fn current_state_freshness_demotes_stale_claims_but_leaves_historical_queries_alone() {
+        let now = epoch_days_now();
+        let fresh_iso = civil_from_days(now - 30);
+        let stale_iso = civil_from_days(now - 1800);
+
+        assert_eq!(
+            freshness_mode("who is the current CEO of Intel", Intent::Entity),
+            FreshnessMode::CurrentState
+        );
+        assert_eq!(
+            freshness_mode("who was the CEO of Intel in 2015", Intent::Entity),
+            FreshnessMode::None
+        );
+        assert_eq!(
+            freshness_mode("rust borrow checker explained", Intent::Code),
+            FreshnessMode::None
+        );
+
+        let mut rs = vec![
+            merged(
+                "Pat Gelsinger CEO",
+                "https://a.example/old",
+                1.0,
+                Some(stale_iso),
+            ),
+            merged(
+                "Lip-Bu Tan CEO",
+                "https://a.example/new",
+                1.0,
+                Some(fresh_iso),
+            ),
+            merged("Intel Biography", "https://intel.com/bio", 1.0, None),
+        ];
+        freshen_for_query("who is the current CEO of Intel", Intent::Entity, &mut rs);
+        assert!(
+            rs[1].score > rs[2].score && rs[2].score > rs[0].score,
+            "fresh > undated > stale: {:?}",
+            rs.iter().map(|r| r.score).collect::<Vec<_>>()
+        );
+        assert_eq!(rs[2].score, 1.0, "undated official bio stays neutral");
+    }
+
+    #[test]
+    fn diagnostic_error_queries_skip_official_site_rewrite() {
+        let err_q = super::super::query::compile(
+            r#"docker build "failed to solve" "did not complete successfully" apt-get install exit code 100"#,
+        );
+        assert!(is_diagnostic_error_query(&err_q.text));
+        assert!(
+            official_queries(&err_q).is_empty(),
+            "error query must not burn a lane on site:docs.docker.com"
+        );
+        // Negative control: normal Docker docs/config query keeps official recall.
+        let docs_q = super::super::query::compile("docker compose healthcheck interval");
+        assert!(!is_diagnostic_error_query(&docs_q.text));
+        assert!(!official_queries(&docs_q).is_empty());
     }
 }

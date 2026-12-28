@@ -345,6 +345,12 @@ const REFERENCE_HOSTS: &[&str] = &[
     "dictionary.cambridge.org",
     "vocabulary.com",
     "wiktionary.org",
+    "dict.leo.org",
+    "dict.cc",
+    "linguee.com",
+    "linguee.de",
+    "pons.com",
+    "wordreference.com",
 ];
 
 fn is_reference(raw: &str) -> bool {
@@ -430,9 +436,15 @@ fn is_bare_homepage(raw: &str) -> bool {
         .is_some_and(|u| u.path().trim_matches('/').is_empty() && u.query().is_none())
 }
 
-/// A homepage is the answer when the query names the site: `tokio` may answer
-/// with `tokio.rs/`, and `go.dev` with its own front page.
+/// A homepage is the answer when the query is navigational and names the site:
+/// `tokio` may answer with `tokio.rs/`, and `go.dev` with its own front page.
+/// Specific multi-word technical/error queries (`python asyncio TaskGroup
+/// cancel remaining tasks when one task raises exception`) are never answered
+/// by a bare domain root even when the language name appears in the query.
 fn names_host(facts: &QueryFacts, raw: &str) -> bool {
+    if facts.compiled().text.split_whitespace().count() > 4 {
+        return false;
+    }
     let Ok(u) = url::Url::parse(raw) else {
         return false;
     };
