@@ -75,14 +75,15 @@ pub fn extract(html: &str, url: &str, opts: &ExtractOptions) -> Option<Extracted
     body_opts.max_chars = None;
     let mut body = String::new();
     let block_sel =
-        Selector::parse("h1, h2, h3, h4, p, ul, ol, pre, table, blockquote, aside").unwrap();
+        Selector::parse("h1, h2, h3, h4, h5, h6, p, ul, ol, pre, table, blockquote, aside")
+            .unwrap();
     // #293: prose that lives directly in divs (a div-based docs
     // render, a custom content component) is content too. A div
     // joins the walk as a paragraph candidate when nothing
     // block-level lives inside it, outermost-only so nested
     // wrappers never double-emit.
     let any_sel =
-        Selector::parse("h1, h2, h3, h4, p, ul, ol, pre, table, blockquote, div").unwrap();
+        Selector::parse("h1, h2, h3, h4, h5, h6, p, ul, ol, pre, table, blockquote, div").unwrap();
     // Every element with a block-level descendant, marked once: each
     // block match walks up to the root and stops at the first
     // ancestor already marked, so the pass is linear. Asking the
@@ -134,8 +135,9 @@ pub fn extract(html: &str, url: &str, opts: &ExtractOptions) -> Option<Extracted
             // every descendant.
             if !has_block.contains(&el.id()) {
                 let (m, _) = crate::extract::inline::markdown(el, url, &body_opts);
-                if !m.trim().is_empty() {
-                    body.push_str(m.trim());
+                let trimmed = m.trim();
+                if !trimmed.is_empty() && !is_skip_link_text(trimmed) {
+                    body.push_str(trimmed);
                     body.push_str("\n\n");
                 }
                 continue;
@@ -144,7 +146,7 @@ pub fn extract(html: &str, url: &str, opts: &ExtractOptions) -> Option<Extracted
             continue;
         }
         match el.value().name() {
-            "h1" | "h2" | "h3" | "h4" => {
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                 let t = text_of(el);
                 if !t.is_empty() {
                     let level = el.value().name().as_bytes()[1] - b'0';
@@ -157,10 +159,24 @@ pub fn extract(html: &str, url: &str, opts: &ExtractOptions) -> Option<Extracted
                     crate::extract::render::push_list(&mut body, &items, true);
                 }
             }
+            "pre" | "table" | "blockquote" => {
+                // Delegate structured blocks to DonSift's block renderer so
+                // MkDocs/Pygments/Docusaurus/Sphinx code blocks preserve line
+                // breaks, syntax-language info strings, and exact punctuation,
+                // tables render as Markdown pipe tables, and blockquotes keep
+                // their structure instead of flattening through inline markdown.
+                let rendered = crate::extract::element_markdown(el, url, &body_opts);
+                let trimmed = rendered.trim();
+                if !trimmed.is_empty() {
+                    body.push_str(trimmed);
+                    body.push_str("\n\n");
+                }
+            }
             _ => {
                 let (m, _) = crate::extract::inline::markdown(el, url, &body_opts);
-                if !m.trim().is_empty() {
-                    body.push_str(m.trim());
+                let trimmed = m.trim();
+                if !trimmed.is_empty() && !is_skip_link_text(trimmed) {
+                    body.push_str(trimmed);
                     body.push_str("\n\n");
                 }
             }
@@ -283,6 +299,14 @@ fn nav_from(doc: &Html, selectors: &str) -> Vec<(usize, String, String)> {
         out.push((depth, text, full));
     }
     out
+}
+
+fn is_skip_link_text(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "skip to content" | "skip to main content" | "skip navigation"
+    )
 }
 
 fn text_of(el: ElementRef) -> String {
@@ -539,6 +563,43 @@ mod tests {
                 .contains("Second prose div a p-only whitelist would drop."),
             "{}",
             ex.markdown
+        );
+    }
+
+    #[test]
+    fn pygments_code_blocks_tables_and_blockquotes_preserve_structure() {
+        let html = MKDOCS.replace(
+            "<pre>code sample</pre>",
+            r#"<div class="md-skip">Skip to content</div>
+            <div class="language-python highlight"><pre><span></span><code><span class="k">async</span> <span class="k">with</span> <span class="n">httpx</span><span class="o">.</span><span class="n">AsyncClient</span><span class="p">()</span> <span class="k">as</span> <span class="n">client</span><span class="p">:</span>
+    <span class="n">r</span> <span class="o">=</span> <span class="k">await</span> <span class="n">client</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s1">'https://www.example.com/'</span><span class="p">)</span>
+    <span class="nb">print</span><span class="p">(</span><span class="n">r</span><span class="p">)</span>
+</code></pre></div>
+            <table><thead><tr><th>Method</th><th>Mode</th></tr></thead>
+            <tbody><tr><td>AsyncClient.get</td><td>async</td></tr></tbody></table>
+            <blockquote><p>Keep a single client per app.</p></blockquote>"#,
+        );
+        let ex = extract(&html, "https://www.python-httpx.org/async/", &opts()).unwrap();
+        let md = &ex.markdown;
+        assert!(
+            md.contains("```python\nasync with httpx.AsyncClient() as client:\n    r = await client.get('https://www.example.com/')\n    print(r)\n```"),
+            "MkDocs/Pygments code block lost fence, newlines, or exact punctuation:\n{md}"
+        );
+        assert!(
+            !md.contains("httpx . AsyncClient"),
+            "spurious spaces leaked between syntax-highlight spans:\n{md}"
+        );
+        assert!(
+            md.contains("| Method | Mode |\n| --- | --- |\n| AsyncClient.get | async |"),
+            "table lost markdown pipe structure:\n{md}"
+        );
+        assert!(
+            md.contains("> Keep a single client per app."),
+            "blockquote lost quote marker:\n{md}"
+        );
+        assert!(
+            !md.contains("Skip to content"),
+            "skip link leaked into docs body:\n{md}"
         );
     }
 }

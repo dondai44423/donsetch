@@ -193,7 +193,53 @@ fn parse_blocks(markdown: &str) -> (Vec<String>, Vec<Block>) {
             start: fence_start,
         });
     }
+    // Strip the synthetic `## Site outline` nav sidebar injected by the
+    // single-page docs adapter: `web_crawl` already models the full site map,
+    // so repeating a 25-link sidebar on every digest card crowds out real
+    // content and code (the full page in `crawl get pN` stays untouched).
+    strip_site_outline(&mut headings, &mut blocks);
     (headings, blocks)
+}
+
+/// True when `block` is purely a list of Markdown navigation links
+/// (`- [Label](/path)` on every line, at least 3 links).
+fn is_nav_link_list(block: &str) -> bool {
+    let mut count = 0usize;
+    for line in block.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let Some(rest) = t
+            .strip_prefix("- ")
+            .or_else(|| t.strip_prefix("* "))
+            .map(str::trim)
+        else {
+            return false;
+        };
+        if !(rest.starts_with('[') && rest.ends_with(')') && rest.contains("](")) {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 3
+}
+
+fn strip_site_outline(headings: &mut Vec<String>, blocks: &mut Vec<Block>) {
+    let mut i = 0usize;
+    while i < blocks.len() {
+        if blocks[i].heading && blocks[i].norm == "site outline" {
+            let next_is_nav = blocks
+                .get(i + 1)
+                .is_some_and(|b| !b.heading && !b.code && is_nav_link_list(&b.text));
+            if next_is_nav {
+                blocks.drain(i..=i + 1);
+                headings.retain(|h| norm(h) != "site outline");
+                continue;
+            }
+        }
+        i += 1;
+    }
 }
 
 fn plan_row<'a>(
@@ -449,8 +495,12 @@ fn fence_closes(line: &str, open_ticks: usize) -> bool {
 }
 
 /// Repeated steps and table headers can be essential to interpreting the
-/// surrounding rows. Remove boilerplate only from ordinary prose.
+/// surrounding rows. Remove boilerplate only from ordinary prose and repeated
+/// link-only navigation sidebars.
 fn structured_block(block: &str) -> bool {
+    if is_nav_link_list(block) {
+        return false;
+    }
     fence_open_ticks(block.lines().next().unwrap_or("")) >= 3
         || block.lines().any(|line| {
             line.trim_start().starts_with('|') || crate::extract::view::list_item(line).is_some()
@@ -1122,6 +1172,74 @@ mod tests {
         assert!(
             d.pages[0].card.contains(unique_prose),
             "duplicate page stripped kept original prose:\n{}",
+            d.pages[0].card
+        );
+    }
+
+    #[test]
+    fn site_outline_and_repeated_nav_link_lists_do_not_crowd_digest_cards() {
+        let outline = "## Site outline\n\n- [Intro](/)\n- [Async](/async/)\n- [Timeouts](/timeouts/)\n- [Clients](/clients/)\n\n";
+        let md_a = format!(
+            "{outline}# Async Support\n\nUse `AsyncClient` for concurrent I/O.\n\n- `AsyncClient.get(url)`\n- `AsyncClient.post(url)`\n\n```python\nasync with httpx.AsyncClient() as client:\n    r = await client.get('https://example.com')\n```\n"
+        );
+        let md_b = format!(
+            "{outline}# Timeouts\n\nConfigure connect and read timeouts explicitly.\n\n```python\nclient = httpx.Client(timeout=10.0)\n```\n"
+        );
+        let result = CrawlResult {
+            seed: "https://www.python-httpx.org/".into(),
+            inventory: InventoryStatus::default(),
+            pages: vec![
+                page(
+                    "https://www.python-httpx.org/async/",
+                    "Async Support",
+                    &md_a,
+                    false,
+                ),
+                page(
+                    "https://www.python-httpx.org/timeouts/",
+                    "Timeouts",
+                    &md_b,
+                    false,
+                ),
+            ],
+            queued: Vec::new(),
+            depth_cut: Vec::new(),
+            filtered_out: 0,
+            skipped: Vec::new(),
+            stop: StopReason::FrontierEmpty,
+            elapsed: Duration::ZERO,
+            map: Vec::new(),
+            crawl_delay: None,
+            resume: None,
+            denied: DeniedLog::default(),
+            seed_failure: None,
+            model: None,
+            plan: None,
+            run: None,
+            inventory_urls: Vec::new(),
+            delta: None,
+            seed_escalated_hosts: Vec::new(),
+            seed_tier2_renders: 0,
+            prefetched_seed: None,
+        };
+        let d = build(&result);
+        for p in &d.pages {
+            assert!(
+                !p.card.contains("- [Intro](/)") && !p.card.contains("Site outline"),
+                "synthetic Site outline leaked into digest card:\n{}",
+                p.card
+            );
+        }
+        assert!(
+            d.pages[0].card.contains("- `AsyncClient.get(url)`"),
+            "real API list must stay intact:\n{}",
+            d.pages[0].card
+        );
+        assert!(
+            d.pages[0]
+                .card
+                .contains("```python\nasync with httpx.AsyncClient() as client:"),
+            "fenced code block must stay intact:\n{}",
             d.pages[0].card
         );
     }
