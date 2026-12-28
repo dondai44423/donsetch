@@ -1,5 +1,18 @@
 # Changelog
 
+## [5.9.0] - 2026-12-28
+
+### Fixed
+
+- Removed Windows PE heuristics that triggered antivirus Trojan false positives (#547): replaced undocumented `NtResumeProcess` and suspended child spawns with documented Win32 `PROC_THREAD_ATTRIBUTE_JOB_LIST` and `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` startup attributes, switched browser profile seeding from a credential-database denylist to a strict safe-file allowlist, and embedded full `VS_VERSION_INFO`, an `asInvoker` `RT_MANIFEST`, and ASLR/DEP flags directly in `donsetch.exe` (verified by release PE gates). The npm launcher now shows a SHA-256 verification hint when Windows security software blocks `donsetch.exe`.
+- Replaced the temporary single-command Windows browser workaround with persistent warm `bladebro mcp` lanes over WebSocket CDP. Windows now has full parity with Linux and macOS for warm browser reuse, passive CDP network sensing, `MinedContract` replay harvesting, CDP cookie extraction, `nav_events` page-ownership checks, tab parking, and warm Pass-2 reloads.
+- Improved keyless search accuracy on current-state, exact-error, and specific technical queries: extracted lead dates from snippets, ranked fresher sources higher on current-state queries (`current`, `latest`, `earnings`, `release date`, `best price`, recent years) with a 5-minute cache TTL, enforced quoted error phrases and explicit exit/error codes across both fusion and learned ranking, skipped `site:docs.<tool>` rewrites on diagnostic error queries, and suppressed bare homepages, bilingual dictionary hits, and `/downloads` portals on specific multi-term queries.
+- Preserved fenced code blocks, Markdown tables, and blockquotes in documentation sites handled by the docs-outline adapter (MkDocs, Docusaurus, Sphinx, Antora), fixing flattened code examples on sites such as HTTPX and uv. Crawl digests now omit repeated site-outline link sidebars and deduplicate repeated link-only navigation lists so more digest budget goes to actual code and prose.
+
+### Dependencies
+
+- Updated bundled and auto-installed Bladebro from 4.9.1 to 4.11.0 across all five release platforms.
+
 ## [5.8.7] - 2026-12-27
 
 ### Fixed

@@ -59,7 +59,13 @@ The release workflow signs the tag and publishes from `master` after the [releas
 - The CLI updater and Hermes read the versioned pins from `registry.npmjs.org`. For an explicitly deferred Mac archive only, they and the npm launcher check `donsetch@<version>-darwin.0` for the matching version and source commit. This metadata package runs no installation code. The launcher can save the verified hashes beside a writable package. A read-only installation checks the registry once per process. A missing or mismatched pin stops installation. A mirror changes where bytes come from, never which bytes qualify. Installations managed by npm should upgrade with npm so the package pin advances with the binary.
 - The image workflow verifies the same two Linux archives and attaches BuildKit provenance and an SBOM. Check `gh attestation verify oci://ghcr.io/dondai44423/donsetch:5.7.17 -R dondai44423/donsetch --signer-workflow dondai44423/donsetch/.github/workflows/docker-publish.yml`.
 
-These checks depend on the repository, trusted build jobs, npm registry and your local machine. They cannot detect a malicious change already accepted into the build or protect a machine another user can modify as you. GitHub attestations do not grant Apple notarization. DonSeTch leaves Gatekeeper quarantine flags intact.
+These checks depend on the repository, trusted build jobs, npm registry and your local machine. They cannot detect a malicious change already accepted into the build or protect a machine another user can modify as you. GitHub attestations do not grant Apple notarization or Windows Authenticode code signing. DonSeTch leaves Gatekeeper quarantine flags intact.
+
+### Windows binaries and antivirus checks
+
+Windows releases (`donsetch.exe`) embed full `VS_VERSION_INFO` metadata (`CompanyName`, `OriginalFilename`, `InternalName`, 4-part `FileVersion`), an `asInvoker` `RT_MANIFEST`, and ASLR/DEP hardening, and attach child browser processes to Windows Job Objects via documented Win32 startup attributes (`PROC_THREAD_ATTRIBUTE_JOB_LIST` and `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`). Release builds are verified automatically for these PE properties before packaging, and every archive ships with GitHub build provenance attestations and npm SHA-256 pins.
+
+Because Windows release binaries do not yet carry a paid Authenticode certificate, newly published versions can still trigger unsigned-binary reputation warnings in Windows Defender or third-party scanners. Verify the downloaded binary against the signed release manifest (`gh attestation verify` or `sha256sum` against `donsetchRelease` in `npm view donsetch@<version>`) before allowing or excluding it.
 
 ## Out of scope
 

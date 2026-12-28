@@ -91,7 +91,7 @@ The agent can expand a stored page with `crawl get pN --job <job>` without a new
 
 Response sizes were measured in characters; model-token bills weren't measured. A digest and a full page serve different reading needs, and a caller who wants everything can expand the stored pages.
 
-**One actual defect:** the agent observed code flattened into a single line in the HTTPX and uv crawl digests. Separate DonSeTch fetches kept code intact. That formatting issue remains reported here; compact output shouldn't damage a code example. This documentation update doesn't fix it.
+**One actual defect:** the agent observed code flattened into a single line in the HTTPX and uv crawl digests. Separate DonSeTch fetches kept code intact. That formatting issue was reported here and fixed in 5.9.0 (alongside current-state freshness and exact-error ranking in search).
 
 ### Map and repeat reads
 
