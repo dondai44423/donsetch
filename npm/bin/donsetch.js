@@ -87,6 +87,17 @@ async function main() {
 
   child.on('error', (err) => {
     process.stderr.write(`donsetch: failed to spawn binary: ${err.message}\n`);
+    if (
+      process.platform === 'win32' &&
+      (err.code === 'EACCES' ||
+        err.code === 'EPERM' ||
+        err.code === 'ENOENT' ||
+        String(err.message || '').includes('225'))
+    ) {
+      process.stderr.write(
+        'donsetch: on Windows, if antivirus quarantined donsetch.exe, verify the release SHA-256 digest and see SECURITY.md.\n'
+      );
+    }
     process.exit(1);
   });
 }

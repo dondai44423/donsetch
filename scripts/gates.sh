@@ -71,6 +71,121 @@ if [ "$platform" = "win32-x64" ]; then
     for dll in msvcp140.dll msvcp140_1.dll vcruntime140.dll vcruntime140_1.dll; do
         [ -s "$dll" ] || fail "$dll missing beside the binary"
     done
+    # Issue #547: enforce Windows PE hygiene on the built executable —
+    # embedded RT_VERSION + RT_MANIFEST (asInvoker + CompanyName + OriginalFilename),
+    # ASLR + High-Entropy VA + DEP/NX DllCharacteristics, zero undocumented
+    # NtResumeProcess imports, and zero Chromium credential-database string tables.
+    if [ -n "${CI:-}" ] || [ "${GATES_WIN_PE:-}" = 1 ]; then
+        command -v python3 >/dev/null 2>&1 || fail "python3 not installed; cannot verify Windows PE hygiene"
+        python3 - "$BIN" <<'PY' || fail "Windows PE hygiene check failed on $BIN"
+import struct, sys
+
+data = open(sys.argv[1], "rb").read()
+assert data[:2] == b"MZ", "not a PE file"
+pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+assert data[pe_off:pe_off + 4] == b"PE\0\0", "missing PE header"
+_, num_secs, _, _, _, opt_size, _ = struct.unpack_from("<HHIIIHH", data, pe_off + 4)
+opt_off = pe_off + 24
+magic = struct.unpack_from("<H", data, opt_off)[0]
+assert magic == 0x20B, f"expected PE32+, got {magic:#x}"
+dll_chars = struct.unpack_from("<H", data, opt_off + 70)[0]
+dd_off = opt_off + 112
+imp_rva, imp_size = struct.unpack_from("<II", data, dd_off + 1 * 8)
+rsrc_rva, rsrc_size = struct.unpack_from("<II", data, dd_off + 2 * 8)
+
+sec_off = opt_off + opt_size
+secs = []
+for i in range(num_secs):
+    s = sec_off + i * 40
+    vsize, vrva, rsize, rptr = struct.unpack_from("<IIII", data, s + 8)
+    secs.append((vrva, rsize, rptr))
+
+def rva_to_off(rva):
+    for vrva, rsize, rptr in secs:
+        if rptr and vrva <= rva < vrva + rsize:
+            return rptr + (rva - vrva)
+    return None
+
+# 1. Require RT_VERSION (16) and RT_MANIFEST (24) in .rsrc.
+assert rsrc_rva and rsrc_size, "missing .rsrc resource directory"
+rsrc_base = rva_to_off(rsrc_rva)
+assert rsrc_base is not None, "unmapped .rsrc"
+rsrc_bytes = data[rsrc_base:rsrc_base + rsrc_size]
+
+def walk_rsrc(off, depth=0):
+    named, id_cnt = struct.unpack_from("<HH", rsrc_bytes, off + 12)
+    out = {}
+    for i in range(named + id_cnt):
+        e = off + 16 + i * 8
+        name_or_id, sub = struct.unpack_from("<II", rsrc_bytes, e)
+        if sub & 0x80000000:
+            out[name_or_id] = walk_rsrc(sub & 0x7FFFFFFF, depth + 1)
+        else:
+            d_rva, d_sz = struct.unpack_from("<II", rsrc_bytes, sub)
+            d_off = rva_to_off(d_rva)
+            out[name_or_id] = data[d_off:d_off + d_sz] if d_off is not None else b""
+    return out
+
+def first_leaf(node):
+    if isinstance(node, bytes):
+        return node
+    for v in node.values():
+        leaf = first_leaf(v)
+        if leaf is not None:
+            return leaf
+    return None
+
+tree = walk_rsrc(0)
+assert 16 in tree, "missing RT_VERSION resource"
+assert 24 in tree, "missing RT_MANIFEST resource"
+ver_blob = first_leaf(tree[16]) or b""
+man_blob = (first_leaf(tree[24]) or b"").decode("utf-8", errors="replace")
+for needle in ("CompanyName", "DonSeTch", "OriginalFilename", "donsetch.exe", "InternalName"):
+    assert needle.encode("utf-16le") in ver_blob, f"RT_VERSION missing {needle}"
+assert 'level="asInvoker"' in man_blob, "RT_MANIFEST missing asInvoker"
+assert "8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a" in man_blob, "RT_MANIFEST missing Win10/11 supportedOS"
+
+# 2. Forbid undocumented ntdll process-resume/suspend static imports.
+assert imp_rva and imp_size, "missing import table"
+imp_off = rva_to_off(imp_rva)
+assert imp_off is not None, "unmapped import table"
+forbidden_imports = {b"NtResumeProcess", b"NtSuspendProcess"}
+found_forbidden = []
+cur = imp_off
+while True:
+    orig_thunk, _, _, name_rva, first_thunk = struct.unpack_from("<IIIII", data, cur)
+    if orig_thunk == 0 and name_rva == 0:
+        break
+    thunk_rva = orig_thunk or first_thunk
+    t_off = rva_to_off(thunk_rva)
+    if t_off is not None:
+        while True:
+            entry = struct.unpack_from("<Q", data, t_off)[0]
+            if entry == 0:
+                break
+            if not (entry & (1 << 63)):
+                hint_off = rva_to_off(entry & 0x7FFFFFFF)
+                if hint_off is not None:
+                    end = data.index(b"\0", hint_off + 2)
+                    sym = data[hint_off + 2:end]
+                    if sym in forbidden_imports:
+                        found_forbidden.append(sym.decode())
+            t_off += 8
+    cur += 20
+assert not found_forbidden, f"forbidden ntdll imports present: {found_forbidden}"
+
+# 3. Forbid Chromium credential-database string tables in release payload.
+for bad in (b"Login Data\x00", b"Login Data-journal", b"Web Data-journal"):
+    assert bad not in data, f"credential-store literal leaked into PE: {bad!r}"
+
+# 4. Require ASLR (0x0040), High-Entropy VA (0x0020), and DEP/NX (0x0100).
+need_chars = 0x0020 | 0x0040 | 0x0100
+assert (dll_chars & need_chars) == need_chars, (
+    f"missing PE hardening DllCharacteristics: got {dll_chars:#06x}, need {need_chars:#06x}"
+)
+print("gates: Windows PE hygiene ok (RT_VERSION, RT_MANIFEST asInvoker, ASLR/HEVA/NX, clean imports/strings)")
+PY
+    fi
 fi
 if [ -n "${CI:-}" ]; then
     BB=bladebro

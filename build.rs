@@ -299,14 +299,24 @@ fn main() {
             // MinGW: GNU ld spelling.
             println!("cargo:rustc-link-arg=-Wl,--stack,8388608");
         } else {
-            // MSVC link.exe.
+            // MSVC link.exe: 8 MiB stack + standard PE hardening (ASLR,
+            // high-entropy 64-bit ASLR, DEP/NX). Do NOT enable /GUARD:CF or
+            // /CETCOMPAT: embedded V8 (`rusty_v8`) ships with
+            // `v8_enable_cet_shadow_stack = false` and performs dynamic JIT
+            // stack/deopt transitions that fault on CET-enabled Windows CPUs.
             println!("cargo:rustc-link-arg=/STACK:8388608");
+            println!("cargo:rustc-link-arg-bin=donsetch=/DYNAMICBASE");
+            println!("cargo:rustc-link-arg-bin=donsetch=/NXCOMPAT");
+            if arch == "x86_64" || arch == "aarch64" {
+                println!("cargo:rustc-link-arg-bin=donsetch=/HIGHENTROPYVA");
+            }
         }
     }
 
-    // ── Windows version resource ──────────────────────────────
-    // The metadata Explorer, Task Manager and Get-Command read off the exe.
-    stamp_version_resource(&os);
+    // ── Windows version resource & application manifest ──────
+    // Full VS_VERSION_INFO + asInvoker RT_MANIFEST compiled directly via rc.exe
+    // so Explorer, Task Manager, and Windows Defender see standard PE identity.
+    stamp_version_resource(&os, &arch);
 
     // ── aarch64 + ONNX note ──────────────────────────────────
     //
@@ -1416,91 +1426,230 @@ fn sha256_hex(data: &[u8]) -> String {
     hash.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-// Shared with the crate : see src/display_name.rs. Item position: include!
+// Shared with the crate: see src/display_name.rs. Item position: include!
 // cannot expand items inside a function body.
-#[cfg(windows)]
 include!("src/display_name.rs");
 
-/// Publisher shown by Explorer, Task Manager and UAC elevation prompts.
+/// Compile and link a standard Win32 `VS_VERSION_INFO` resource (US-English
+/// `040904b0` with `CompanyName`, `OriginalFilename`, `InternalName`,
+/// `ProductName`, 4-part `FileVersion`) and an `RT_MANIFEST` (`asInvoker`,
+/// Windows 10/11 `supportedOS`, `longPathAware`) into `donsetch.exe` on
+/// Windows MSVC builds.
 ///
-/// The Win32 spec marks CompanyName as required, but there is no company or
-/// publisher behind this project to claim, and an invented one would be worse
-/// than none. Maintainer: set this to `Some("...")` -- a name or handle -- and
-/// it is stamped into every Windows build; leave it `None` to omit the field.
-#[cfg(windows)]
-const COMPANY_NAME: Option<&str> = None;
-
-/// Stamp a Windows version resource (`VERSIONINFO`) into the executable.
-///
-/// Without one the binary reports no publisher, description or version in
-/// Explorer, Task Manager or `Get-Command`. Every field is derived from
-/// `Cargo.toml`, so nothing has to be maintained alongside a release. Best
-/// effort: a missing resource compiler downgrades to a warning rather than
-/// failing the build.
-///
-/// `os` is the target: a Windows host can still be building for something else.
-/// The `#[cfg(windows)]` gate is the host : see the `winresource` entry in
-/// Cargo.toml.
-#[cfg(windows)]
-fn stamp_version_resource(os: &str) {
+/// Shipping complete PE version metadata and a standard execution-level
+/// manifest avoids unsigned-stripped-binary heuristics in antivirus scanners.
+/// Fails loudly in CI when `rc.exe` / `llvm-rc.exe` is unavailable so a
+/// manifest-less binary can never be shipped silently.
+fn stamp_version_resource(os: &str, arch: &str) {
+    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
     if os != "windows" {
         return;
     }
-
-    use winresource::{VersionInfo, WindowsResource};
-
-    // `new()` already fills ProductName from the package name and both version
-    // strings from the full package version.
-    let mut res = WindowsResource::new();
-
-    // FileDescription is a short label shown to users -- Task Manager treats it
-    // as the app name -- so it takes the display title. The prose belongs in
-    // Comments, which is specified as "additional information ... for
-    // diagnostic purposes".
-    res.set("FileDescription", DISPLAY_NAME);
-    if let Some(company) = COMPANY_NAME {
-        res.set("CompanyName", company);
-    }
-    if let Ok(description) = env::var("CARGO_PKG_DESCRIPTION")
-        && !description.is_empty()
-    {
-        res.set("Comments", &description);
-    }
-    if let Ok(license) = env::var("CARGO_PKG_LICENSE")
-        && !license.is_empty()
-    {
-        res.set("LegalCopyright", &license);
+    let abi = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    if abi != "msvc" {
+        return;
     }
 
-    // The numeric FILEVERSION is four 16-bit words, so it carries only
-    // MAJOR.MINOR.PATCH; the string field keeps the full version verbatim.
-    // Anything trailing the numbers means this is not an upstream release:
-    // rc/beta are pre-releases, anything else is a private build.
-    let version = env::var("CARGO_PKG_VERSION").unwrap_or_default();
-    let numeric = format!(
-        "{}.{}.{}",
-        env::var("CARGO_PKG_VERSION_MAJOR").unwrap_or_default(),
-        env::var("CARGO_PKG_VERSION_MINOR").unwrap_or_default(),
-        env::var("CARGO_PKG_VERSION_PATCH").unwrap_or_default(),
-    );
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR set by cargo"));
+    let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".into());
+    let major: u16 = env::var("CARGO_PKG_VERSION_MAJOR")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let minor: u16 = env::var("CARGO_PKG_VERSION_MINOR")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let patch: u16 = env::var("CARGO_PKG_VERSION_PATCH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let ver_comma = format!("{major},{minor},{patch},0");
+    let ver_quad = format!("{major}.{minor}.{patch}.0");
+
+    let numeric = format!("{major}.{minor}.{patch}");
     let suffix = version.strip_prefix(&numeric).unwrap_or_default();
-    if !suffix.is_empty() {
-        let suffix = suffix.to_ascii_lowercase();
-        if suffix.contains("rc") || suffix.contains("beta") {
-            res.set_version_info(VersionInfo::FILEFLAGS, VersionInfo::VS_FF_PRERELEASE);
-        } else {
-            // VS_FF_PRIVATEBUILD requires the PrivateBuild string to be set.
-            res.set("PrivateBuild", &version);
-            res.set_version_info(VersionInfo::FILEFLAGS, VersionInfo::VS_FF_PRIVATEBUILD);
-        }
-    }
+    let file_flags = if !suffix.is_empty()
+        && (suffix.to_ascii_lowercase().contains("rc")
+            || suffix.to_ascii_lowercase().contains("beta")
+            || suffix.to_ascii_lowercase().contains("alpha"))
+    {
+        "0x2L" // VS_FF_PRERELEASE
+    } else {
+        "0x0L"
+    };
 
-    if let Err(e) = res.compile() {
-        println!("cargo:warning=skipping Windows version resource: {e}");
-    }
+    let manifest_arch = match arch {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        "x86" => "x86",
+        _ => "*",
+    };
+
+    let description = env::var("CARGO_PKG_DESCRIPTION")
+        .ok()
+        .filter(|d| !d.trim().is_empty())
+        .unwrap_or_else(|| "Web fetch, search and crawl for AI agents.".to_string());
+    let file_desc = format!("{DISPLAY_NAME} - {}", description.trim_end_matches('.'));
+    let rc_escape = |s: &str| s.replace('"', "\"\"");
+    let xml_escape = |s: &str| {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+    };
+
+    let manifest = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity version="{ver_quad}" processorArchitecture="{manifest_arch}" name="DonSeTch.CLI" type="win32"/>
+  <description>{}</description>
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}}"/>
+    </application>
+  </compatibility>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
+    </windowsSettings>
+  </application>
+</assembly>
+"#,
+        xml_escape(&file_desc)
+    );
+
+    let license = env::var("CARGO_PKG_LICENSE")
+        .ok()
+        .filter(|l| !l.trim().is_empty())
+        .unwrap_or_else(|| "AGPL-3.0-only".to_string());
+    let copyright = format!("Copyright (c) {DISPLAY_NAME} Contributors ({license})");
+
+    let rc = format!(
+        r#"1 VERSIONINFO
+FILEVERSION {ver_comma}
+PRODUCTVERSION {ver_comma}
+FILEFLAGSMASK 0x3fL
+FILEFLAGS {file_flags}
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "{company}"
+            VALUE "FileDescription", "{file_desc}"
+            VALUE "FileVersion", "{ver_quad}"
+            VALUE "InternalName", "donsetch"
+            VALUE "LegalCopyright", "{copyright}"
+            VALUE "OriginalFilename", "donsetch.exe"
+            VALUE "ProductName", "{company}"
+            VALUE "ProductVersion", "{product_ver}"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
+
+1 24 "donsetch.manifest"
+"#,
+        company = rc_escape(DISPLAY_NAME),
+        file_desc = rc_escape(&file_desc),
+        copyright = rc_escape(&copyright),
+        product_ver = rc_escape(&version),
+    );
+
+    let manifest_path = out_dir.join("donsetch.manifest");
+    let rc_path = out_dir.join("donsetch.rc");
+    let res_path = out_dir.join("donsetch.res");
+    fs::write(&manifest_path, manifest).expect("write donsetch.manifest");
+    fs::write(&rc_path, rc).expect("write donsetch.rc");
+
+    let Some(rc_exe) = find_windows_rc(arch) else {
+        if env::var_os("CI").is_some() {
+            panic!(
+                "rc.exe / llvm-rc.exe not found on Windows MSVC CI runner — cannot embed PE version metadata and manifest"
+            );
+        }
+        println!("cargo:warning=rc.exe not found; skipping Windows PE VERSIONINFO and manifest");
+        return;
+    };
+
+    let status = Command::new(&rc_exe)
+        .current_dir(&out_dir)
+        .args(["/nologo", "/fo", "donsetch.res", "donsetch.rc"])
+        .status()
+        .expect("invoke rc.exe");
+    assert!(
+        status.success() && res_path.is_file(),
+        "rc.exe ({}) failed with {status}",
+        rc_exe.display()
+    );
+    // Suppress link.exe's auto-generated manifest so our compiled RT_MANIFEST
+    // inside donsetch.res never collides with CVT1100 or emits a sidecar file.
+    println!("cargo:rustc-link-arg-bin=donsetch=/MANIFEST:NO");
+    println!("cargo:rustc-link-arg-bin=donsetch={}", res_path.display());
 }
 
-/// No-op off Windows: `winresource` is a host-gated build-dependency, so it is
-/// not even in the graph here.
-#[cfg(not(windows))]
-fn stamp_version_resource(_os: &str) {}
+fn find_windows_rc(arch: &str) -> Option<PathBuf> {
+    for candidate in ["rc.exe", "llvm-rc.exe"] {
+        if Command::new(candidate)
+            .arg("/?")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok()
+        {
+            return Some(PathBuf::from(candidate));
+        }
+    }
+    let sdk_arch = match arch {
+        "aarch64" => "arm64",
+        "x86" => "x86",
+        _ => "x64",
+    };
+    let mut kits = Vec::new();
+    if let Ok(sdk) = env::var("WindowsSdkDir") {
+        kits.push(PathBuf::from(sdk).join("bin"));
+    }
+    if let Ok(pf86) = env::var("ProgramFiles(x86)") {
+        kits.push(PathBuf::from(pf86).join(r"Windows Kits\10\bin"));
+    }
+    kits.push(PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin"));
+
+    for bin_root in kits {
+        if let Some(found) = newest_sdk_rc(&bin_root, sdk_arch) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn newest_sdk_rc(bin_root: &Path, arch: &str) -> Option<PathBuf> {
+    let mut versions: Vec<PathBuf> = fs::read_dir(bin_root)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    versions.sort();
+    for dir in versions.into_iter().rev() {
+        let candidate = dir.join(arch).join("rc.exe");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let direct = bin_root.join(arch).join("rc.exe");
+    direct.is_file().then_some(direct)
+}

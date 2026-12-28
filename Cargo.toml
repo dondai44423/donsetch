@@ -122,16 +122,8 @@ flate2 = "1"
 # so the lock is unchanged.
 zip ={ version = "9", default-features = false, features = ["deflate-flate2"] }
 
-# cfg() on build-dependencies resolves against the HOST, not the target, so this
-# only applies when building *on* Windows -- matching the #[cfg(windows)] gate on
-# the version-resource code in build.rs. Cross-compiling to Windows from another
-# host therefore yields an exe with no version resource; if that is ever needed,
-# move this to the plain [build-dependencies] above and drop the #[cfg(windows)]
-# in build.rs.
-[target.'cfg(windows)'.build-dependencies]
-# default-features = false drops the "toml" feature, which only exists to parse
-# [package.metadata.winresource]; build.rs sets every field programmatically.
-winresource = { version = "0.1", default-features = false }
+# Windows PE VERSIONINFO and RT_MANIFEST are compiled directly via rc.exe in
+# build.rs (no winresource build-dependency needed).
 
 # Every diagnostic goes through `diag!` (src/diag.rs): std's stderr
 # print macros panic when the write fails, and the shipped profile is

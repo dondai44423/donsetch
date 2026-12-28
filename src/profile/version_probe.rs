@@ -5,12 +5,15 @@
 //! may still own inherited write handles, so EOF is not a completion signal.
 
 use std::io::{self, Read};
-use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
+#[cfg(unix)]
+use std::process::{Child, ChildStdout, ExitStatus};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const OUTPUT_LIMIT: usize = 64 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
+#[cfg(unix)]
 pub(super) fn run(mut cmd: Command, timeout: Duration) -> Result<String, String> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::null());
     let mut tree = ProbeTree::prepare(&mut cmd)?;
@@ -22,7 +25,7 @@ pub(super) fn run(mut cmd: Command, timeout: Duration) -> Result<String, String>
     let deadline = Instant::now() + timeout;
 
     let result = (|| {
-        tree.attach_and_resume(&child)?;
+        tree.attach(&child)?;
         let mut pipe = child
             .stdout
             .take()
@@ -38,6 +41,32 @@ pub(super) fn run(mut cmd: Command, timeout: Duration) -> Result<String, String>
     result
 }
 
+#[cfg(windows)]
+pub(super) fn run(mut cmd: Command, timeout: Duration) -> Result<String, String> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+    let job = crate::browser::proc::KillOnCloseJob::new()?;
+    let mut child = crate::browser::proc::spawn_in_job_with_stdout(&cmd, &job)?;
+    let deadline = Instant::now() + timeout;
+
+    let result = (|| {
+        let mut pipe = child
+            .take_stdout()
+            .ok_or("browser version probe had no stdout pipe")?;
+        capture_windows(&child, &mut pipe, deadline)
+    })();
+
+    // Closing the Job Object reaps the direct child and every descendant.
+    drop(job);
+    child.terminate_and_wait();
+    result
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(super) fn run(_cmd: Command, _timeout: Duration) -> Result<String, String> {
+    Err("version probe unsupported on this platform".into())
+}
+
+#[cfg(unix)]
 fn capture(child: &mut Child, pipe: &mut ChildStdout, deadline: Instant) -> Result<String, String> {
     let mut output = Vec::new();
     let mut eof = false;
@@ -104,6 +133,71 @@ fn capture(child: &mut Child, pipe: &mut ChildStdout, deadline: Instant) -> Resu
     }
 }
 
+#[cfg(windows)]
+fn capture_windows(
+    child: &crate::browser::proc::JobChild,
+    pipe: &mut std::fs::File,
+    deadline: Instant,
+) -> Result<String, String> {
+    let mut output = Vec::new();
+    let mut eof = false;
+    let mut exit_code: Option<u32> = None;
+    let mut buffer = [0_u8; 4096];
+
+    loop {
+        if Instant::now() >= deadline {
+            return Err(
+                "browser version probe timed out before process exit or output completion".into(),
+            );
+        }
+
+        if exit_code.is_none() {
+            exit_code = child
+                .try_wait_code()
+                .map_err(|e| format!("wait browser version probe: {e}"))?;
+        }
+
+        let mut made_progress = false;
+        let mut drained = eof;
+        if !eof {
+            match read_available_windows(pipe, &mut buffer) {
+                Ok(0) => {
+                    eof = true;
+                    drained = true;
+                }
+                Ok(count) => {
+                    if count > OUTPUT_LIMIT.saturating_sub(output.len()) {
+                        return Err(format!(
+                            "browser version probe exceeded {OUTPUT_LIMIT} output bytes"
+                        ));
+                    }
+                    output.extend_from_slice(&buffer[..count]);
+                    made_progress = true;
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => drained = true,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(format!("read browser version pipe: {error}")),
+            }
+        }
+
+        if drained && let Some(code) = exit_code {
+            if code != 0 {
+                return Err(format!("browser version probe exited with status {code}"));
+            }
+            let text = std::str::from_utf8(&output)
+                .map_err(|_| "browser version probe returned invalid UTF-8")?;
+            return super::parse_version_string(text)
+                .ok_or_else(|| "browser version probe returned no version token".into());
+        }
+
+        if !made_progress {
+            std::thread::sleep(
+                POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
+            );
+        }
+    }
+}
+
 #[cfg(unix)]
 fn prepare_pipe(pipe: &ChildStdout) -> io::Result<()> {
     use std::os::fd::AsRawFd;
@@ -119,26 +213,13 @@ fn prepare_pipe(pipe: &ChildStdout) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(windows)]
-fn prepare_pipe(_: &ChildStdout) -> io::Result<()> {
-    // Rust 1.98 (the pinned toolchain) creates the parent's Windows pipe end
-    // for asynchronous I/O. That keeps PeekNamedPipe below non-blocking; the
-    // Windows lifecycle tests guard this implementation-level dependency.
-    Ok(())
-}
-
-#[cfg(not(any(unix, windows)))]
-fn prepare_pipe(_: &ChildStdout) -> io::Result<()> {
-    Err(io::ErrorKind::Unsupported.into())
-}
-
 #[cfg(unix)]
 fn read_available(pipe: &mut ChildStdout, buffer: &mut [u8]) -> io::Result<usize> {
     pipe.read(buffer)
 }
 
 #[cfg(windows)]
-fn read_available(pipe: &mut ChildStdout, buffer: &mut [u8]) -> io::Result<usize> {
+fn read_available_windows(pipe: &mut std::fs::File, buffer: &mut [u8]) -> io::Result<usize> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::{Foundation, System::Pipes::PeekNamedPipe};
 
@@ -169,75 +250,28 @@ fn read_available(pipe: &mut ChildStdout, buffer: &mut [u8]) -> io::Result<usize
     pipe.read(&mut buffer[..count])
 }
 
-#[cfg(not(any(unix, windows)))]
-fn read_available(_: &mut ChildStdout, _: &mut [u8]) -> io::Result<usize> {
-    Err(io::ErrorKind::Unsupported.into())
-}
-
+#[cfg(unix)]
 struct ProbeTree {
-    #[cfg(unix)]
     pid: Option<u32>,
-    #[cfg(windows)]
-    job: crate::browser::proc::KillOnCloseJob,
 }
 
+#[cfg(unix)]
 impl ProbeTree {
     fn prepare(cmd: &mut Command) -> Result<Self, String> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-            Ok(Self { pid: None })
-        }
-
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            use windows_sys::Win32::System::Threading;
-
-            // `Command` does not retain the initial thread handle. Suspending
-            // closes the race in which descendants could escape before the
-            // process is assigned to the kill-on-close Job Object.
-            cmd.creation_flags(Threading::CREATE_SUSPENDED | Threading::CREATE_NO_WINDOW);
-            crate::browser::proc::KillOnCloseJob::new().map(|job| Self { job })
-        }
-
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = cmd;
-            Err("version probe unsupported on this platform".into())
-        }
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+        Ok(Self { pid: None })
     }
 
-    fn attach_and_resume(&mut self, child: &Child) -> Result<(), String> {
-        #[cfg(unix)]
-        {
-            self.pid = Some(child.id());
-            Ok(())
-        }
-
-        #[cfg(windows)]
-        {
-            use std::os::windows::io::AsRawHandle;
-
-            self.job
-                .assign(child.as_raw_handle())
-                .map_err(|error| format!("assign suspended probe to Job Object: {error}"))?;
-            crate::browser::proc::resume_process(child.as_raw_handle())
-                .map_err(|status| format!("resume probe process: NTSTATUS {status:#x}"))
-        }
-
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = child;
-            Err("version probe unsupported on this platform".into())
-        }
+    fn attach(&mut self, child: &Child) -> Result<(), String> {
+        self.pid = Some(child.id());
+        Ok(())
     }
 }
 
+#[cfg(unix)]
 impl Drop for ProbeTree {
     fn drop(&mut self) {
-        #[cfg(unix)]
         if let Some(pid) = self.pid {
             // SAFETY: the command was put in a fresh process group; the
             // negative PID therefore cannot address our own group.

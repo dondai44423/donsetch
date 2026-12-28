@@ -106,6 +106,10 @@ win-check-full:
     @{{worker}}just _win-check-full
 
 _win-check-full: _win-check-prereqs
+    V8_VER="$(python3 -c 'import tomllib; pkgs=tomllib.load(open("Cargo.lock","rb"))["package"]; print(next(p["version"] for p in pkgs if p["name"]=="v8"))')" && \
+    printf '!<arch>\n' > /tmp/donsetch-empty-v8.a && \
+    RUSTY_V8_SRC_BINDING_URL="https://github.com/denoland/rusty_v8/releases/download/v${V8_VER}/src_binding_release_x86_64-pc-windows-msvc.rs" \
+    RUSTY_V8_ARCHIVE="/tmp/donsetch-empty-v8.a" \
     ASM_NASM="{{justfile_directory()}}/scripts/nasm-no-pthread.sh" \
     BINDGEN_EXTRA_CLANG_ARGS_x86_64_pc_windows_gnu="-I$(x86_64-w64-mingw32-gcc -print-file-name=include) -D__CLANG_MAX_ALIGN_T_DEFINED" \
     CMAKE_TOOLCHAIN_FILE="{{justfile_directory()}}/scripts/mingw-cross-toolchain.cmake" \
@@ -119,6 +123,10 @@ win-check-core:
     @{{worker}}just _win-check-core
 
 _win-check-core: _win-check-prereqs
+    V8_VER="$(python3 -c 'import tomllib; pkgs=tomllib.load(open("Cargo.lock","rb"))["package"]; print(next(p["version"] for p in pkgs if p["name"]=="v8"))')" && \
+    printf '!<arch>\n' > /tmp/donsetch-empty-v8.a && \
+    RUSTY_V8_SRC_BINDING_URL="https://github.com/denoland/rusty_v8/releases/download/v${V8_VER}/src_binding_release_x86_64-pc-windows-msvc.rs" \
+    RUSTY_V8_ARCHIVE="/tmp/donsetch-empty-v8.a" \
     ASM_NASM="{{justfile_directory()}}/scripts/nasm-no-pthread.sh" \
     BINDGEN_EXTRA_CLANG_ARGS_x86_64_pc_windows_gnu="-I$(x86_64-w64-mingw32-gcc -print-file-name=include) -D__CLANG_MAX_ALIGN_T_DEFINED" \
     CMAKE_TOOLCHAIN_FILE="{{justfile_directory()}}/scripts/mingw-cross-toolchain.cmake" \
