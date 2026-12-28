@@ -34,17 +34,17 @@ runs:
       if: inputs.name == 'win32-x64'
       shell: pwsh
       run: ./scripts/windows-runtime.ps1 -Destination target/dist-thin
-    - name: Stage native Bladebro (v4.9.1)
+    - name: Stage native Bladebro (v4.11.0)
       shell: bash
       run: |
         set -euo pipefail
-        tag="v4.9.1"
+        tag="v4.11.0"
         case "${{ inputs.name }}" in
-          linux-x64)    asset="bladebro-linux-x64";       out="bladebro";     sha="f01a4f9b987f53b8c4a92e129fadd626b01bc1b16edb79d324f0a1ba83ba9a6a" ;;
-          linux-arm64)  asset="bladebro-linux-arm64";     out="bladebro";     sha="ebff3f91728a9f0e79bcc80d2c734fd57b0577cf515b4794c4b189ea8156059f" ;;
-          darwin-arm64) asset="bladebro-darwin-arm64";    out="bladebro";     sha="f5a2e97514539bf1fad21e00433f5d6281cd92ceb85300d1ba430e80dd103b8a" ;;
-          darwin-x64)   asset="bladebro-darwin-x64";      out="bladebro";     sha="e1816b0cfcf530afc0d1b1a43278aaa7542b3f5f4a2e146634451dc5d35dac89" ;;
-          win32-x64)    asset="bladebro-windows-x64.exe"; out="bladebro.exe"; sha="50d6f07108501b4ca6c04f1d5926c060143259ff61b823e56b32de1156b3f643" ;;
+          linux-x64)    asset="bladebro-linux-x64";       out="bladebro";     sha="73f9479f3137a8a47dc78ad071f918ffbeac8817499da513afeb4b7023691767" ;;
+          linux-arm64)  asset="bladebro-linux-arm64";     out="bladebro";     sha="44559afb6b633cdaef57ffc27afeac0989a9840449ab75a00e33a7e415483b5e" ;;
+          darwin-arm64) asset="bladebro-darwin-arm64";    out="bladebro";     sha="45e5fa5e39d337106bb2bfdb8e2e889dad3aaa68a1f9ce4cbc41b2a35ec281ba" ;;
+          darwin-x64)   asset="bladebro-darwin-x64";      out="bladebro";     sha="f67d889d8289a183ba9cc2a5c7e25445bc466f2f7b9342a44c1508ec83eaea15" ;;
+          win32-x64)    asset="bladebro-windows-x64.exe"; out="bladebro.exe"; sha="1b46b15fe0d173bfdc910bda21ccc884fa7af26cb7fd7eef2509e70d2ab5c119" ;;
           *) echo "::error::unsupported matrix platform ${{ inputs.name }}"; exit 1 ;;
         esac
         url="https://github.com/dondai44423/bladebro/releases/download/${tag}/${asset}"

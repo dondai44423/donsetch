@@ -134,18 +134,18 @@ RUN mkdir -p /stage-onnx \
            cp vendor/onnx/libonnxruntime.so /stage-onnx/; \
        fi
 
-# Stage the native Bladebro companion binary (v4.9.1) for tier-2 rendering,
+# Stage the native Bladebro companion binary (v4.11.0) for tier-2 rendering,
 # matching the release tarballs (SHA-256 verified against upstream pins).
 ARG TARGETARCH
 RUN set -eu; \
     arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
     asset="bladebro-linux-x64"; \
-    hash="f01a4f9b987f53b8c4a92e129fadd626b01bc1b16edb79d324f0a1ba83ba9a6a"; \
+    hash="73f9479f3137a8a47dc78ad071f918ffbeac8817499da513afeb4b7023691767"; \
     if [ "$arch" = "arm64" ] || [ "$arch" = "aarch64" ]; then \
         asset="bladebro-linux-arm64"; \
-        hash="ebff3f91728a9f0e79bcc80d2c734fd57b0577cf515b4794c4b189ea8156059f"; \
+        hash="44559afb6b633cdaef57ffc27afeac0989a9840449ab75a00e33a7e415483b5e"; \
     fi; \
-    url="https://github.com/dondai44423/bladebro/releases/download/v4.9.1/${asset}"; \
+    url="https://github.com/dondai44423/bladebro/releases/download/v4.11.0/${asset}"; \
     curl -fSL --proto '=https' --proto-redir '=https' \
          --retry 8 --retry-all-errors --retry-delay 3 \
          --connect-timeout 20 --speed-time 30 --speed-limit 1024 \

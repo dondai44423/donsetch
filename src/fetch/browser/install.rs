@@ -31,7 +31,7 @@ use crate::config::BrowserTier;
 pub const BLADEBRO_REPO: &str = "dondai44423/bladebro";
 
 /// Only this release and the per-platform digests below are trusted.
-pub const PINNED_TAG: &str = "v4.9.1";
+pub const PINNED_TAG: &str = "v4.11.0";
 
 /// Minimum cooldown after a failed background auto-install attempt so repeated
 /// fetches on an offline machine never stall trying GitHub over and over.
@@ -172,19 +172,19 @@ pub async fn install_native(force: bool, verbose: bool) -> Result<InstallOutcome
 fn pinned_digest(asset: &str) -> Result<&'static str, String> {
     match asset {
         "bladebro-linux-x64" => {
-            Ok("f01a4f9b987f53b8c4a92e129fadd626b01bc1b16edb79d324f0a1ba83ba9a6a")
+            Ok("73f9479f3137a8a47dc78ad071f918ffbeac8817499da513afeb4b7023691767")
         }
         "bladebro-linux-arm64" => {
-            Ok("ebff3f91728a9f0e79bcc80d2c734fd57b0577cf515b4794c4b189ea8156059f")
+            Ok("44559afb6b633cdaef57ffc27afeac0989a9840449ab75a00e33a7e415483b5e")
         }
         "bladebro-darwin-arm64" => {
-            Ok("f5a2e97514539bf1fad21e00433f5d6281cd92ceb85300d1ba430e80dd103b8a")
+            Ok("45e5fa5e39d337106bb2bfdb8e2e889dad3aaa68a1f9ce4cbc41b2a35ec281ba")
         }
         "bladebro-darwin-x64" => {
-            Ok("e1816b0cfcf530afc0d1b1a43278aaa7542b3f5f4a2e146634451dc5d35dac89")
+            Ok("f67d889d8289a183ba9cc2a5c7e25445bc466f2f7b9342a44c1508ec83eaea15")
         }
         "bladebro-windows-x64.exe" => {
-            Ok("50d6f07108501b4ca6c04f1d5926c060143259ff61b823e56b32de1156b3f643")
+            Ok("1b46b15fe0d173bfdc910bda21ccc884fa7af26cb7fd7eef2509e70d2ab5c119")
         }
         _ => Err("no pinned Bladebro digest for this platform".into()),
     }

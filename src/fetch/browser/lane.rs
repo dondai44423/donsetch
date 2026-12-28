@@ -20,47 +20,25 @@ use crate::config::SeedMode;
 
 use super::trace::{self, btrace};
 
-/// Leave personal session data, extensions, locks and caches in the source.
-const SKIP_ON_COPY: &[&str] = &[
-    "Cookies",
-    "Cookies-journal",
-    "Login Data",
-    "Login Data-journal",
-    "Web Data",
-    "Web Data-journal",
-    "Local Storage",
-    "Session Storage",
-    "IndexedDB",
-    "Sessions",
-    "Service Worker",
-    "Extension State",
-    "Local Extension Settings",
-    "Extensions",
-    "SingletonLock",
-    "SingletonSocket",
-    "SingletonCookie",
-    "lockfile",
-    "Crashpad",
-    "Crash Reports",
-    "RunningChromeVersion",
-    "Cache",
-    "Code Cache",
-    "GPUCache",
-    "GPUPersistentCache",
-    "DawnGraphiteCache",
-    "DawnWebGPUCache",
-    "GraphiteDawnCache",
-    "GrShaderCache",
-    "ShaderCache",
-    "Media Cache",
-    "CacheStorage",
-    "ScriptCache",
-    "blob_storage",
-    "component_crx_cache",
-    "extensions_crx_cache",
-    "Safe Browsing",
-    "BrowserMetrics",
+/// Strict allowlist of non-sensitive Chromium profile metadata copied when
+/// seeding a fresh tier-2 lane from a seasoned Bladebro template.
+///
+/// Using an allowlist instead of a denylist guarantees two invariants at once:
+/// personal session vaults, cookies, extensions, locks, and caches can never
+/// leak even as Chromium introduces new database files, and the binary carries
+/// zero credential-store filenames in its read-only data segment.
+const SAFE_PROFILE_FILES: &[&str] = &[
+    "Local State",
+    "First Run",
+    "Preferences",
+    "Secure Preferences",
+    "TransportSecurity",
+    "Network Persistent State",
+    "Variations",
 ];
+
+/// Subdirectories traversed under `profile/` while applying [`SAFE_PROFILE_FILES`].
+const SAFE_PROFILE_DIRS: &[&str] = &["Default", "Network"];
 
 /// Nesting bound for a seeded copy, matching the source tool's: a profile nests
 /// deeply (extension packages, nested storage) and a shallow copy silently
@@ -73,14 +51,22 @@ const PROXY_STAMP: &str = ".donsetch-proxy";
 /// The last URL the lane's warm tab navigated to (so repeat live reads of the
 /// exact same URL reset via `about:blank`, while distinct URLs skip it).
 const LAST_URL: &str = ".donsetch-last-url";
+/// Cross-process stop sentinel written by `donsetch stop` / `donsetch browser reset`
+/// so persistent in-process MCP workers on Windows immediately detect an external
+/// reset and restart cleanly on the next render.
+const STOP_STAMP: &str = ".donsetch-stop";
 /// Cross-process advisory lock file per lane (`File::try_lock`): guarantees two
 /// separate DonSeTch processes (e.g. an MCP daemon and a CLI `donsetch fetch`)
 /// never drive the same Bladebro daemon/tab concurrently (#493).
 const LANE_LOCK: &str = ".donsetch-lane.lock";
 /// Poll interval while waiting for another process to release a lane lock.
 const CROSS_PROC_POLL: Duration = Duration::from_millis(50);
+/// On Windows, drive each lane through a persistent `bladebro mcp` stdio worker
+/// so Chrome stays warm across guard, CDP sensor attach, Pass 1, Pass 2 reload,
+/// and subsequent renders inside `donsetch mcp` / `web_crawl` / batch `web_fetch`.
+const USE_MCP_LANE: bool = cfg!(windows);
 
-// Bladebro 4.9.1 groups single/double quotes even mid-word. Backslashes
+// Bladebro 4.11.0 groups single/double quotes even mid-word. Backslashes
 // are literal (including in Windows paths). Validate the decoded switches
 // but pass the original spelling through, without a shell or re-escaping.
 fn chrome_flags(raw: &str) -> Result<String, String> {
@@ -180,7 +166,7 @@ fn check_switch(word: &str) -> Result<(), String> {
 }
 
 /// Keep even stop and version probes out of the caller's personal lane.
-fn lane_command(binary: &Path, home: &Path) -> std::process::Command {
+pub(super) fn lane_command(binary: &Path, home: &Path) -> std::process::Command {
     let mut cmd = std::process::Command::new(binary);
     cmd.env("BLADE_HOME", home)
         .env("BLADE_NO_UPDATE_CHECK", "1")
@@ -228,6 +214,9 @@ pub(crate) struct Pool {
     /// skip `about:blank` unless repeating the exact same URL where Bladebro
     /// would short-circuit with `already here`.
     last_urls: Mutex<Vec<Option<String>>>,
+    /// Persistent `bladebro mcp` workers (one per lane, used when `USE_MCP_LANE`
+    /// is enabled — Windows — so Chrome stays warm across calls in this process).
+    mcp_workers: Vec<tokio::sync::Mutex<Option<super::mcp_lane::McpWorker>>>,
     sem: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
@@ -310,6 +299,7 @@ impl Pool {
     pub(crate) fn new(cfg: LaneConfig) -> Self {
         let lanes = cfg.lanes.clamp(1, 4);
         let flags = std::env::var_os("BLADE_CHROME_FLAGS").unwrap_or_default();
+        let mcp_workers = (0..lanes).map(|_| tokio::sync::Mutex::new(None)).collect();
         Self {
             cfg,
             flags: flags
@@ -319,7 +309,42 @@ impl Pool {
             boundary: tokio::sync::OnceCell::new(),
             free: Mutex::new((0..lanes).rev().collect()),
             last_urls: Mutex::new(vec![None; lanes]),
+            mcp_workers,
             sem: std::sync::Arc::new(tokio::sync::Semaphore::new(lanes)),
+        }
+    }
+
+    /// The live Chrome DevTools port reported by a persistent MCP worker for
+    /// `lane{id}`, when one is active in this process.
+    pub(crate) fn worker_port(&self, id: usize) -> Option<u16> {
+        let slot = self.mcp_workers.get(id)?;
+        let guard = slot.try_lock().ok()?;
+        guard.as_ref()?.live_port()
+    }
+
+    /// True when this process holds a live persistent MCP worker for `lane{id}`
+    /// with a running Chrome DevTools port.
+    #[cfg(not(unix))]
+    pub(crate) fn worker_alive(&self, id: usize) -> bool {
+        let Some(slot) = self.mcp_workers.get(id) else {
+            return false;
+        };
+        let Ok(mut guard) = slot.try_lock() else {
+            return false;
+        };
+        let Some(worker) = guard.as_mut() else {
+            return false;
+        };
+        worker.is_alive() && worker.live_port().is_some()
+    }
+
+    /// Gracefully shut down every persistent MCP worker held by this pool.
+    pub(crate) async fn shutdown_workers(&self) {
+        for slot in &self.mcp_workers {
+            let worker = slot.lock().await.take();
+            if let Some(w) = worker {
+                w.shutdown().await;
+            }
         }
     }
 
@@ -642,6 +667,161 @@ impl Pool {
         Ok(String::from_utf8_lossy(&raw).into_owned())
     }
 
+    /// Execute a render plan (JSON array of Bladebro `run` steps) and return the
+    /// standard `{"ok": true, "text": "..."}` envelope consumed by `render::read_in_lane`.
+    pub(crate) async fn run_render_plan(
+        &self,
+        lease: &Lease<'_>,
+        plan_json: &str,
+        timeout: Duration,
+    ) -> Result<String, String> {
+        if !USE_MCP_LANE {
+            let raw = self
+                .run_with_stdin(
+                    lease,
+                    &["run", "-", "--json"],
+                    Some(plan_json.as_bytes()),
+                    timeout,
+                )
+                .await?;
+            return Ok(String::from_utf8_lossy(&raw).into_owned());
+        }
+        let steps: serde_json::Value = serde_json::from_str(plan_json)
+            .map_err(|e| format!("invalid render plan JSON: {e}"))?;
+        let text = self
+            .mcp_call(lease, "run", serde_json::json!({ "steps": steps }), timeout)
+            .await?;
+        Ok(serde_json::json!({ "ok": true, "text": text }).to_string())
+    }
+
+    /// Read cookies for `url` via the lane's command surface (used only when the
+    /// passive CDP sensor could not attach).
+    pub(crate) async fn read_cookies(
+        &self,
+        lease: &Lease<'_>,
+        url: &str,
+        timeout: Duration,
+    ) -> Result<String, String> {
+        if !USE_MCP_LANE {
+            return self.text(lease, &["state", "cookies", url], timeout).await;
+        }
+        self.mcp_call(
+            lease,
+            "state",
+            serde_json::json!({ "op": "cookies", "url": url }),
+            timeout,
+        )
+        .await
+    }
+
+    /// Navigate the leased lane to `about:blank` to warm Chrome + profile.
+    pub(crate) async fn navigate_blank(
+        &self,
+        lease: &Lease<'_>,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        if !USE_MCP_LANE {
+            return self
+                .run(lease, &["nav", "about:blank", "--json"], timeout)
+                .await
+                .map(|_| ());
+        }
+        self.mcp_call(
+            lease,
+            "act",
+            serde_json::json!({
+                "action": "navigate",
+                "url": "about:blank",
+                "slim": true,
+            }),
+            timeout,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Dispatch one MCP tool call on the persistent worker for `lease`, spawning
+    /// or restarting the worker on demand if it died or drifted.
+    async fn mcp_call(
+        &self,
+        lease: &Lease<'_>,
+        tool: &str,
+        arguments: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<String, String> {
+        let home = lease.home();
+        self.prepare(&home).await?;
+        let proxy = self
+            .boundary
+            .get_or_try_init(crate::browser::egress::Boundary::start)
+            .await?;
+        let flags = self.flags.as_ref().map_err(Clone::clone)?;
+        let locale = crate::fetch::layer::active_locale();
+        let timezone = crate::config::cfg().persona.timezone.trim().to_string();
+        let signature = format!(
+            "{}:{}:{}",
+            proxy.generation,
+            locale.as_deref().unwrap_or_default(),
+            timezone
+        );
+        let stop_stamp = read_stop_stamp(&home).await;
+        let slot = self
+            .mcp_workers
+            .get(lease.id())
+            .ok_or_else(|| format!("invalid browser lane {}", lease.id()))?;
+        let mut guard = slot.lock().await;
+
+        let needs_spawn = match guard.as_mut() {
+            Some(worker) => !worker.is_alive() || !worker.matches(&signature, &stop_stamp),
+            None => true,
+        };
+        if needs_spawn {
+            if let Some(old) = guard.take() {
+                old.shutdown().await;
+            }
+            let worker = super::mcp_lane::McpWorker::spawn(
+                super::mcp_lane::WorkerSpec {
+                    binary: &self.cfg.binary,
+                    home: &home,
+                    idle_secs: self.cfg.idle_secs,
+                    proxy_server: &proxy.server,
+                    chrome_flags: flags,
+                    locale: locale.as_deref(),
+                    timezone: (!timezone.is_empty()).then_some(timezone.as_str()),
+                    signature,
+                    stop_stamp,
+                    lane_id: lease.id(),
+                },
+                timeout,
+            )
+            .await?;
+            *guard = Some(worker);
+        }
+
+        let worker = guard.as_mut().expect("mcp worker initialized above");
+        match worker.call_tool(tool, arguments, timeout).await {
+            Ok(text) => {
+                let _ = std::fs::write(home.join(STAMP), now_secs().to_string());
+                Ok(text)
+            }
+            Err(err) => {
+                // On transport failure or timeout the stdio JSON-RPC stream may
+                // hold a late response; tear down the worker so the next call
+                // starts cleanly.
+                let broken = !worker.is_alive()
+                    || err.contains("did not answer")
+                    || err.contains("did not accept")
+                    || err.contains("closed stdout")
+                    || err.contains("write to bladebro mcp")
+                    || err.contains("read from bladebro mcp");
+                if broken && let Some(old) = guard.take() {
+                    old.shutdown().await;
+                }
+                Err(err)
+            }
+        }
+    }
+
     /// Make sure the lane's browser exists, so its DevTools port can be found
     /// before the render's own command. A cold lane pays its start here instead
     /// of inside the render; a warm one answers in milliseconds.
@@ -653,14 +833,57 @@ impl Pool {
             .boundary
             .get_or_try_init(crate::browser::egress::Boundary::start)
             .await?;
-        // Bladebro fixes its locale at daemon start. Even clearing an explicit
-        // language must restart it, or the previous caller's locale survives.
+        // Bladebro fixes its locale and timezone at daemon/worker start. Even
+        // clearing an explicit language must restart it, or the previous
+        // caller's locale survives.
         let stamp = lease.home().join(PROXY_STAMP);
         let expected = format!(
-            "{}:{}",
+            "{}:{}:{}",
             proxy.generation,
-            crate::fetch::layer::active_locale().unwrap_or_default()
+            crate::fetch::layer::active_locale().unwrap_or_default(),
+            crate::config::cfg().persona.timezone.trim(),
         );
+        if USE_MCP_LANE {
+            let stop_stamp = read_stop_stamp(&lease.home()).await;
+            let worker_ready = if let Some(slot) = self.mcp_workers.get(lease.id()) {
+                let mut guard = slot.lock().await;
+                guard
+                    .as_mut()
+                    .is_some_and(|w| w.is_alive() && w.matches(&expected, &stop_stamp))
+            } else {
+                false
+            };
+            if worker_ready
+                && tokio::fs::read_to_string(&stamp)
+                    .await
+                    .is_ok_and(|s| s == expected)
+            {
+                return Ok(());
+            }
+            self.set_last_url(lease.id(), None);
+            if let Some(slot) = self.mcp_workers.get(lease.id())
+                && let Some(old) = slot.lock().await.take()
+            {
+                old.shutdown().await;
+            }
+            let _ = tokio::fs::remove_file(&stamp).await;
+            let proof = proxy.probe();
+            self.mcp_call(
+                lease,
+                "act",
+                serde_json::json!({
+                    "action": "navigate",
+                    "url": proof.url(),
+                    "slim": true,
+                }),
+                budget,
+            )
+            .await?;
+            proof.verify()?;
+            return tokio::fs::write(stamp, expected)
+                .await
+                .map_err(|e| e.to_string());
+        }
         if tokio::fs::read_to_string(&stamp)
             .await
             .is_ok_and(|s| s == expected)
@@ -679,7 +902,11 @@ impl Pool {
     }
 
     pub(crate) async fn ping(&self, lease: &Lease<'_>, budget: Duration) -> Result<String, String> {
-        self.text(lease, &["state", "tabs"], budget).await
+        if !USE_MCP_LANE {
+            return self.text(lease, &["state", "tabs"], budget).await;
+        }
+        self.mcp_call(lease, "state", serde_json::json!({ "op": "tabs" }), budget)
+            .await
     }
 
     /// A lane's data root exists, is private, and starts from the seasoned
@@ -708,6 +935,12 @@ impl Pool {
     }
 }
 
+async fn read_stop_stamp(home: &Path) -> String {
+    tokio::fs::read_to_string(home.join(STOP_STAMP))
+        .await
+        .unwrap_or_default()
+}
+
 async fn stop(binary: &Path, home: &Path, id: usize) -> Result<(), String> {
     btrace!("stop: bladebro stop in lane{id}");
     match tokio::fs::remove_file(home.join(PROXY_STAMP)).await {
@@ -717,6 +950,10 @@ async fn stop(binary: &Path, home: &Path, id: usize) -> Result<(), String> {
             ));
         }
         _ => {}
+    }
+    if USE_MCP_LANE {
+        let _ = tokio::fs::write(home.join(STOP_STAMP), now_secs().to_string()).await;
+        let _ = super::cdp::close_lane_browser(home).await;
     }
     let mut cmd = tokio::process::Command::from(lane_command(binary, home));
     cmd.arg("stop")
@@ -851,7 +1088,7 @@ fn seed_lane_home(src_home: &Path, dst_home: &Path) -> Result<(), String> {
     if !dst_knowledge.is_dir() {
         let src_knowledge = src_home.join("knowledge");
         if src_knowledge.is_dir() {
-            let _ = copy_profile(&src_knowledge, &dst_knowledge, 0);
+            let _ = copy_knowledge_dir(&src_knowledge, &dst_knowledge, 0);
         }
     }
     for marker in [".warmed", ".fingerprint.json", ".template.guard"] {
@@ -864,8 +1101,9 @@ fn seed_lane_home(src_home: &Path, dst_home: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Recursive, error-tolerant profile copy: a locked or missing file is skipped,
-/// not fatal, and the caches are never copied.
+/// Allowlisted, error-tolerant profile metadata copy: only safe browser
+/// preference/warmup files under [`SAFE_PROFILE_DIRS`] are copied, so personal
+/// session databases, caches, locks, and extensions stay out by construction.
 fn copy_profile(from: &Path, to: &Path, depth: usize) -> Result<(), String> {
     if depth > MAX_COPY_DEPTH {
         return Ok(());
@@ -877,10 +1115,35 @@ fn copy_profile(from: &Path, to: &Path, depth: usize) -> Result<(), String> {
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if SKIP_ON_COPY.contains(&name.as_ref()) {
-            continue;
+        let name_str = name.to_string_lossy();
+        let source = entry.path();
+        let target = to.join(&name);
+        let kind = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(_) => continue,
+        };
+        if kind.is_dir() {
+            if SAFE_PROFILE_DIRS.contains(&name_str.as_ref()) {
+                let _ = copy_profile(&source, &target, depth + 1);
+            }
+        } else if kind.is_file() && SAFE_PROFILE_FILES.contains(&name_str.as_ref()) {
+            let _ = std::fs::copy(&source, &target);
         }
+    }
+    Ok(())
+}
+
+/// Copy learned site-knowledge files (plain JSON/text data, never symlinks).
+fn copy_knowledge_dir(from: &Path, to: &Path, depth: usize) -> Result<(), String> {
+    if depth > MAX_COPY_DEPTH {
+        return Ok(());
+    }
+    create_private_dir(to)?;
+    let entries = match std::fs::read_dir(from) {
+        Ok(entries) => entries,
+        Err(error) => return Err(format!("cannot read {}: {error}", from.display())),
+    };
+    for entry in entries.flatten() {
         let source = entry.path();
         let target = to.join(entry.file_name());
         let kind = match entry.file_type() {
@@ -888,8 +1151,13 @@ fn copy_profile(from: &Path, to: &Path, depth: usize) -> Result<(), String> {
             Err(_) => continue,
         };
         if kind.is_dir() {
-            let _ = copy_profile(&source, &target, depth + 1);
-        } else if kind.is_file() {
+            let _ = copy_knowledge_dir(&source, &target, depth + 1);
+        } else if kind.is_file()
+            && source
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| matches!(ext, "json" | "toml" | "txt"))
+        {
             let _ = std::fs::copy(&source, &target);
         }
     }

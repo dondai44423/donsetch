@@ -260,9 +260,8 @@ pub fn retry_plan_for(url: &str, page_budget: Duration, one_command_render: bool
 /// come back from the render command itself. Returns the new plan and that
 /// step's 1-based number, for [`cookie_step_cookies`].
 ///
-/// Used only by the one-command render (see `ONE_COMMAND_RENDER` in the
-/// parent module). The step is optional: a cookie read that fails never
-/// stops the run and so never costs the render.
+/// The step is optional: a cookie read that fails never stops the run and so
+/// never costs the render.
 pub fn with_cookie_step(plan: &str) -> (String, usize) {
     let mut steps = match serde_json::from_str::<Value>(plan) {
         Ok(Value::Array(steps)) => steps,

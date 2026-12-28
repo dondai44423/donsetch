@@ -26,6 +26,7 @@ pub mod harvest;
 pub mod install;
 pub mod judge;
 pub mod lane;
+mod mcp_lane;
 pub mod policy;
 pub mod render;
 pub mod store;
@@ -54,49 +55,22 @@ pub enum LaneWarmth {
     Cold,
 }
 
-// TEMPORARY WORKAROUND (Windows): Bladebro on Windows does not keep a lane's
-// daemon, and so its Chrome, alive after the command that started it. Every
-// `bladebro` command launches its own Chrome (measured 2026-12-04 on bladebro
-// v4.9.0: two `bladebro state tabs` in one lane print `launching Chrome` twice,
-// and nothing listens on the first one's DevTools port once it exits). A render
-// used to run three commands (`state tabs` to start the browser for the
-// DevTools sensor, the `run` plan, `state cookies` as a fallback), so it opened
-// up to three browser windows and paid three Chrome starts, while the sensor
-// never found a live port.
-//
-// With this on, a render is one command: no start ping, no DevTools sensor, and
-// cookies come from a `cookies` step appended to the render plan. Lost
-// meanwhile: the harvest of the page's API requests on Windows (the sensor never
-// attached there anyway). The fix belongs in Bladebro; remove this when a second
-// `bladebro state tabs` in the same lane no longer prints `launching Chrome`.
-/// True where a tier-2 render must be a single Bladebro command (Windows; see
-/// the comment above).
-pub(crate) const ONE_COMMAND_RENDER: bool = cfg!(windows);
-
-/// Compute a lane's warmth from its last-run stamp, idle window, socket
-/// liveness, and whether the platform runs single-command renders.
-///
-/// Under [`ONE_COMMAND_RENDER`] (Windows), Bladebro's daemon does not outlive
-/// its command, so a previously run lane is [`LaneWarmth::Idle`] (needs a
-/// Chrome restart, never `Warm` with 0 ms launch cost). That keeps budget
-/// reservations in `browser::policy::decide` and `browser status` honest.
+/// Compute a lane's warmth from its last-run stamp, idle window, and whether
+/// its persistent lane transport (Unix `cli.sock` daemon or Windows persistent
+/// `bladebro mcp` worker) is alive.
 fn lane_warmth_for(
     last_run: Option<u64>,
     now_unix: u64,
     idle_secs: u64,
-    socket_alive: bool,
-    one_command_render: bool,
+    transport_alive: bool,
 ) -> LaneWarmth {
     match last_run {
         None => LaneWarmth::Cold,
         Some(stamp) => {
-            if one_command_render {
-                return LaneWarmth::Idle;
-            }
             let idle = now_unix.saturating_sub(stamp);
             // idle_secs == 0 means keep the lane alive for the process lifetime.
             let within_window = idle_secs == 0 || idle + 5 < idle_secs;
-            if within_window && socket_alive {
+            if within_window && transport_alive {
                 LaneWarmth::Warm
             } else {
                 LaneWarmth::Idle
@@ -106,24 +80,15 @@ fn lane_warmth_for(
 }
 
 /// True when a render on a lane with this launch estimate starts its browser
-/// first: always under the one-command render, otherwise when the lane is not
-/// warm.
-fn render_is_cold(one_command_render: bool, launch_ms: u64) -> bool {
-    // Under the one-command render every command launches its own Chrome, so
-    // the lane's recorded warmth says nothing about this render.
-    one_command_render || launch_ms > 0
+/// first (when the lane is not warm).
+fn render_is_cold(launch_ms: u64) -> bool {
+    launch_ms > 0
 }
 
 /// Most time pass 2 may take out of `left`, the caller's remaining budget:
-/// at most 9 s, or all of `left` under the one-command render.
-fn pass2_ceiling(left: Duration, one_command_render: bool) -> Duration {
-    // A reload in a running browser lands in seconds; under the one-command
-    // render pass 2 starts its own Chrome and takes about as long as pass 1.
-    if one_command_render {
-        left
-    } else {
-        left.min(Duration::from_secs(9))
-    }
+/// a reload in a running browser lands in seconds, capped at 9 s.
+fn pass2_ceiling(left: Duration) -> Duration {
+    left.min(Duration::from_secs(9))
 }
 
 /// One tier-2 escalation's answer (what a lane returned, plus what it cost).
@@ -182,19 +147,18 @@ impl Tier2 {
         self.pool.binary()
     }
 
-    /// Whether this lane is currently warm (live socket inside idle window),
+    /// Whether this lane is currently warm (live daemon/worker inside idle window),
     /// idle (seeded, needs ~3 s restart), or cold (never launched yet).
     pub fn lane_warmth(&self, id: usize) -> LaneWarmth {
         lane_warmth_for(
             self.pool.last_run(id),
             now(),
             self.idle_secs(),
-            self.lane_socket_alive(id),
-            ONE_COMMAND_RENDER,
+            self.lane_transport_alive(id),
         )
     }
 
-    fn lane_socket_alive(&self, id: usize) -> bool {
+    fn lane_transport_alive(&self, id: usize) -> bool {
         #[cfg(unix)]
         {
             self.pool
@@ -205,8 +169,7 @@ impl Tier2 {
         }
         #[cfg(not(unix))]
         {
-            let _ = id;
-            true
+            self.pool.worker_alive(id)
         }
     }
 
@@ -263,7 +226,7 @@ impl Tier2 {
         tokio::time::timeout(left, self.pool.guard(&lease, left))
             .await
             .map_err(|_| "browser proxy check timed out")??;
-        let cold = render_is_cold(ONE_COMMAND_RENDER, self.launch_ms(lease.id()));
+        let cold = render_is_cold(self.launch_ms(lease.id()));
         btrace!(
             "render: lane{} warmth {:?}, leased after {}ms",
             lease.id(),
@@ -274,17 +237,11 @@ impl Tier2 {
         // the wire the page's own program uses only exists now. Fast path for a
         // warm lane: attach directly to the already-open DevTools port (~3 ms)
         // without spawning a `bladebro state tabs` subprocess. Fall back to `ping`
-        // only when the lane is cold and needs Chrome booted first.
+        // only when the lane is cold or its Chrome exited after idle.
         let harvesting = harvest_configured();
         let mut sensor = None;
         let mut harvest_note = String::new();
-        if harvesting && ONE_COMMAND_RENDER {
-            // Workaround (see ONE_COMMAND_RENDER): no browser outlives a command,
-            // so there is nothing to attach to before the render's own command.
-            harvest_note =
-                "network capture is off on Windows: each Bladebro command starts its own browser"
-                    .into();
-        } else if harvesting {
+        if harvesting {
             let left = budget.saturating_sub(started.elapsed());
             if left < Duration::from_secs(2) {
                 return Err(format!(
@@ -292,7 +249,10 @@ impl Tier2 {
                     lease.id()
                 ));
             }
-            let known_port = cdp::port(&lease.home()).await;
+            let known_port = match self.pool.worker_port(lease.id()) {
+                Some(p) => Some(p),
+                None => cdp::port(&lease.home()).await,
+            };
             let direct = match known_port {
                 Some(port) => cdp::Sensor::attach(port).await.map_err(|error| {
                     btrace!("render: attach to recorded port {port} failed: {error}");
@@ -306,16 +266,22 @@ impl Tier2 {
                 btrace!("render: attached to running browser on port {known_port:?}");
                 sensor = Some(attached);
             } else {
-                btrace!("render: falling back to ping (bladebro state tabs) to start the browser");
+                btrace!("render: falling back to ping (state tabs) to start the browser");
                 let ping_budget = left.min(Duration::from_secs(20));
                 match self.pool.ping(&lease, ping_budget).await {
-                    Ok(_) => match cdp::port(&lease.home()).await {
-                        Some(port) => match cdp::Sensor::attach(port).await {
-                            Ok(attached) => sensor = Some(attached),
-                            Err(error) => harvest_note = error,
-                        },
-                        None => harvest_note = "the lane's DevTools port was not found".into(),
-                    },
+                    Ok(_) => {
+                        let port = match self.pool.worker_port(lease.id()) {
+                            Some(p) => Some(p),
+                            None => cdp::port(&lease.home()).await,
+                        };
+                        match port {
+                            Some(port) => match cdp::Sensor::attach(port).await {
+                                Ok(attached) => sensor = Some(attached),
+                                Err(error) => harvest_note = error,
+                            },
+                            None => harvest_note = "the lane's DevTools port was not found".into(),
+                        }
+                    }
                     Err(error) => harvest_note = format!("the lane did not start: {error}"),
                 }
             }
@@ -341,13 +307,6 @@ impl Tier2 {
                 == norm_req
         });
         let plan = render::plan_with_hint(url, page, force_reload, hint);
-        // Workaround (see ONE_COMMAND_RENDER): read cookies inside the render.
-        let plan_cookies = harvesting && ONE_COMMAND_RENDER;
-        let (plan, cookie_step) = if plan_cookies {
-            render::with_cookie_step(&plan)
-        } else {
-            (plan, 0)
-        };
         btrace!(
             "render: pass 1 (force_reload {force_reload}, sensor {}, harvest note {harvest_note:?})",
             sensor.is_some()
@@ -357,17 +316,8 @@ impl Tier2 {
         // arrives after the caller stopped waiting.
         let ceiling = remaining.max(Duration::from_millis(500));
         let pass1_started = Instant::now();
-        let raw = match self
-            .pool
-            .run_with_stdin(
-                &lease,
-                &["run", "-", "--json"],
-                Some(plan.as_bytes()),
-                ceiling,
-            )
-            .await
-        {
-            Ok(raw) => raw,
+        let text = match self.pool.run_render_plan(&lease, &plan, ceiling).await {
+            Ok(text) => text,
             Err(error) => {
                 btrace!("render: pass 1 failed: {error}");
                 // Clear last_url so a subsequent retry of this URL forces a
@@ -380,7 +330,6 @@ impl Tier2 {
             }
         };
         let pass1_ms = pass1_started.elapsed().as_millis() as u64;
-        let text = String::from_utf8_lossy(&raw).into_owned();
         let mut rendered = match render::read_in_lane(&text, &lease.home()).await {
             Ok(r) => r,
             Err(error) => {
@@ -393,11 +342,6 @@ impl Tier2 {
         };
         rendered.pass1_ms = pass1_ms;
         let mut cookies_captured = false;
-        if let Some(cookies) = render::cookie_step_cookies(&text, cookie_step) {
-            btrace!("render: plan's cookies step read {} cookies", cookies.len());
-            rendered.cookies = cookies;
-            cookies_captured = true;
-        }
 
         // Reject an obvious mid-render tab mismatch before deciding whether to
         // reload, so we never reload another process's page. When a CDP sensor
@@ -438,41 +382,21 @@ impl Tier2 {
         {
             btrace!("render: pass 2 (reload)");
             let pass2_started = Instant::now();
-            let pass2_ceiling = pass2_ceiling(post_pass1_left, ONE_COMMAND_RENDER);
-            let retry_plan =
-                render::retry_plan_for(url, render::page_budget(pass2_ceiling), ONE_COMMAND_RENDER);
-            let (retry_plan, retry_cookie_step) = if plan_cookies {
-                render::with_cookie_step(&retry_plan)
-            } else {
-                (retry_plan, 0)
-            };
+            let pass2_ceiling = pass2_ceiling(post_pass1_left);
+            let retry_plan = render::reload_plan(render::page_budget(pass2_ceiling));
             rendered.reloaded = true;
-            if let Ok(retry_raw) = self
+            if let Ok(retry_text) = self
                 .pool
-                .run_with_stdin(
-                    &lease,
-                    &["run", "-", "--json"],
-                    Some(retry_plan.as_bytes()),
-                    pass2_ceiling,
-                )
+                .run_render_plan(&lease, &retry_plan, pass2_ceiling)
                 .await
             {
                 let pass2_ms = pass2_started.elapsed().as_millis() as u64;
-                let retry_text = String::from_utf8_lossy(&retry_raw);
                 if let Ok(mut retried) = render::read_in_lane(&retry_text, &lease.home()).await
                     && (retried.read_chars > rendered.read_chars
                         || (retried.walled.is_none() && rendered.walled.is_some()))
                 {
                     retried.nav_url = retried.nav_url.or(rendered.nav_url);
-                    // The reloaded page's jar, when its plan read one; else
-                    // pass 1's (the reload keeps pass 1's cookies anyway).
-                    match render::cookie_step_cookies(&retry_text, retry_cookie_step) {
-                        Some(cookies) => {
-                            retried.cookies = cookies;
-                            cookies_captured = true;
-                        }
-                        None => retried.cookies = std::mem::take(&mut rendered.cookies),
-                    }
+                    retried.cookies = std::mem::take(&mut rendered.cookies);
                     retried.pass1_ms = pass1_ms;
                     retried.pass2_ms = pass2_ms;
                     retried.reloaded = true;
@@ -493,10 +417,7 @@ impl Tier2 {
         rendered.lane = lease.id();
         rendered.cold = cold;
         rendered.url = url.to_string();
-        // Workaround (see ONE_COMMAND_RENDER): the render's Chrome exited with
-        // its command, so there is no tab to park, and trying costs a ~2 s
-        // DevTools connect to a dead port. Counted as already parked.
-        let mut tab_parked = ONE_COMMAND_RENDER;
+        let mut tab_parked = false;
         let mut nav_events = Vec::new();
         if let Some(sensor) = sensor {
             // Query only the canonical landed URL so a cross-host redirect
@@ -572,20 +493,15 @@ impl Tier2 {
                 return Err(format!("tier-2 redirect blocked: {err}"));
             }
         }
-        // Never under the workaround: a separate command would start one more
-        // browser just to read a jar the render plan already tried to read.
-        if harvesting && !cookies_captured && !ONE_COMMAND_RENDER {
-            btrace!("render: CDP gave no cookies, running bladebro state cookies");
-            // Fallback only when CDP did not attach: read cookies via CLI from
-            // the canonical landed URL so apex->www redirects capture the right jar.
+        if harvesting && !cookies_captured {
+            btrace!("render: CDP gave no cookies, reading lane cookies via Bladebro");
+            // Fallback only when CDP did not attach: read cookies via the lane
+            // transport for the canonical landed URL so apex->www redirects capture
+            // the right jar.
             let cookie_budget = budget
                 .saturating_sub(started.elapsed())
                 .clamp(Duration::from_secs(2), Duration::from_secs(5));
-            match self
-                .pool
-                .text(&lease, &["state", "cookies", &landed], cookie_budget)
-                .await
-            {
+            match self.pool.read_cookies(&lease, &landed, cookie_budget).await {
                 Ok(text) => rendered.cookies = harvest::parse_cookies(&text),
                 Err(error) => {
                     if harvest_note.is_empty() {
@@ -617,13 +533,13 @@ impl Tier2 {
         let lease = self.pool.lease_within(Duration::from_secs(60)).await?;
         self.pool.guard(&lease, Duration::from_secs(60)).await?;
         self.pool
-            .run(
-                &lease,
-                &["nav", "about:blank", "--json"],
-                Duration::from_secs(60),
-            )
+            .navigate_blank(&lease, Duration::from_secs(60))
             .await
-            .map(|_| ())
+    }
+
+    /// Gracefully stop any in-process persistent lane workers held by this tier.
+    pub(crate) async fn shutdown_workers(&self) {
+        self.pool.shutdown_workers().await;
     }
 
     /// True when another DonSeTch process currently holds `lane{id}`'s OS lock.
@@ -804,14 +720,28 @@ pub(super) fn is_executable(path: &Path) -> bool {
 
 /// Stop all owned browsers while keeping the profiles and learned state.
 pub async fn stop_all() -> Result<usize, String> {
+    if let Some(active) = active_tier() {
+        active.shutdown_workers().await;
+    }
     lane::shutdown(&root(), find_installed_binary().as_deref(), false).await
 }
 
 /// Clear browser data only after every existing lane has stopped.
 pub async fn reset() -> Result<(), String> {
+    if let Some(active) = active_tier() {
+        active.shutdown_workers().await;
+    }
     lane::shutdown(&root(), find_installed_binary().as_deref(), true)
         .await
         .map(|_| ())
+}
+
+fn active_tier() -> Option<Arc<Tier2>> {
+    tier_slot()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+        .flatten()
 }
 
 /// The seed mode, for status output.
@@ -836,46 +766,44 @@ mod tests {
     }
 
     #[test]
-    fn a_one_command_render_is_cold_even_on_a_warm_lane() {
-        assert!(render_is_cold(true, 0));
-        assert!(render_is_cold(true, WARM_RESTART_MS));
-        // Negative: a persistent lane keeps its recorded warmth.
-        assert!(!render_is_cold(false, 0));
-        assert!(render_is_cold(false, WARM_RESTART_MS));
-        assert!(render_is_cold(false, COLD_LAUNCH_MS));
+    fn persistent_lane_tracks_recorded_warmth_and_cold_launches() {
+        assert!(!render_is_cold(0));
+        assert!(render_is_cold(WARM_RESTART_MS));
+        assert!(render_is_cold(COLD_LAUNCH_MS));
     }
 
     #[test]
-    fn a_one_command_pass_2_gets_the_whole_remaining_budget() {
+    fn pass_2_reload_ceiling_caps_at_nine_seconds_and_respects_short_budgets() {
         let left = Duration::from_millis(23_145);
-        assert_eq!(pass2_ceiling(left, true), left);
-        // Negative: a reload in a running browser stays capped at 9 s, and
-        // never exceeds what is left.
-        assert_eq!(pass2_ceiling(left, false), Duration::from_secs(9));
+        assert_eq!(pass2_ceiling(left), Duration::from_secs(9));
         let short = Duration::from_secs(5);
-        assert_eq!(pass2_ceiling(short, false), short);
+        assert_eq!(pass2_ceiling(short), short);
     }
 
     #[test]
-    fn one_command_lane_never_reports_warm_even_within_idle_window() {
+    fn lane_warmth_requires_live_transport_within_idle_window() {
         let t = 1_000_000;
-        // Never launched -> Cold on both platforms.
-        assert_eq!(lane_warmth_for(None, t, 300, true, true), LaneWarmth::Cold);
-        assert_eq!(lane_warmth_for(None, t, 300, true, false), LaneWarmth::Cold);
-        // Previously launched on Windows (one_command_render=true) -> Idle,
-        // so launch_ms/launch_ms_worst still reserve Chrome restart time.
+        assert_eq!(lane_warmth_for(None, t, 300, true), LaneWarmth::Cold);
+        assert_eq!(lane_warmth_for(None, t, 300, false), LaneWarmth::Cold);
+        // Live transport inside idle window -> Warm (0 ms launch cost).
         assert_eq!(
-            lane_warmth_for(Some(t - 10), t, 300, true, true),
-            LaneWarmth::Idle
-        );
-        // Negative: persistent Unix lane with live socket inside idle window stays Warm.
-        assert_eq!(
-            lane_warmth_for(Some(t - 10), t, 300, true, false),
+            lane_warmth_for(Some(t - 10), t, 300, true),
             LaneWarmth::Warm
         );
+        // Dead transport (e.g. previous CLI exited) -> Idle (reserves restart time).
         assert_eq!(
-            lane_warmth_for(Some(t - 10), t, 300, false, false),
+            lane_warmth_for(Some(t - 10), t, 300, false),
             LaneWarmth::Idle
+        );
+        // Past idle window even if transport exists -> Idle.
+        assert_eq!(
+            lane_warmth_for(Some(t - 300), t, 300, true),
+            LaneWarmth::Idle
+        );
+        // idle_secs == 0 keeps lane warm for process lifetime while transport lives.
+        assert_eq!(
+            lane_warmth_for(Some(t - 9999), t, 0, true),
+            LaneWarmth::Warm
         );
     }
 }

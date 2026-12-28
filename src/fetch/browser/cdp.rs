@@ -128,13 +128,55 @@ fn port_from_launch_log(path: &Path) -> Option<u16> {
     parse_launch_log_port(&text)
 }
 
-fn parse_launch_log_port(text: &str) -> Option<u16> {
+fn parse_launch_log_ws_url(text: &str) -> Option<String> {
     text.lines().rev().find_map(|line| {
         let (_, ws_url) = line.split_once("DevTools listening on ")?;
         let token = ws_url.split_whitespace().next()?;
         let parsed = url::Url::parse(token).ok()?;
-        parsed.port()
+        let host = parsed.host_str()?;
+        let is_loopback = matches!(host, "127.0.0.1" | "::1" | "[::1]" | "localhost");
+        (matches!(parsed.scheme(), "ws" | "wss") && is_loopback && parsed.port().is_some())
+            .then(|| token.to_string())
     })
+}
+
+fn parse_launch_log_port(text: &str) -> Option<u16> {
+    let ws = parse_launch_log_ws_url(text)?;
+    url::Url::parse(&ws).ok()?.port()
+}
+
+/// Politely ask an idle lane's browser to exit via its loopback DevTools
+/// browser WebSocket (`Browser.close`). Best-effort: used on Windows during
+/// cross-process `stop` / `reset` so another process's idle lane releases its
+/// profile files cleanly without OS process-kill calls.
+pub(super) async fn close_lane_browser(lane_home: &Path) -> bool {
+    let log = lane_home.join("logs").join("chrome-last-launch.log");
+    let Ok(raw) = tokio::fs::read(&log).await else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&raw);
+    let Some(ws_url) = parse_launch_log_ws_url(&text) else {
+        return false;
+    };
+    let Ok(Ok((mut ws, _))) = tokio::time::timeout(
+        Duration::from_millis(400),
+        tokio_tungstenite::connect_async(ws_url.as_str()),
+    )
+    .await
+    else {
+        return false;
+    };
+    let sent = tokio::time::timeout(
+        Duration::from_millis(400),
+        ws.send(Message::Text(
+            json!({ "id": 1, "method": "Browser.close" })
+                .to_string()
+                .into(),
+        )),
+    )
+    .await;
+    let _ = tokio::time::timeout(Duration::from_millis(200), ws.close(None)).await;
+    matches!(sent, Ok(Ok(())))
 }
 
 /// A live capture. Drop it without [`Sensor::finish`] and the task stops on its
