@@ -241,6 +241,35 @@ fn serialization_keeps_attributes_void_elements_and_escaping() {
 }
 
 #[test]
+fn noscript_content_serializes_as_raw_text_not_escaped_markup() {
+    let server = Server::start(|_| Reply::ok("ok"));
+    let html = r#"<html><head><script>
+  var p = document.createElement("p");
+  p.textContent = "a < b & c";
+  document.body.appendChild(p);
+</script></head><body><noscript><iframe src="https://www.googletagmanager.com/ns.html?id=GTM-TEST"></iframe></noscript><noscript>NOPE.</noscript></body></html>"#;
+    let content = render(&server, html, 3).expect("content run");
+    assert_eq!(content.stop, "content", "logs: {:?}", content.logs);
+    assert!(
+        content.document.contains(
+            r#"<noscript><iframe src="https://www.googletagmanager.com/ns.html?id=GTM-TEST"></iframe></noscript>"#
+        ),
+        "noscript children must stay raw HTML: {}",
+        content.document
+    );
+    assert!(
+        content.document.contains("<noscript>NOPE.</noscript>"),
+        "noscript text must still arrive: {}",
+        content.document
+    );
+    assert!(
+        content.document.contains("a &lt; b &amp; c"),
+        "normal text must still be escaped: {}",
+        content.document
+    );
+}
+
+#[test]
 fn timers_and_document_events_drive_rendering() {
     let server = Server::start(|request| match request.path.as_str() {
         "/timer.js" => Reply::ok(

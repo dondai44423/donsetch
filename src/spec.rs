@@ -36,7 +36,8 @@ pub enum ParamKind {
     StrOrListMax(usize),
     /// JSON string from a fixed set; CLI validated choices.
     Enum(&'static [&'static str]),
-    /// JSON `true`/`false` or one string of a fixed set. The first string
+    /// JSON `true`/`false`, also quoted (some MCP clients send every value as
+    /// a string), or one string of a fixed set. The first string
     /// is the mode `true` means: on the CLI the bare flag and
     /// `--flag=<first>` both send `true`, and `--flag=<value>` sends any
     /// other string as itself.
@@ -789,8 +790,12 @@ pub fn check_args(tool: &ToolSpec, args: &Value) -> Result<(), String> {
             None | Some(Value::Null) => continue,
             Some(v) => v,
         };
-        if let ParamKind::Enum(variants) = p.kind {
-            if value.as_str().is_some_and(|s| variants.contains(&s)) {
+        if let ParamKind::Enum(variants) | ParamKind::BoolOr(variants) = p.kind {
+            let or_bool = matches!(p.kind, ParamKind::BoolOr(_));
+            let text = value.as_str();
+            if text.is_some_and(|s| variants.contains(&s))
+                || (or_bool && (value.is_boolean() || matches!(text, Some("true" | "false"))))
+            {
                 continue;
             }
             let allowed = variants
@@ -798,7 +803,11 @@ pub fn check_args(tool: &ToolSpec, args: &Value) -> Result<(), String> {
                 .map(|v| format!("\"{v}\""))
                 .collect::<Vec<_>>()
                 .join(", ");
-            return Err(format!("{} must be one of {allowed}; got {value}", p.name));
+            let bools = if or_bool { "true, false, " } else { "" };
+            return Err(format!(
+                "{} must be one of {bools}{allowed}; got {value}",
+                p.name
+            ));
         }
         let strings = |limit: usize| {
             value
@@ -812,13 +821,10 @@ pub fn check_args(tool: &ToolSpec, args: &Value) -> Result<(), String> {
             ParamKind::StrList => strings(usize::MAX),
             ParamKind::StrListMax(max) => strings(max),
             ParamKind::SetTrue | ParamKind::SetFalse => value.is_boolean(),
-            ParamKind::BoolOr(variants) => {
-                value.is_boolean() || value.as_str().is_some_and(|s| variants.contains(&s))
-            }
             ParamKind::BoolOrStr => {
                 value.is_boolean() || value.as_str().is_some_and(|s| !s.trim().is_empty())
             }
-            ParamKind::Enum(_) => unreachable!("enums checked above"),
+            ParamKind::Enum(_) | ParamKind::BoolOr(_) => unreachable!("enums checked above"),
         };
         if !valid {
             return Err(format!(

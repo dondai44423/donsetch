@@ -2007,7 +2007,7 @@
   // logged on touch (the element prototype proxy below), never guessed at.
 
   const VOID_TAGS = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"]);
-  const RAW_TEXT_TAGS = new Set(["script", "style", "xmp", "iframe", "noembed", "noframes", "plaintext"]);
+  const RAW_TEXT_TAGS = new Set(["script", "style", "xmp", "iframe", "noembed", "noframes", "noscript", "plaintext"]);
   const camelToKebab = (name) => String(name).replace(/[A-Z]/g, (c) => "-" + c.toLowerCase());
   const kebabToCamel = (name) => String(name).replace(/-([a-z])/g, (_m, c) => c.toUpperCase());
   const escapeText = (value) => String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");

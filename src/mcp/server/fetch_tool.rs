@@ -866,7 +866,7 @@ pub(super) enum LinkMode {
 pub(super) fn link_mode(args: &Value) -> LinkMode {
     match args.get("links") {
         Some(Value::Bool(true)) => LinkMode::Urls,
-        Some(Value::String(mode)) if mode == "urls" => LinkMode::Urls,
+        Some(Value::String(mode)) if mode == "urls" || mode == "true" => LinkMode::Urls,
         Some(Value::String(mode)) if mode == "handles" => LinkMode::Handles,
         _ => LinkMode::Off,
     }
@@ -5066,6 +5066,21 @@ mod link_mode_tests {
         assert_eq!(link_mode(&json!({"links": "handles"})), LinkMode::Handles);
         assert_eq!(link_mode(&json!({"links": "urls"})), LinkMode::Urls);
         assert_eq!(link_mode(&json!({"links": "nonsense"})), LinkMode::Off);
+    }
+
+    #[test]
+    fn a_quoted_boolean_means_the_boolean_and_a_bad_value_is_told_the_names() {
+        let tool = crate::spec::by_cli_cmd("fetch").unwrap();
+        let read = |links: &str| {
+            let args = json!({"url": "https://e.test/", "links": links});
+            crate::spec::check_args(tool, &args).map(|()| link_mode(&args))
+        };
+        assert_eq!(read("true"), Ok(LinkMode::Urls));
+        assert_eq!(read("false"), Ok(LinkMode::Off));
+        assert_eq!(
+            read("yes"),
+            Err(r#"links must be one of true, false, "urls", "handles"; got "yes""#.into())
+        );
     }
 }
 
