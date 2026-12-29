@@ -1042,8 +1042,16 @@ fn rss_items(body: &str) -> Vec<&str> {
         let open = format!("<{tag}");
         let close = format!("</{tag}>");
         let mut from = 0;
-        while let Some(start) = body[from..].find(&open) {
-            let start = from + start;
+        while let Some(rel) = body[from..].find(&open) {
+            let start = from + rel;
+            let after_open = start + open.len();
+            if !matches!(
+                body.as_bytes().get(after_open),
+                Some(b'>' | b' ' | b'\t' | b'\r' | b'\n')
+            ) {
+                from = after_open;
+                continue;
+            }
             let Some(end) = body[start..].find(&close) else {
                 break;
             };
@@ -1060,25 +1068,34 @@ fn rss_items(body: &str) -> Vec<&str> {
 fn tag_text(item: &str, names: &[&str]) -> Option<String> {
     for name in names {
         let open = format!("<{name}");
-        let Some(pos) = item.find(&open) else {
-            continue;
-        };
-        let after = &item[pos + open.len()..];
-        // `<title>` or `<title lang="en">`; anything else is a different tag
-        // whose name merely starts the same way.
-        let body = match after.find('>') {
-            Some(gt) if !after[..gt].starts_with(|c: char| c.is_alphanumeric()) => &after[gt + 1..],
-            Some(gt) if after[..gt].trim().is_empty() => &after[gt + 1..],
-            Some(gt) if after[..gt].starts_with(' ') || after[..gt].contains('=') => {
-                &after[gt + 1..]
-            }
-            _ => continue,
-        };
         let close = format!("</{name}>");
-        let Some(end) = body.find(&close) else {
-            continue;
-        };
-        return Some(decode_xml(&body[..end]));
+        let mut cursor = 0usize;
+        while let Some(rel) = item[cursor..].find(&open) {
+            let pos = cursor + rel;
+            let after_name = pos + open.len();
+            // `<title>` or `<title lang="en">`; reject `<title2 lang="en">` and
+            // `<content:encoded>` and keep scanning for a real match.
+            if !matches!(
+                item.as_bytes().get(after_name),
+                Some(b'>' | b' ' | b'\t' | b'\r' | b'\n')
+            ) {
+                cursor = after_name;
+                continue;
+            }
+            let after = &item[after_name..];
+            let Some(gt) = after.find('>') else {
+                break;
+            };
+            if after[..gt].trim_end().ends_with('/') {
+                cursor = after_name + gt + 1;
+                continue;
+            }
+            let body = &after[gt + 1..];
+            let Some(end) = body.find(&close) else {
+                break;
+            };
+            return Some(decode_xml(&body[..end]));
+        }
     }
     None
 }
@@ -1104,7 +1121,7 @@ pub(crate) fn decode_xml(raw: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let tail = &rest[amp..];
-        let Some(semi) = tail.find(';').filter(|s| *s <= 10) else {
+        let Some(semi) = tail.as_bytes().iter().take(11).position(|&b| b == b';') else {
             out.push('&');
             rest = &tail[1..];
             continue;
@@ -1772,5 +1789,31 @@ mod structured_answer_tests {
             "https://www.bing.com/ck/a?p=1&u=a1aHR0cHM6Ly9leGFtcGxlLm9yZy9maXJzdA&ntb=1";
         assert_eq!(decode_bing(second_param), "https://example.org/first");
         assert_eq!(decode_bing("https://www.bing.com/ck/a?u=not-a1"), "");
+    }
+
+    #[test]
+    fn rss_tag_scanner_skips_lookalike_tags_and_decode_xml_is_linear() {
+        let xml = r#"<items><item><title2 lang="en">Wrong</title2><title>Right &amp; Clean</title><content:encoded>Noise</content:encoded><content>Real body</content></item></items>"#;
+        let items = rss_items(xml);
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            tag_text(items[0], &["title"]).as_deref(),
+            Some("Right & Clean")
+        );
+        assert_eq!(
+            tag_text(items[0], &["content"]).as_deref(),
+            Some("Real body")
+        );
+
+        // Linear-time entity decode even on unescaped ampersand floods.
+        let flood = "&".repeat(200_000);
+        let started = std::time::Instant::now();
+        let decoded = decode_xml(&flood);
+        assert_eq!(decoded.len(), flood.len());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "decode_xml took {:?}",
+            started.elapsed()
+        );
     }
 }

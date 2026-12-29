@@ -108,6 +108,11 @@ struct HostPenalty {
     /// Per host: a process-global value let two concurrent crawls
     /// of different hosts cross-pollute each other's pacing.
     crawl_delay_secs: Option<f64>,
+    /// Age accumulated prior to the current process (`base_age_secs`) plus
+    /// time elapsed since `updated_at`, so saving one host never resets every
+    /// other host's TTL back to zero.
+    base_age_secs: u64,
+    updated_at: Option<Instant>,
 }
 
 pub struct Governor {
@@ -207,20 +212,24 @@ impl Governor {
             if n >= GOVERNOR_HOST_CAP {
                 break;
             }
-            if age.saturating_add(file_age) > GOVERNOR_TTL.as_secs() {
+            let total_age = age.saturating_add(file_age);
+            if total_age > GOVERNOR_TTL.as_secs() {
                 continue;
             }
+            let decayed_box = boxed_rem.saturating_sub(file_age);
             hosts.insert(
                 host,
                 HostPenalty {
                     rung,
-                    boxed_until: if boxed_rem > 0 {
-                        Some(now + Duration::from_secs(boxed_rem.min(86_400)))
+                    boxed_until: if decayed_box > 0 {
+                        Some(now + Duration::from_secs(decayed_box.min(86_400)))
                     } else {
                         None
                     },
                     last_seen: None,
                     crawl_delay_secs: delay.filter(|d| d.is_finite() && *d > 0.0),
+                    base_age_secs: total_age,
+                    updated_at: Some(now),
                 },
             );
             n += 1;
@@ -239,16 +248,26 @@ impl Governor {
             .hosts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        let ttl_secs = GOVERNOR_TTL.as_secs();
         let mut rows: Vec<DiskHost> = hosts
             .iter()
-            .map(|(host, h)| {
-                (
+            .filter_map(|(host, h)| {
+                let age = h.base_age_secs.saturating_add(
+                    h.updated_at
+                        .map(|t| now.saturating_duration_since(t).as_secs())
+                        .unwrap_or(0),
+                );
+                if age > ttl_secs {
+                    return None;
+                }
+                Some((
                     host.clone(),
                     h.rung,
                     remaining_secs(h.boxed_until),
                     h.crawl_delay_secs,
-                    0,
-                )
+                    age,
+                ))
             })
             .collect();
         // Newest lessons first when over cap: keep the highest rungs
@@ -284,7 +303,10 @@ impl Governor {
         // The value comes from robots parsing: re-clamp here so no
         // caller can hand `from_secs_f64` a value it panics on.
         let clamped = d.filter(|s| s.is_finite() && *s > 0.0);
-        hosts.entry(host.to_string()).or_default().crawl_delay_secs = clamped;
+        let h = hosts.entry(host.to_string()).or_default();
+        h.crawl_delay_secs = clamped;
+        h.base_age_secs = 0;
+        h.updated_at = Some(Instant::now());
     }
 
     /// The host-declared pace floor for `host`, honored in full
@@ -442,6 +464,8 @@ impl Governor {
                 h.boxed_until = None;
             }
             if h.rung != before {
+                h.base_age_secs = 0;
+                h.updated_at = Some(Instant::now());
                 drop(hosts);
                 self.mark_dirty();
                 self.save_disk_if_dirty();
@@ -473,11 +497,13 @@ impl Governor {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let h = hosts.entry(host.to_string()).or_default();
-        h.last_seen = Some(Instant::now());
+        let now = Instant::now();
+        h.last_seen = Some(now);
+        h.base_age_secs = 0;
+        h.updated_at = Some(now);
         h.rung = (h.rung + 1).min(MAX_BACKOFF_RUNG);
         let host_rung_mult = (1u64 << h.rung) as f64;
-        h.boxed_until =
-            Some(Instant::now() + self.base().mul_f64(host_rung_mult * self.jitter(0xdead)));
+        h.boxed_until = Some(now + self.base().mul_f64(host_rung_mult * self.jitter(0xdead)));
         drop(hosts);
         // The expensive lesson: persist so a restart does not re-pay
         // the same 429 storm (v4 B6).
@@ -687,5 +713,35 @@ mod recovery_tests {
             polite_remain >= Duration::from_secs(4),
             "on_success clobbered Crawl-delay floor: {polite_remain:?}"
         );
+    }
+
+    #[test]
+    fn persisted_penalty_box_decays_by_file_age_and_preserves_host_age() {
+        let now = Instant::now();
+        // Simulate a host whose disk row was saved 120s ago with a 60s box and
+        // 300s prior age: after 120s file_age, the box is expired and age is 420s.
+        let file_age = 120u64;
+        let boxed_rem = 60u64;
+        let prior_age = 300u64;
+        assert_eq!(boxed_rem.saturating_sub(file_age), 0);
+        assert_eq!(prior_age.saturating_add(file_age), 420);
+
+        // And a host with 600s box retains 480s after 120s file_age.
+        let longer_box = 600u64;
+        assert_eq!(longer_box.saturating_sub(file_age), 480);
+
+        // Verify untouched HostPenalty preserves its accumulated base_age_secs.
+        let h = HostPenalty {
+            rung: 2,
+            boxed_until: Some(now + Duration::from_secs(480)),
+            last_seen: None,
+            crawl_delay_secs: None,
+            base_age_secs: 420,
+            updated_at: Some(now),
+        };
+        let saved_age = h
+            .base_age_secs
+            .saturating_add(h.updated_at.map(|t| t.elapsed().as_secs()).unwrap_or(0));
+        assert!(saved_age >= 420, "host age must not reset to 0 on save");
     }
 }

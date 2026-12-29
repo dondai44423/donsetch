@@ -686,7 +686,7 @@ pub fn relative_window(query: &str) -> Option<Window> {
     let words: Vec<&str> = owned.iter().map(String::as_str).collect();
     let text = format!(" {} ", words.join(" "));
     for (i, w) in words.iter().enumerate() {
-        if !matches!(*w, "past" | "last" | "next") {
+        if !matches!(*w, "past" | "last") {
             continue;
         }
         let Some(n) = words.get(i + 1).and_then(|s| s.parse::<i64>().ok()) else {
@@ -696,14 +696,16 @@ pub fn relative_window(query: &str) -> Option<Window> {
             continue;
         };
         let days = match *unit {
-            "hour" | "hours" => (n + 23) / 24,
-            "day" | "days" => n,
-            "week" | "weeks" => n * 7,
-            "month" | "months" => n * 31,
-            "year" | "years" => n * 365,
-            _ => continue,
+            "hour" | "hours" => n.checked_add(23).map(|v| v / 24),
+            "day" | "days" => Some(n),
+            "week" | "weeks" => n.checked_mul(7),
+            "month" | "months" => n.checked_mul(31),
+            "year" | "years" => n.checked_mul(365),
+            _ => None,
         };
-        if (1..=3650).contains(&days) {
+        if let Some(days) = days
+            && (1..=3650).contains(&days)
+        {
             return Some(window_days(days));
         }
     }
@@ -1269,6 +1271,12 @@ mod tests {
         assert_eq!(relative_window("todayville bakery"), None);
         assert_eq!(relative_window("lewis 2020 rag paper"), None);
         assert!(window_for("lewis 2020 rag paper").is_some());
+        // Forward-looking "next N" is NOT a past news window, and huge numbers must not overflow.
+        assert_eq!(relative_window("weather next 3 days"), None);
+        assert_eq!(relative_window("events next 2 weeks"), None);
+        assert_eq!(relative_window("past 99999999999999999 years"), None);
+        assert_eq!(relative_window("last 9223372036854775807 hours"), None);
+        assert_eq!(relative_window("past 3 days"), Some(window_days(3)));
     }
 
     #[test]

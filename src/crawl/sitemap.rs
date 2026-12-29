@@ -306,7 +306,7 @@ pub fn parse_sitemap(xml: &str, out: &mut Vec<SitemapEntry>, cap: usize) {
                     .ok()
                     .filter(|f| f.is_finite() && *f >= 0.0 && *f <= 1.0)
             });
-            let is_index = close == "</sitemap>";
+            let is_index = close == "</sitemap>" || close.ends_with(":sitemap>");
             out.push(SitemapEntry {
                 loc,
                 lastmod,
@@ -368,26 +368,47 @@ fn find_from(b: &[u8], needle: &[u8], from: usize) -> Option<usize> {
         .map(|p| p + from)
 }
 
-/// Extract the text of the first `<tag>` in `block`, trimming.
+/// Extract the text of the first `<tag>` (or XML-namespaced `<ns:tag>`) in `block`, trimming.
 fn extract_tag(block: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}");
-    let close = format!("</{tag}>");
+    let b = block.as_bytes();
+    let tag_bytes = tag.as_bytes();
     let mut cursor = 0usize;
-    while let Some(rel) = block[cursor..].find(&open) {
-        let s = cursor + rel;
-        let after_name = s + open.len();
-        let boundary = block.as_bytes().get(after_name).copied();
-        if !matches!(boundary, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n')) {
-            cursor = after_name;
+    while let Some(lt) = find_from(b, b"<", cursor) {
+        let name_start = lt + 1;
+        if name_start >= b.len() {
+            return None;
+        }
+        let name_end = b[name_start..]
+            .iter()
+            .position(|&c| !(c.is_ascii_alphanumeric() || c == b':' || c == b'_' || c == b'-'))
+            .map(|p| p + name_start)?;
+        let raw_name = &b[name_start..name_end];
+        let gt_pos = find_from(b, b">", name_end)?;
+        let after = gt_pos + 1;
+        cursor = after;
+        if raw_name.is_empty() {
             continue;
         }
-        let gt_rel = block[after_name..].find('>')?;
-        let attrs = &block[after_name..after_name + gt_rel];
-        let after = after_name + gt_rel + 1;
-        if attrs.trim_end().ends_with('/') {
-            cursor = after;
+        let boundary = b.get(name_end).copied();
+        if !matches!(boundary, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/')) {
             continue;
         }
+        let self_closing = b[name_end..gt_pos]
+            .iter()
+            .rev()
+            .find(|&&c| !c.is_ascii_whitespace())
+            == Some(&b'/');
+        if self_closing {
+            continue;
+        }
+        let local = raw_name
+            .iter()
+            .rposition(|&c| c == b':')
+            .map_or(raw_name, |colon| &raw_name[colon + 1..]);
+        if local != tag_bytes {
+            continue;
+        }
+        let close = format!("</{}>", String::from_utf8_lossy(raw_name));
         let e = block[after..].find(&close)? + after;
         let v = xml_text(block[after..e].trim());
         return (!v.is_empty()).then_some(v);
@@ -1598,5 +1619,38 @@ mod tests {
         assert_eq!(xml_text("&amp;&amp;"), "&&");
         assert_eq!(xml_text("<![CDATA[ x&y ]]>"), "x&y");
         assert_eq!(xml_text("&#1114112;"), "&#1114112;"); // beyond char range
+    }
+
+    #[test]
+    fn namespaced_sitemap_and_index_entries_parse_correctly() {
+        let index = r#"<sm:sitemapindex xmlns:sm="http://www.sitemaps.org/schemas/sitemap/0.9">
+            <sm:sitemap>
+                <sm:loc>https://ex.com/sitemaps/blog.xml</sm:loc>
+                <sm:lastmod>2026-12-01</sm:lastmod>
+            </sm:sitemap>
+        </sm:sitemapindex>"#;
+        let mut out = Vec::new();
+        parse_sitemap(index, &mut out, 100);
+        assert_eq!(out.len(), 1);
+        assert!(
+            out[0].is_index,
+            "namespaced sm:sitemap must be marked is_index"
+        );
+        assert_eq!(out[0].loc, "https://ex.com/sitemaps/blog.xml");
+        assert_eq!(out[0].lastmod.as_deref(), Some("2026-12-01"));
+
+        let urlset = r#"<sm:urlset xmlns:sm="http://www.sitemaps.org/schemas/sitemap/0.9">
+            <sm:url>
+                <sm:location>https://ex.com/wrong</sm:location>
+                <sm:loc>https://ex.com/docs/intro</sm:loc>
+                <sm:priority>0.8</sm:priority>
+            </sm:url>
+        </sm:urlset>"#;
+        let mut urls = Vec::new();
+        parse_sitemap(urlset, &mut urls, 100);
+        assert_eq!(urls.len(), 1);
+        assert!(!urls[0].is_index);
+        assert_eq!(urls[0].loc, "https://ex.com/docs/intro");
+        assert_eq!(urls[0].priority, Some(0.8));
     }
 }

@@ -832,18 +832,28 @@ pub async fn execute_with_seed(
     }
 
     let mut prefetched: HashMap<String, FetchedPage> = HashMap::new();
-    let mut proven_hosts: HashSet<String> = job.pages.iter().map(|p| host_of(&p.url)).collect();
+    let mut proven_hosts: HashSet<String> = job
+        .pages
+        .iter()
+        .map(|p| host_of(&p.url))
+        .filter(|h| !job.escalated_hosts.iter().any(|e| e == h))
+        .collect();
     if let Some(seed_page) = prefetched_seed
         && matches!(seed_page.verdict, Verdict::ContentOk)
         && (200..300).contains(&seed_page.status)
     {
-        let h = host_of(&seed_page.url);
-        if !h.is_empty() {
-            proven_hosts.insert(h);
-        }
-        let sh = host_of(&job.seed);
-        if !sh.is_empty() {
-            proven_hosts.insert(sh);
+        // A seed that only succeeded via Tier-2 browser escalation never proved
+        // direct HTTP is clean: keep the host on the serial path so page 2+
+        // doesn't burst concurrent direct requests into the bot wall.
+        if !seed_page.lane.starts_with("browser:") {
+            let h = host_of(&seed_page.url);
+            if !h.is_empty() {
+                proven_hosts.insert(h);
+            }
+            let sh = host_of(&job.seed);
+            if !sh.is_empty() {
+                proven_hosts.insert(sh);
+            }
         }
         let key = norm_url_key(&seed_page.url);
         prefetched.insert(key, seed_page);
@@ -915,6 +925,7 @@ pub async fn execute_with_seed(
         // wall stops in 1 request and backoff is honored exactly.
         let parallel_ok = opts.concurrency > 1
             && proven_hosts.contains(&first_host)
+            && !job.escalated_hosts.iter().any(|h| h == &first_host)
             && governor.can_parallelize(&first_host);
         let want = if parallel_ok {
             opts.concurrency

@@ -120,17 +120,38 @@ impl RequestAllowance {
         )
     }
     pub fn take(&self, source: &str) -> bool {
+        self.take_n(source, 1)
+    }
+    /// Atomically take `count` credits (preferring this source's initial
+    /// reservation before drawing from the shared pool). Returns `false`
+    /// without mutating counters if fewer than `count` credits remain.
+    pub fn take_n(&self, source: &str, count: usize) -> bool {
+        if count == 0 {
+            return true;
+        }
         let mut initial = self
             .initial
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(credit) = initial.get_mut(super::egress::health_key(source))
-            && *credit > 0
-        {
-            *credit -= 1;
-            return true;
+        let key = super::egress::health_key(source);
+        let have_initial = initial.get(key).copied().unwrap_or(0);
+        let from_initial = have_initial.min(count);
+        let from_shared = count - from_initial;
+        if from_shared > 0 && !self.reserve(from_shared) {
+            return false;
         }
-        self.reserve(1)
+        if from_initial > 0
+            && let Some(credit) = initial.get_mut(key)
+        {
+            *credit -= from_initial;
+        }
+        true
+    }
+    pub fn refund(&self, count: usize) {
+        if count > 0 {
+            self.remaining
+                .fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+        }
     }
     pub fn release(&self, source: &str) {
         let mut initial = self

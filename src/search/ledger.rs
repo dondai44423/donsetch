@@ -89,8 +89,10 @@ pub struct Lane {
     #[serde(default)]
     tokens: f64,
     /// Tokens reserved by a caller that has not recorded its request yet. A
-    /// concurrent variant must not spend the same token twice.
-    #[serde(default)]
+    /// concurrent variant must not spend the same token twice. Process-local
+    /// only: never persisted to disk, or an aborted/cancelled reservation would
+    /// bypass rate-limiting across future runs.
+    #[serde(skip)]
     reserved: u32,
     #[serde(default)]
     refilled: u64,
@@ -266,6 +268,29 @@ impl Ledger {
             self.dirty = true;
         }
         state
+    }
+
+    /// Return a reserved token when the planned request never went out
+    /// (budget-capped, deferred in wave 2, served from cache, or pre-dial error).
+    pub fn release(&mut self, key: &str) {
+        let (_, burst) = policy(source_of(key));
+        if let Some(lane) = self.lanes.get_mut(key)
+            && lane.reserved > 0
+        {
+            lane.reserved -= 1;
+            lane.tokens = (lane.tokens + 1.0).min(burst);
+            self.dirty = true;
+        }
+    }
+
+    /// Clear a reservation for a request that WAS sent on the wire (so its
+    /// token stays spent) but ended without a recorded verdict (e.g. cut late).
+    pub fn consume_reservation(&mut self, key: &str) {
+        if let Some(lane) = self.lanes.get_mut(key)
+            && lane.reserved > 0
+        {
+            lane.reserved -= 1;
+        }
     }
 
     /// A known origin's rest, without creating a pacing bucket for every URL.
@@ -946,6 +971,23 @@ mod tests {
         assert!(
             (1.0..=2.0).contains(&merge_lane("bing|serp", &current, &old).tokens),
             "a stale depleted balance must be refilled before merging"
+        );
+
+        // Regression: release() restores tokens for unexecuted lanes, and
+        // `reserved` is process-local (never persisted across reloads).
+        let gdelt = key("gdelt", "news");
+        let mut l = Ledger::load();
+        assert_eq!(l.reserve(&gdelt), State::Ready);
+        assert!(matches!(l.ready(&gdelt), State::Paced(_)));
+        l.release(&gdelt);
+        assert_eq!(l.ready(&gdelt), State::Ready);
+        assert_eq!(l.reserve(&gdelt), State::Ready);
+        l.save_if_dirty();
+        let reloaded = Ledger::load();
+        assert_eq!(
+            reloaded.lane(&gdelt).unwrap().reserved,
+            0,
+            "reserved must never persist across restarts"
         );
         unsafe { std::env::remove_var("DONSETCH_CACHE_DIR") };
     }

@@ -85,11 +85,12 @@ fn session_key(proxy: Option<&crate::egress::proxy::Proxy>) -> String {
 impl Client {
     pub(super) fn request_cost(&self, proxy: Option<&crate::egress::proxy::Proxy>) -> usize {
         let Ok(proxy) = request_proxy(proxy) else {
-            return 2;
+            return 3;
         };
         match self.get(&session_key(proxy.as_ref())) {
             Some(session) if session.fresh(now().saturating_add(10)) => 1,
-            _ => 2,
+            // Cold session: initialize + notifications/initialized + tools/call.
+            _ => 3,
         }
     }
 
@@ -341,7 +342,9 @@ async fn post_json(
 async fn initialize_session(
     client: &HttpClient,
     endpoint: &str,
+    sent: &mut usize,
 ) -> Result<CachedSession, WireError> {
+    *sent += 1;
     let resp = post_json(
         client,
         endpoint,
@@ -377,6 +380,7 @@ async fn initialize_session(
         .ok_or_else(|| WireError::Other("invalid-response: unsupported MCP version".into()))?
         .to_string();
     let sid_opt = (!session_id.is_empty()).then_some(session_id.as_str());
+    *sent += 1;
     let ack = post_json(
         client,
         endpoint,
@@ -715,29 +719,31 @@ pub(super) async fn task(
         let mut used_cached = false;
         let mut session = match context.parallel_mcp.get(&key) {
             Some(cached) => {
+                if !context.requests.take_n(SOURCE, 1) {
+                    return Err("budget-skipped".into());
+                }
                 used_cached = true;
                 cached
             }
             None => {
-                if !context.requests.take(SOURCE) {
+                // Cold session needs 3 physical POSTs: initialize + initialized ack + search.
+                if !context.requests.take_n(SOURCE, 3) {
                     return Err("budget-skipped".into());
                 }
-                requests += 1;
-                let fresh = match initialize_session(&http, &endpoint).await {
+                let mut init_sent = 0usize;
+                let fresh = match initialize_session(&http, &endpoint, &mut init_sent).await {
                     Ok(s) => s,
                     Err(err) => {
-                        context.requests.release(SOURCE);
+                        context.requests.refund(3usize.saturating_sub(init_sent));
                         return Err(err.into_status());
                     }
                 };
+                requests += init_sent;
                 context.parallel_mcp.put(&key, Some(fresh.clone()));
                 fresh
             }
         };
 
-        if !context.requests.take(SOURCE) {
-            return Err("budget-skipped".into());
-        }
         requests += 1;
 
         let payload =
@@ -745,13 +751,19 @@ pub(super) async fn task(
                 Ok(payload) => payload,
                 Err(WireError::SessionExpired) if used_cached => {
                     context.parallel_mcp.put(&key, None);
-                    if !context.requests.take(SOURCE) {
+                    // Re-init (2 POSTs) + retry search (1 POST) = 3 additional requests.
+                    if !context.requests.take_n(SOURCE, 3) {
                         return Err("budget-skipped".into());
                     }
-                    requests += 1;
-                    session = initialize_session(&http, &endpoint)
-                        .await
-                        .map_err(WireError::into_status)?;
+                    let mut retry_sent = 0usize;
+                    session = match initialize_session(&http, &endpoint, &mut retry_sent).await {
+                        Ok(s) => s,
+                        Err(err) => {
+                            context.requests.refund(3usize.saturating_sub(retry_sent));
+                            return Err(err.into_status());
+                        }
+                    };
+                    requests += retry_sent + 1;
                     context.parallel_mcp.put(&key, Some(session.clone()));
                     call_web_search(&http, &endpoint, &session, &objective, &search_query)
                         .await
@@ -998,8 +1010,8 @@ mod tests {
 
         TEST_ENDPOINT
             .scope(endpoint, async {
-                // 1st search: cold init (2 requests).
-                assert_eq!(mcp.request_cost(None), 2);
+                // 1st search: cold init (3 physical POSTs: initialize + ack + search).
+                assert_eq!(mcp.request_cost(None), 3);
                 let (name, res1) = task(
                     "tokio select macro".into(),
                     "direct".into(),
@@ -1013,7 +1025,7 @@ mod tests {
                 assert_eq!(ans1.hits.len(), 1);
                 assert_eq!(ans1.hits[0].title, "select in tokio - Rust");
                 assert_eq!(ans1.hits[0].published.as_deref(), Some("2026-11-12"));
-                assert_eq!(ans1.requests, 2);
+                assert_eq!(ans1.requests, 3);
 
                 // 2nd search: warm session reuse (1 request, no re-init).
                 assert_eq!(mcp.request_cost(None), 1);
@@ -1029,7 +1041,7 @@ mod tests {
                 assert_eq!(ans2.requests, 1);
                 assert_eq!(init_count.load(std::sync::atomic::Ordering::SeqCst), 1);
 
-                // 3rd search: expired session (404) triggers transparent re-init.
+                // 3rd search: expired session (404) triggers transparent re-init (4 physical POSTs).
                 let (_, res3) = task(
                     "tokio select macro".into(),
                     "direct".into(),
@@ -1040,6 +1052,7 @@ mod tests {
                 .await;
                 let ans3 = res3.expect("expired session transparently re-inits");
                 assert_eq!(ans3.hits.len(), 1);
+                assert_eq!(ans3.requests, 4);
                 assert_eq!(init_count.load(std::sync::atomic::Ordering::SeqCst), 2);
             })
             .await;

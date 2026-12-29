@@ -197,10 +197,12 @@ pub fn observe(
     };
     for line in report {
         let name = &line.id;
-        // A source the plan did not ask, that the ledger rested, or that the
-        // scheduler cut as late said nothing about this canary: it is neither
-        // asked nor convicted.
-        if rank::is_vertical(name) || matches!(line.state, "not asked" | "rested" | "late") {
+        // A source the plan did not ask, that the ledger rested or paced, or
+        // that the scheduler cut as late said nothing about this canary: it is
+        // neither asked nor convicted.
+        if rank::is_vertical(name)
+            || matches!(line.state, "not asked" | "rested" | "paced" | "late")
+        {
             continue;
         }
         let t = tallies.entry(name.clone()).or_default();
@@ -621,5 +623,22 @@ mod tests {
         assert_eq!(span(Duration::from_secs(600)), "10m");
         assert_eq!(span(Duration::from_secs(7200)), "2h");
         assert_eq!(span(Duration::from_secs(3 * 86_400)), "3d");
+    }
+
+    #[test]
+    fn paced_engines_are_not_convicted_as_failing() {
+        let canary = &CANARIES[0];
+        let mut tallies = BTreeMap::new();
+        let report = vec![st("ddg", 0, "paced:20"), st("bing", 1, "ok")];
+        let raw = vec![(
+            "bing".to_string(),
+            vec![hit("https://arxiv.org/abs/1706.03762")],
+        )];
+        observe(canary, &report, &raw, &mut tallies);
+        assert!(
+            !tallies.contains_key("ddg"),
+            "locally paced engine must not be tallied as asked or failing"
+        );
+        assert_eq!(judge("ddg", &Tally::default()), Verdict::Unjudged);
     }
 }

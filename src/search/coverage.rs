@@ -358,15 +358,27 @@ fn is_dictionary_host(url: &str) -> bool {
         })
 }
 
+fn contains_word_cue(query_lower: &str, cue: &str) -> bool {
+    if cue.contains(' ') {
+        return query_lower.contains(cue);
+    }
+    query_lower
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|tok| tok == cue)
+}
+
 fn asks_for_definition(query_lower: &str) -> bool {
     [
         "define",
         "definition",
+        "definitions",
         "meaning",
         "translate",
         "translation",
         "synonym",
+        "synonyms",
         "antonym",
+        "antonyms",
         "dictionary",
         "übersetzung",
         "bedeutung",
@@ -374,13 +386,15 @@ fn asks_for_definition(query_lower: &str) -> bool {
         "pronunciation",
     ]
     .iter()
-    .any(|w| query_lower.contains(w))
+    .any(|w| contains_word_cue(query_lower, w))
 }
 
 fn asks_for_download(query_lower: &str) -> bool {
     [
         "download",
+        "downloads",
         "install",
+        "installation",
         "setup",
         "installer",
         "binary",
@@ -391,7 +405,7 @@ fn asks_for_download(query_lower: &str) -> bool {
         "get started",
     ]
     .iter()
-    .any(|w| query_lower.contains(w))
+    .any(|w| contains_word_cue(query_lower, w))
 }
 
 fn is_generic_download_path(url: &str) -> bool {
@@ -1409,5 +1423,11 @@ mod tests {
         )];
         penalize("translate current to german", &mut def);
         assert_eq!(def[0].score, 1.0);
+
+        // Regression: "undefined" must not trigger "define" and bypass dictionary penalty.
+        assert!(!asks_for_definition(
+            "javascript typeerror cannot read properties of undefined"
+        ));
+        assert!(asks_for_definition("define idempotent"));
     }
 }

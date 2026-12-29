@@ -114,9 +114,10 @@ fn unescape(text: &str) -> String {
     while let Some(i) = rest.find('&') {
         out.push_str(&rest[..i]);
         rest = &rest[i..];
-        let Some(end) = rest.find(';') else {
-            out.push_str(rest);
-            return out;
+        let Some(end) = rest.as_bytes().iter().take(11).position(|&b| b == b';') else {
+            out.push('&');
+            rest = &rest[1..];
+            continue;
         };
         let entity = &rest[1..end];
         let replacement = match entity {
@@ -126,7 +127,7 @@ fn unescape(text: &str) -> String {
             "quot" => Some('"'),
             "apos" | "#39" => Some('\''),
             other => other.strip_prefix('#').and_then(|n| {
-                let n = n.strip_prefix('x').map_or_else(
+                let n = n.strip_prefix(['x', 'X']).map_or_else(
                     || n.parse::<u32>().ok(),
                     |hex| u32::from_str_radix(hex, 16).ok(),
                 );
@@ -980,5 +981,16 @@ mod tests {
         assert_eq!(items[0].title, "Attributed Title");
         assert_eq!(items[0].url, "https://example.com/post");
         assert_eq!(items[0].summary, "Summary body");
+
+        // Linear-time entity unescape on ampersand floods ending in `;`.
+        let flood = format!("{};", "&".repeat(150_000));
+        let started = std::time::Instant::now();
+        let out = unescape(&flood);
+        assert_eq!(out, flood);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "unescape took {:?}",
+            started.elapsed()
+        );
     }
 }

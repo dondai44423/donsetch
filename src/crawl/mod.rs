@@ -557,13 +557,27 @@ impl Crawler {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        let parsed_seed = url::Url::parse(seed).ok();
+        let mut include = opts.include_paths.clone();
+        if include.is_empty()
+            && let Some(u) = parsed_seed.as_ref()
+            && let Some(scope) = frontier::auto_scope_for_seed(seed, u)
+        {
+            include = vec![scope];
+        }
+        let exclude = frontier::effective_excludes(&opts.exclude_paths);
         // A warm dossier answers an unchanged diff without touching the
-        // network. `--refresh` is the explicit revalidation path; the
-        // contract TTL is the cheap default.
+        // network ONLY when scope, filters, and every planned URL match the
+        // stored dossier. `--refresh` is the explicit revalidation path.
         if !opts.force_fresh_map
             && let Some(prev) = previous.as_ref()
             && prev.seed == seed
             && prev.focus.as_deref() == opts.focus.as_deref()
+            && prev.include == include
+            && prev.exclude == exclude
+            && prev.same_host == opts.same_host
+            && prev.respect_robots == opts.respect_robots
+            && prev.map_cap == opts.map_cap
             && !prev.pages.is_empty()
             && prev
                 .summary
@@ -595,52 +609,55 @@ impl Crawler {
                 urls: &inventory,
                 explain: false,
             });
-            let unchanged = plan.pages.len();
-            let delta = DeltaSummary {
-                new: 0,
-                changed: 0,
-                unchanged,
-                removed: Vec::new(),
-                inventory_changed: false,
-                pages_fetched: 0,
-            };
-            let mut summary = prev.summary.clone();
-            summary.cached = true;
-            summary.requests = 0;
-            let source = match prev.summary.source.as_str() {
-                "pagelist" => "pagelist",
-                "sitemap" => "sitemap",
-                "llms" => "llms",
-                _ => "seed-links",
-            };
-            return Ok(CrawlResult {
-                inventory: InventoryStatus {
-                    complete: summary.complete,
-                    source,
-                    limit: opts.map_cap,
-                },
-                seed: summary.seed.clone(),
-                pages: Vec::new(),
-                queued: Vec::new(),
-                depth_cut: Vec::new(),
-                filtered_out: summary.filtered.total(),
-                skipped: Vec::new(),
-                stop: StopReason::FrontierEmpty,
-                elapsed: std::time::Duration::from_millis(1),
-                map: prev.map.clone(),
-                crawl_delay: None,
-                resume: None,
-                denied: DeniedLog::default(),
-                seed_failure: None,
-                model: Some(summary),
-                plan: Some(plan),
-                run: None,
-                inventory_urls: prev.inventory.clone(),
-                delta: Some(delta),
-                seed_escalated_hosts: Vec::new(),
-                seed_tier2_renders: 0,
-                prefetched_seed: None,
-            });
+            if !plan.pages.is_empty() && plan.pages.iter().all(|r| prev.pages.contains_key(&r.url))
+            {
+                let unchanged = plan.pages.len();
+                let delta = DeltaSummary {
+                    new: 0,
+                    changed: 0,
+                    unchanged,
+                    removed: Vec::new(),
+                    inventory_changed: false,
+                    pages_fetched: 0,
+                };
+                let mut summary = prev.summary.clone();
+                summary.cached = true;
+                summary.requests = 0;
+                let source = match prev.summary.source.as_str() {
+                    "pagelist" => "pagelist",
+                    "sitemap" => "sitemap",
+                    "llms" => "llms",
+                    _ => "seed-links",
+                };
+                return Ok(CrawlResult {
+                    inventory: InventoryStatus {
+                        complete: summary.complete,
+                        source,
+                        limit: opts.map_cap,
+                    },
+                    seed: summary.seed.clone(),
+                    pages: Vec::new(),
+                    queued: Vec::new(),
+                    depth_cut: Vec::new(),
+                    filtered_out: summary.filtered.total(),
+                    skipped: Vec::new(),
+                    stop: StopReason::FrontierEmpty,
+                    elapsed: std::time::Duration::from_millis(1),
+                    map: prev.map.clone(),
+                    crawl_delay: None,
+                    resume: None,
+                    denied: DeniedLog::default(),
+                    seed_failure: None,
+                    model: Some(summary),
+                    plan: Some(plan),
+                    run: None,
+                    inventory_urls: prev.inventory.clone(),
+                    delta: Some(delta),
+                    seed_escalated_hosts: Vec::new(),
+                    seed_tier2_renders: 0,
+                    prefetched_seed: None,
+                });
+            }
         }
         let plan_opts = CrawlOptions {
             mode: CrawlMode::Plan,
@@ -681,11 +698,20 @@ impl Crawler {
             .as_ref()
             .map(|d| d.pages.clone())
             .unwrap_or_default();
+        // Only skip per-URL fetching on matching inventory hash when the
+        // inventory actually carries trustworthy `<lastmod>` timestamps and
+        // every planned URL was already captured in `old_pages`.
         let contract_same = !old_pages.is_empty()
+            && !plan.pages.is_empty()
+            && plan.pages.iter().all(|r| old_pages.contains_key(&r.url))
             && previous
                 .as_ref()
                 .and_then(|d| d.contract.as_ref())
-                .is_some_and(|c| c.inventory_hash == inventory_hash && c.page_list_stable);
+                .is_some_and(|c| {
+                    c.inventory_hash == inventory_hash
+                        && c.page_list_stable
+                        && c.sitemap_lastmod_trust
+                });
         let mut new = 0usize;
         let mut changed = 0usize;
         let mut unchanged = 0usize;

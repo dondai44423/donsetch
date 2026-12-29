@@ -238,7 +238,7 @@ fn unix_poll_key(timeout_ms: u32) -> Option<KeyEvent> {
                     }
                 }
             }
-            Some(parse_ansi_sequence(&seq))
+            parse_ansi_sequence(&seq)
         }
         b'\r' | b'\n' => Some(KeyEvent::Enter),
         b'\t' => Some(KeyEvent::Tab),
@@ -276,22 +276,24 @@ fn unix_poll_key(timeout_ms: u32) -> Option<KeyEvent> {
 }
 
 /// Pure ANSI sequence decoder (tested independently of TTY state).
+/// Returns `None` for unrecognized sequences (mouse reports, focus events,
+/// function keys, etc.) so they are ignored instead of masquerading as Esc.
 #[cfg(any(unix, test))]
-pub(crate) fn parse_ansi_sequence(seq: &[u8]) -> KeyEvent {
+pub(crate) fn parse_ansi_sequence(seq: &[u8]) -> Option<KeyEvent> {
     match seq {
-        b"[A" | b"OA" => KeyEvent::Up,
-        b"[B" | b"OB" => KeyEvent::Down,
-        b"[C" | b"OC" => KeyEvent::Right,
-        b"[D" | b"OD" => KeyEvent::Left,
-        b"[1;2C" | b"[1;5C" => KeyEvent::ShiftRight,
-        b"[1;2D" | b"[1;5D" => KeyEvent::ShiftLeft,
-        b"[Z" => KeyEvent::BackTab,
-        b"[H" | b"OH" | b"[1~" => KeyEvent::Home,
-        b"[F" | b"OF" | b"[4~" => KeyEvent::End,
-        b"[3~" => KeyEvent::Delete,
-        b"[5~" => KeyEvent::PageUp,
-        b"[6~" => KeyEvent::PageDown,
-        _ => KeyEvent::Esc,
+        b"[A" | b"OA" => Some(KeyEvent::Up),
+        b"[B" | b"OB" => Some(KeyEvent::Down),
+        b"[C" | b"OC" => Some(KeyEvent::Right),
+        b"[D" | b"OD" => Some(KeyEvent::Left),
+        b"[1;2C" | b"[1;5C" => Some(KeyEvent::ShiftRight),
+        b"[1;2D" | b"[1;5D" => Some(KeyEvent::ShiftLeft),
+        b"[Z" => Some(KeyEvent::BackTab),
+        b"[H" | b"OH" | b"[1~" => Some(KeyEvent::Home),
+        b"[F" | b"OF" | b"[4~" => Some(KeyEvent::End),
+        b"[3~" => Some(KeyEvent::Delete),
+        b"[5~" => Some(KeyEvent::PageUp),
+        b"[6~" => Some(KeyEvent::PageDown),
+        _ => None,
     }
 }
 
@@ -682,16 +684,21 @@ mod tests {
 
     #[test]
     fn ansi_sequence_decoder_maps_navigation_and_shift_arrows() {
-        assert_eq!(parse_ansi_sequence(b"[A"), KeyEvent::Up);
-        assert_eq!(parse_ansi_sequence(b"[B"), KeyEvent::Down);
-        assert_eq!(parse_ansi_sequence(b"[C"), KeyEvent::Right);
-        assert_eq!(parse_ansi_sequence(b"[D"), KeyEvent::Left);
-        assert_eq!(parse_ansi_sequence(b"[1;2C"), KeyEvent::ShiftRight);
-        assert_eq!(parse_ansi_sequence(b"[1;2D"), KeyEvent::ShiftLeft);
-        assert_eq!(parse_ansi_sequence(b"[Z"), KeyEvent::BackTab);
-        assert_eq!(parse_ansi_sequence(b"[3~"), KeyEvent::Delete);
-        assert_eq!(parse_ansi_sequence(b"[5~"), KeyEvent::PageUp);
-        assert_eq!(parse_ansi_sequence(b"[6~"), KeyEvent::PageDown);
+        assert_eq!(parse_ansi_sequence(b"[A"), Some(KeyEvent::Up));
+        assert_eq!(parse_ansi_sequence(b"[B"), Some(KeyEvent::Down));
+        assert_eq!(parse_ansi_sequence(b"[C"), Some(KeyEvent::Right));
+        assert_eq!(parse_ansi_sequence(b"[D"), Some(KeyEvent::Left));
+        assert_eq!(parse_ansi_sequence(b"[1;2C"), Some(KeyEvent::ShiftRight));
+        assert_eq!(parse_ansi_sequence(b"[1;2D"), Some(KeyEvent::ShiftLeft));
+        assert_eq!(parse_ansi_sequence(b"[Z"), Some(KeyEvent::BackTab));
+        assert_eq!(parse_ansi_sequence(b"[3~"), Some(KeyEvent::Delete));
+        assert_eq!(parse_ansi_sequence(b"[5~"), Some(KeyEvent::PageUp));
+        assert_eq!(parse_ansi_sequence(b"[6~"), Some(KeyEvent::PageDown));
+        // Unrecognized sequences (focus events, F-keys, mouse reports) must be ignored, not Esc.
+        assert_eq!(parse_ansi_sequence(b"[I"), None);
+        assert_eq!(parse_ansi_sequence(b"[O"), None);
+        assert_eq!(parse_ansi_sequence(b"[15~"), None);
+        assert_eq!(parse_ansi_sequence(b"[<64;10;5M"), None);
     }
 
     #[test]

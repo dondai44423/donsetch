@@ -150,9 +150,8 @@ fn parse_blocks(markdown: &str) -> (Vec<String>, Vec<Block>) {
             continue;
         }
         let t = line.trim();
-        let is_heading = t.starts_with('#')
-            && t.chars().take_while(|c| *c == '#').count().clamp(1, 6) > 0
-            && t.chars().nth(t.chars().take_while(|c| *c == '#').count()) == Some(' ');
+        let hashes = t.chars().take_while(|c| *c == '#').count();
+        let is_heading = (1..=6).contains(&hashes) && t.chars().nth(hashes) == Some(' ');
         if is_heading {
             flush(&mut cur, cur_start, &mut blocks);
             let title = t.trim_start_matches('#').trim().to_string();
@@ -1242,5 +1241,11 @@ mod tests {
             "fenced code block must stay intact:\n{}",
             d.pages[0].card
         );
+    }
+
+    #[test]
+    fn seven_hashes_is_not_treated_as_markdown_heading() {
+        let (headings, _) = parse_blocks("## Real Heading\n\n####### Not a heading\n\nBody text.");
+        assert_eq!(headings, vec!["Real Heading"]);
     }
 }

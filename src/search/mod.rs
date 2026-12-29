@@ -911,12 +911,23 @@ impl Searcher {
     /// out (`Some(0)` when the bucket has a token). A lane the ledger is
     /// resting, or one whose pace is longer than this call will pay, is
     /// reported rather than silently dropped.
+    #[cfg(test)]
     fn plan_lane(
         &self,
         source: &str,
         skipped: &mut Vec<(String, EngineResult)>,
     ) -> Option<Duration> {
-        self.plan_lane_route(source, false, skipped)
+        let mut ignored = HashMap::new();
+        self.plan_lane_route(source, false, skipped, &mut ignored)
+    }
+
+    fn plan_lane_tracked(
+        &self,
+        source: &str,
+        skipped: &mut Vec<(String, EngineResult)>,
+        reserved_keys: &mut HashMap<String, String>,
+    ) -> Option<Duration> {
+        self.plan_lane_route(source, false, skipped, reserved_keys)
     }
 
     fn plan_lane_route(
@@ -924,6 +935,7 @@ impl Searcher {
         source: &str,
         via_proxy: bool,
         skipped: &mut Vec<(String, EngineResult)>,
+        reserved_keys: &mut HashMap<String, String>,
     ) -> Option<Duration> {
         let key = ledger::key(lane_source(source), ledger_lane_of(source, via_proxy));
         let state = self
@@ -932,7 +944,10 @@ impl Searcher {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .reserve(&key);
         match state {
-            ledger::State::Ready => Some(Duration::ZERO),
+            ledger::State::Ready => {
+                reserved_keys.insert(source.to_string(), key);
+                Some(Duration::ZERO)
+            }
             ledger::State::Paced(secs) => {
                 let wait = Duration::from_secs(secs);
                 if wait <= PACE_WAIT_MAX {
@@ -955,21 +970,52 @@ impl Searcher {
         }
     }
 
-    /// Tell the ledger what a lane's request amounted to.
-    fn record_lane(&self, source: &str, status: &str) {
-        self.record_lane_route(source, false, status);
+    fn release_ledger_key(&self, key: &str) {
+        self.ledger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .release(key);
     }
 
-    fn record_lane_route(&self, source: &str, via_proxy: bool, status: &str) {
+    fn consume_ledger_reservation(&self, key: &str) {
+        self.ledger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .consume_reservation(key);
+    }
+
+    #[cfg(test)]
+    fn record_lane(&self, source: &str, status: &str) {
+        self.record_lane_route(source, false, status, None);
+    }
+
+    /// Tell the ledger what a lane's request amounted to, releasing any
+    /// mismatched or unused reservation from `reserved_keys`.
+    fn record_lane_route(
+        &self,
+        source: &str,
+        via_proxy: bool,
+        status: &str,
+        reserved_key: Option<String>,
+    ) {
         let Some(outcome) = ledger::classify(status) else {
+            if let Some(key) = reserved_key {
+                self.release_ledger_key(&key);
+            }
             return;
         };
         let retry = ledger::retry_after(status);
         let key = ledger::key(lane_source(source), ledger_lane_of(source, via_proxy));
-        self.ledger
+        let mut ledger = self
+            .ledger
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .record(&key, outcome, retry);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(prev_key) = reserved_key
+            && prev_key != key
+        {
+            ledger.release(&prev_key);
+        }
+        ledger.record(&key, outcome, retry);
     }
 
     /// The shared egress pool (crawl/fetch attach the same Arc).
@@ -1966,6 +2012,7 @@ impl Searcher {
             requests: &engine_allowance,
             facts: Some(&query_facts),
         };
+        let mut reserved_keys: HashMap<String, String> = HashMap::new();
         for (engine, q, eg) in assign_egresses(self.pool.as_ref(), assignments, &mut used_egresses)
         {
             let name = engine_name(&engine).to_string();
@@ -1979,7 +2026,7 @@ impl Searcher {
             let pace = if cached {
                 Some(Duration::ZERO)
             } else {
-                self.plan_lane_route(&name, via_proxy, &mut skipped)
+                self.plan_lane_route(&name, via_proxy, &mut skipped, &mut reserved_keys)
             };
             let Some(pace) = pace else {
                 continue;
@@ -2041,7 +2088,7 @@ impl Searcher {
             {
                 Some(Duration::ZERO)
             } else {
-                self.plan_lane(v, &mut skipped)
+                self.plan_lane_tracked(v, &mut skipped, &mut reserved_keys)
             };
             let Some(pace) = pace else {
                 continue;
@@ -2084,7 +2131,7 @@ impl Searcher {
         // exist produces nothing rather than a 404 dressed as an answer.
         let fast_lookup_budget = (fanout_soft_mark() * 3 / 4).max(Duration::from_millis(900));
         if let Some(item) = resolve::item(&query::QueryFacts::new(query))
-            && let Some(pace) = self.plan_lane("docs", &mut skipped)
+            && let Some(pace) = self.plan_lane_tracked("docs", &mut skipped, &mut reserved_keys)
         {
             futures.push((
                 "docs".to_string(),
@@ -2106,7 +2153,7 @@ impl Searcher {
         // shorter budget than the fan-out's soft mark so its answer lands with
         // the first ones instead of arriving late.
         if let Some(plan) = resolve::plan(query)
-            && let Some(pace) = self.plan_lane("registry", &mut skipped)
+            && let Some(pace) = self.plan_lane_tracked("registry", &mut skipped, &mut reserved_keys)
         {
             futures.push((
                 "registry".to_string(),
@@ -2127,7 +2174,9 @@ impl Searcher {
         // window — but the open web still runs, because the official page an
         // announcement points at is often not in the wire's index.
         if news::wants_news(query, intent) {
-            if let Some(pace) = self.plan_lane("bing-news", &mut skipped) {
+            if let Some(pace) =
+                self.plan_lane_tracked("bing-news", &mut skipped, &mut reserved_keys)
+            {
                 // The wire is a search endpoint, not a publisher's API: it rides
                 // the pool like any engine, so one direct-IP throttle does not
                 // silence every news query.
@@ -2152,7 +2201,7 @@ impl Searcher {
                     ),
                 ));
             }
-            if let Some(pace) = self.plan_lane("feed", &mut skipped) {
+            if let Some(pace) = self.plan_lane_tracked("feed", &mut skipped, &mut reserved_keys) {
                 futures.push((
                     "feed".to_string(),
                     paced(
@@ -2165,7 +2214,7 @@ impl Searcher {
                     ),
                 ));
             }
-            if let Some(pace) = self.plan_lane("gdelt", &mut skipped) {
+            if let Some(pace) = self.plan_lane_tracked("gdelt", &mut skipped, &mut reserved_keys) {
                 futures.push((
                     "gdelt".to_string(),
                     paced(
@@ -2256,6 +2305,9 @@ impl Searcher {
                 }
                 kept.push((name, fut));
             } else {
+                if let Some(reserved_key) = reserved_keys.remove(&name) {
+                    self.release_ledger_key(&reserved_key);
+                }
                 skipped.push((name, Err(("not-asked".into(), "budget".into(), false))));
             }
         }
@@ -2324,8 +2376,11 @@ impl Searcher {
                 Ok(answer) => {
                     let base = engine_health_key(&engine);
                     let via_proxy = answer.engine_lane && answer.egress != "direct";
+                    let reserved_key = reserved_keys.remove(&engine);
                     if answer.cache_age.is_none() {
-                        self.record_lane_route(&engine, via_proxy, "ok");
+                        self.record_lane_route(&engine, via_proxy, "ok", reserved_key);
+                    } else if let Some(key) = reserved_key {
+                        self.release_ledger_key(&key);
                     }
                     if answer.class.credits() && answer.cache_age.is_none() {
                         // A real answer: the only branch that earns the source,
@@ -2374,7 +2429,8 @@ impl Searcher {
                 Err((status, egress_id, was_engine)) => {
                     let base = engine_health_key(&engine);
                     let via_proxy = was_engine && egress_id != "direct";
-                    self.record_lane_route(&engine, via_proxy, &status);
+                    let reserved_key = reserved_keys.remove(&engine);
+                    self.record_lane_route(&engine, via_proxy, &status, reserved_key);
                     // Dead proxies and auth failures are egress/BYOK
                     // problems, not engine failures : don't quarantine
                     // or distrust the engine over them.
@@ -2435,9 +2491,13 @@ impl Searcher {
         // A source that did not answer inside the budget is named as late, not
         // as absent: the difference is whether rephrasing could help.
         for name in late {
-            // A lane that could not answer inside the budget is a slow lane:
-            // the ledger rests it briefly so the next search does not wait on it.
-            self.record_lane(&name, "late");
+            if let Some(key) = reserved_keys.remove(&name) {
+                if engine_allowance.spent(&name) > 0 {
+                    self.consume_ledger_reservation(&key);
+                } else {
+                    self.release_ledger_key(&key);
+                }
+            }
             report.push(EngineReport {
                 cache_age_ms: None,
                 requests: engine_allowance.spent(&name),
@@ -2448,6 +2508,11 @@ impl Searcher {
                 ms: 0,
                 egress: "-".into(),
             });
+        }
+        // Release any remaining reservation (e.g. deferred wave-2 lanes that
+        // never launched and did not produce an outcome entry).
+        for (_, key) in reserved_keys.drain() {
+            self.release_ledger_key(&key);
         }
 
         if per_engine.is_empty() {
