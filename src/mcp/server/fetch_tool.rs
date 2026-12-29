@@ -1370,6 +1370,7 @@ async fn fetch_single_inner(
     let mut yt_available_tracks: Vec<String> = Vec::new();
     let mut yt_extracted: Option<extract::Extracted> = None;
     if !no_adapter
+        && tier2_mode != CallTier2::Force
         && crate::config::cfg().fetch.adapters
         && crate::adapters::youtube::video_id(&parsed_url).is_some()
         && let Ok(yt_proxy) = call.route.proxy_for(&orig_url)
@@ -1446,7 +1447,12 @@ async fn fetch_single_inner(
     // Bind the take() result first: a lock guard in the if-let
     // scrutinee would live across the .await below and make the
     // future !Send.
-    let prewarm_entry = if yt_extracted.is_none() && !is_pdf_url {
+    let prewarm_entry = if yt_extracted.is_none()
+        && !is_pdf_url
+        && !since_last
+        && !explicit_lang
+        && tier2_mode != CallTier2::Force
+    {
         daemon
             .searcher
             .prewarms()
@@ -1474,6 +1480,7 @@ async fn fetch_single_inner(
         && yt_extracted.is_none()
         && !since_last
         && !no_adapter
+        && tier2_mode != CallTier2::Force
         && crate::config::cfg().fetch.adapters
         && crate::adapters::reddit_thread::is_reddit_thread_url(&url)
         && let Some((cached_out, rep)) =
@@ -1489,9 +1496,9 @@ async fn fetch_single_inner(
     }
 
     // A render already answered this URL inside its learned per-host window:
-    // serve it in microseconds and report its age. `since_last`, sub-hops, PDFs,
-    // and proxied reads (which may target a different egress/region) bypass the
-    // direct-only render cache.
+    // serve it in microseconds and report its age. `since_last`, `tier2="force"`,
+    // sub-hops, PDFs, and proxied reads (which may target a different egress/region)
+    // bypass the direct-only render cache.
     let mut rendered_age: Option<u64> = None;
     let direct_route = call.route.proxy_for(&url).ok().flatten().is_none();
     if out.is_none()
@@ -1501,7 +1508,7 @@ async fn fetch_single_inner(
         && !explicit_lang
         && direct_route
         && crate::config::cfg().browser.tier != crate::config::BrowserTier::Off
-        && tier2_mode != CallTier2::Off
+        && tier2_mode == CallTier2::Auto
         && args.get("_noscript_hop").is_none()
     {
         let ceiling = crate::config::cfg().browser.render_ttl_secs;
@@ -2749,6 +2756,8 @@ async fn fetch_single_inner(
             markdown: &document,
             title: ex.title.as_deref(),
             complete: incomplete.is_none() && !ex.thin,
+            is_probe: rendered.status == "probe",
+            offset: view.offset,
         },
         since_last,
     );
@@ -3776,29 +3785,45 @@ fn looks_like_shell_text(markdown: &str) -> bool {
 /// Remove vertical key/value metric tables (a WAF quota blob fused beside a
 /// real page) from a document that is otherwise prose. The table is noise the
 /// page never showed a reader; the prose is what they came for.
+/// Authored documentation tables (e.g. `| Parameter | Default |` or prose
+/// descriptions in column 2) are preserved intact.
 fn strip_metric_tables(markdown: &str) -> String {
     if crate::extract::metric_table(markdown) {
         return markdown.to_string();
     }
     fn flush<'a>(block: &mut Vec<&'a str>, out: &mut Vec<&'a str>) {
-        let metric = block
+        let authored_header = block
             .iter()
-            .filter(|line| line.trim_start().starts_with('|'))
-            .filter(|line| {
-                let cells: Vec<&str> = line
+            .find(|line| line.trim_start().starts_with('|'))
+            .is_some_and(|first| {
+                let cells: Vec<&str> = first
                     .trim()
                     .trim_matches('|')
                     .split('|')
                     .map(str::trim)
                     .collect();
                 cells.len() == 2
+                    && !crate::extract::is_metric_kv_row(&cells)
                     && cells[0]
                         .chars()
-                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-                    && cells[0].chars().any(|c| c == '_')
-            })
-            .count()
-            >= 3;
+                        .next()
+                        .is_some_and(|c| c.is_ascii_uppercase())
+            });
+        let metric = !authored_header
+            && block
+                .iter()
+                .filter(|line| line.trim_start().starts_with('|'))
+                .filter(|line| {
+                    let cells: Vec<&str> = line
+                        .trim()
+                        .trim_matches('|')
+                        .split('|')
+                        .map(str::trim)
+                        .collect();
+                    crate::extract::is_metric_kv_row(&cells)
+                })
+                .count()
+                >= 3;
         if !metric {
             out.append(block);
         }
@@ -4055,6 +4080,10 @@ pub(super) struct PageFacts<'a> {
     title: Option<&'a str>,
     /// Full page was rendered (not cut by pagination).
     complete: bool,
+    /// True when the response is a `must_contain` probe rather than page text.
+    is_probe: bool,
+    /// Pagination offset of the returned view (`0` for the first chunk).
+    offset: usize,
 }
 
 pub(super) fn apply_page_history(
@@ -4064,11 +4093,13 @@ pub(super) fn apply_page_history(
     facts: PageFacts<'_>,
     since_last: bool,
 ) {
-    let (ex_fingerprint, ex_markdown, ex_title, complete) = (
+    let (ex_fingerprint, ex_markdown, ex_title, complete, is_probe, offset) = (
         facts.fingerprint,
         facts.markdown,
         facts.title,
         facts.complete,
+        facts.is_probe,
+        facts.offset,
     );
     let Some(fp) = ex_fingerprint else {
         // No fingerprint: nothing about this read is change-trackable
@@ -4076,7 +4107,9 @@ pub(super) fn apply_page_history(
         // instead of omitting it; a since_last check additionally gets
         // the note, since a full page would otherwise read as if the
         // check had run.
-        if let Some(sc) = res.pointer_mut("/structuredContent") {
+        if let Some(sc) = res.pointer_mut("/structuredContent")
+            && (since_last || !is_probe)
+        {
             sc["changed"] = json!("no_baseline");
         }
         if since_last
@@ -4202,7 +4235,7 @@ pub(super) fn apply_page_history(
                 }
             }
         }
-    } else if changed != "new" && !ex_markdown.starts_with("probe: ") {
+    } else if changed != "new" && !is_probe && offset == 0 {
         // A change note in the content: ONE line, never the delta
         // body. The section-level diff belongs to `since_last` (and
         // to structuredContent.changed_sections); the unasked prepend
@@ -4234,11 +4267,11 @@ pub(super) fn apply_page_history(
     // Change state affects the next model decision. Opaque fingerprints and
     // observation age are client diagnostics.
     if let Some(sc) = res.pointer_mut("/structuredContent") {
-        if since_last || !ex_markdown.starts_with("probe: ") {
+        if since_last || !is_probe {
             sc["changed"] = json!(changed);
         }
         if let Some(d) = &delta
-            && (since_last || !ex_markdown.starts_with("probe: "))
+            && (since_last || !is_probe)
         {
             sc["changed_sections"] = json!(d);
         }
@@ -4754,6 +4787,8 @@ mod page_history_signal_tests {
                 markdown: "body",
                 title: Some("T"),
                 complete: true,
+                is_probe: false,
+                offset: 0,
             },
             true,
         );
@@ -4784,6 +4819,8 @@ mod page_history_signal_tests {
                 markdown: "body",
                 title: Some("T"),
                 complete: true,
+                is_probe: false,
+                offset: 0,
             },
             true,
         );
@@ -4824,6 +4861,8 @@ mod page_history_signal_tests {
                     markdown: "body of the page",
                     title: Some("T"),
                     complete: true,
+                    is_probe: false,
+                    offset: 0,
                 },
                 true,
             );
@@ -4881,6 +4920,8 @@ mod page_history_signal_tests {
                     markdown: body,
                     title: Some("T"),
                     complete: true,
+                    is_probe: false,
+                    offset: 0,
                 },
                 false,
             );
@@ -4904,6 +4945,92 @@ mod page_history_signal_tests {
             "got: {text}"
         );
         assert!(!text.contains("changed since last fetch"), "got: {text}");
+    }
+
+    #[tokio::test]
+    async fn page_history_does_not_inject_change_banner_into_probes_or_resumed_chunks() {
+        let daemon = Arc::new(Daemon::new().await.unwrap());
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let url = format!("https://x.test/probe-offset-{unique}");
+        let fp1 = crate::pages::history::PageHistory::fingerprint("## A\n\none");
+        let fp2 = crate::pages::history::PageHistory::fingerprint("## A\n\ntwo");
+        let mut first = json!({
+            "content": [{"type": "text", "text": "# T\nhttps://x.test/\n\n## A\n\none"}],
+            "structuredContent": {"ok": true},
+        });
+        apply_page_history(
+            &daemon,
+            &mut first,
+            &url,
+            PageFacts {
+                fingerprint: Some(&fp1),
+                markdown: "## A\n\none",
+                title: Some("T"),
+                complete: true,
+                is_probe: false,
+                offset: 0,
+            },
+            false,
+        );
+
+        // Probe read on changed document: no banner and no changed/changed_sections clutter.
+        let mut probe_res = json!({
+            "content": [{"type": "text", "text": "must_contain (1/1 matched):\n\n[MATCH] \"two\""}],
+            "structuredContent": {"ok": true, "read_status": "probe"},
+        });
+        apply_page_history(
+            &daemon,
+            &mut probe_res,
+            &url,
+            PageFacts {
+                fingerprint: Some(&fp2),
+                markdown: "## A\n\ntwo",
+                title: Some("T"),
+                complete: true,
+                is_probe: true,
+                offset: 0,
+            },
+            false,
+        );
+        let probe_text = probe_res["content"][0]["text"].as_str().unwrap();
+        assert!(
+            probe_text.starts_with("must_contain"),
+            "probe must not get a change banner: {probe_text}"
+        );
+        assert!(probe_res["structuredContent"].get("changed").is_none());
+        assert!(
+            probe_res["structuredContent"]
+                .get("changed_sections")
+                .is_none()
+        );
+
+        // Resumed pagination chunk (offset > 0) on changed document: no banner prepended mid-doc.
+        let fp3 = crate::pages::history::PageHistory::fingerprint("## A\n\nthree");
+        let mut chunk_res = json!({
+            "content": [{"type": "text", "text": "continuation chunk"}],
+            "structuredContent": {"ok": true},
+        });
+        apply_page_history(
+            &daemon,
+            &mut chunk_res,
+            &url,
+            PageFacts {
+                fingerprint: Some(&fp3),
+                markdown: "## A\n\nthree",
+                title: Some("T"),
+                complete: true,
+                is_probe: false,
+                offset: 16000,
+            },
+            false,
+        );
+        assert_eq!(
+            chunk_res["content"][0]["text"].as_str().unwrap(),
+            "continuation chunk"
+        );
     }
 
     #[tokio::test]
@@ -5820,5 +5947,50 @@ mod rules_tests {
             targets.iter().all(|t| !t.contains("www.reddit.com")),
             "nothing reaches the denied host: {targets:?}"
         );
+    }
+
+    #[test]
+    fn strip_metric_tables_drops_waf_quota_dumps_but_keeps_docs_parameter_tables() {
+        let docs_page = "\
+# PostgreSQL Configuration
+
+Tune memory and connection limits for production workloads carefully.
+
+| Parameter | Default |
+| --- | --- |
+| max_connections | 100 |
+| shared_buffers | 128MB |
+| work_mem | 4MB |
+
+| max_retries | Sets the maximum number of retry attempts before failing the call. |
+| connect_timeout | Sets the TCP handshake timeout in seconds for upstream dials. |
+| read_timeout | Sets the socket read timeout in seconds for response bodies. |";
+        let kept = strip_metric_tables(docs_page);
+        assert!(kept.contains("max_connections"), "{kept}");
+        assert!(kept.contains("max_retries"), "{kept}");
+        assert!(!crate::extract::metric_table(docs_page));
+
+        // Real WAF/telemetry key/value dump alongside prose is stripped, and a
+        // standalone GraphQL/WAF identifier table is classified as metric_table.
+        let with_waf_dump = "\
+# Article Title
+
+Real editorial prose explaining the release changes in full detail across several clear sentences so this document is undeniably content.
+
+| user_id | 85bc5744-77f3-d04f-2ed3-54edabbc644f |
+| quota_rate | 1 |
+| refresh_after | 86400 |
+| updated_at | 1793675972000 |";
+        let stripped = strip_metric_tables(with_waf_dump);
+        assert!(stripped.contains("Real editorial prose"), "{stripped}");
+        assert!(!stripped.contains("quota_rate"), "{stripped}");
+
+        let id_dump = "\
+## Something went wrong
+| __typename | Tweet |
+| rest_id | 1617979122625712128 |
+| __isTweetResult | Tweet |
+| id | VhdlZXQ6MTYx |";
+        assert!(crate::extract::metric_table(id_dump));
     }
 }

@@ -29,6 +29,38 @@ pub mod render;
 pub mod score;
 pub mod view;
 
+/// True when a two-column Markdown table row is a machine key/value metric or
+/// identifier pair (such as `| user_id | 85bc5744-... |`, `| __typename | Tweet |`,
+/// or `| quota_rate | 1 |`) rather than an authored documentation row whose
+/// second column carries prose description.
+pub(crate) fn is_metric_kv_row(cells: &[&str]) -> bool {
+    if cells.len() != 2 {
+        return false;
+    }
+    let key = cells[0];
+    let val = cells[1];
+    if key.is_empty() || val.is_empty() {
+        return false;
+    }
+    let is_snake = key
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        && key.contains('_');
+    let is_ident_key = key == "id"
+        || key.starts_with("__")
+        || key.ends_with("_id")
+        || key.ends_with("Id")
+        || key.ends_with("ID")
+        || key.ends_with("Uuid")
+        || key.ends_with("Guid");
+    if !is_snake && !is_ident_key {
+        return false;
+    }
+    // Prose descriptions (multi-word sentences in a docs parameter table) are
+    // never metric/identifier scalar values.
+    val.split_whitespace().count() <= 2 && !val.contains(". ")
+}
+
 /// Rows of identifiers and numbers with almost no prose: a metrics/config
 /// table (a WAF quota reply), not a document. A page of records carries names,
 /// sentences or repeated prose; this does not.
@@ -42,14 +74,7 @@ pub(crate) fn metric_table(markdown: &str) -> bool {
         }
         if line.starts_with('|') {
             let cells: Vec<&str> = line.trim_matches('|').split('|').map(str::trim).collect();
-            // A vertical key/value table: `| user_id | <uuid> |`, one snake_case
-            // metric per row. A record table has a header row and more columns.
-            if cells.len() == 2
-                && cells[0]
-                    .chars()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-                && cells[0].chars().any(|c| c == '_')
-            {
+            if is_metric_kv_row(&cells) {
                 keys += 1;
             }
         } else if !line.starts_with('-') {

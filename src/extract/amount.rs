@@ -118,7 +118,12 @@ static IN_PHRASE: LazyLock<regex::Regex> = LazyLock::new(|| {
         \b(?P<num> \d+(?:[,.\u{a0}\u{202f}'][0-9]{3})*(?:[.,][0-9]+)? )
         (?:
             \s* (?P<mag> thousands? | millions? | billions? | trillions? | mln | mn | mio | bln | bn | mrd | md | tn | [kmbt] ) \b
-          | \s* (?P<post> % | percent\b | per\s+cent\b | pct\b | euros?\b | dollars?\b | pounds?\b | yen\b | yuan\b | rupees?\b | € | \$ | £ | ¥ | ₹ | \b(?:eur|usd|gbp|jpy|cny|rmb|inr|chf)\b )
+            (?:
+                \s* (?P<post_cur> euros?\b | dollars?\b | pounds?\b | yen\b | yuan\b | rupees?\b | \b(?:eur|usd|gbp|jpy|cny|rmb|inr|chf)\b )
+              | \s* (?P<post_sym> € | \$ | £ | ¥ | ₹ ) (?:$|[^\d])
+            )?
+          | \s* (?P<post> % | percent\b | per\s+cent\b | pct\b | euros?\b | dollars?\b | pounds?\b | yen\b | yuan\b | rupees?\b | \b(?:eur|usd|gbp|jpy|cny|rmb|inr|chf)\b )
+          | \s* (?P<post_sym2> € | \$ | £ | ¥ | ₹ ) (?:$|[^\d])
           | (?:$|[^\d])
         )",
     )
@@ -242,14 +247,19 @@ pub(super) fn amounts(phrase: &str) -> Vec<Found> {
         let whole = caps.get(0).expect("match");
         let num = caps.name("num").expect("number").as_str();
         let pre = caps.name("pre").map(|m| m.as_str());
-        let post = caps.name("post").map(|m| m.as_str());
+        let post_match = caps
+            .name("post")
+            .or_else(|| caps.name("post_cur"))
+            .or_else(|| caps.name("post_sym"))
+            .or_else(|| caps.name("post_sym2"));
+        let post = post_match.map(|m| m.as_str());
         let percent = post.is_some_and(|post| {
             let post = post.to_lowercase();
             post == "%" || post.starts_with("per") || post == "pct"
         });
-        let currency = pre
-            .and_then(currency_of)
-            .or_else(|| post.filter(|_| !percent).and_then(currency_of));
+        let pre_currency = pre.and_then(currency_of);
+        let post_currency = post.filter(|_| !percent).and_then(currency_of);
+        let currency = pre_currency.or(post_currency);
         let magnitude = caps
             .name("mag")
             .map(|m| magnitude_of(m.as_str(), currency.is_some()));
@@ -292,7 +302,12 @@ pub(super) fn amounts(phrase: &str) -> Vec<Found> {
         } else {
             caps.name("num").expect("number").start()
         };
-        let end = match (caps.name("post"), percent || currency.is_some()) {
+        let post_consumed = match (pre_currency, post_currency) {
+            (Some(a), Some(b)) => std::ptr::eq(a, b),
+            (None, Some(_)) => true,
+            _ => percent,
+        };
+        let end = match (post_match, post_consumed) {
             (Some(post), true) => post.end(),
             _ => caps
                 .name("mag")
@@ -451,5 +466,32 @@ mod tests {
         assert!(!matches("$0.00000089", "$0.000001 per unit"));
         assert!(matches("$1.0001M", "USD 1,000,100"));
         assert!(!matches("$1000000.000001", "USD 1M"));
+    }
+
+    #[test]
+    fn magnitude_followed_by_currency_matches_bidirectionally() {
+        for query in ["15 million euros", "15M€", "15m€", "15 Mio EUR"] {
+            assert!(
+                matches(query, "raised €15,000,000 in May"),
+                "{query} vs €15,000,000"
+            );
+            assert!(matches(query, "a grant of EUR 15M"), "{query} vs EUR 15M");
+            assert!(
+                !matches(query, "raised $15,000,000 in May"),
+                "{query} must not match USD"
+            );
+            assert!(
+                !matches(query, "15m long"),
+                "{query} must not match plain meters"
+            );
+        }
+        assert!(matches("500k USD", "budget of $500,000"));
+        assert!(matches("2 billion dollars", "valued at US$2B"));
+        assert!(!matches("500k USD", "budget of €500,000"));
+        // Two adjacent prefixed amounts must not let the first steal the second's `$`.
+        let pair = amounts("between $15M $20M");
+        assert_eq!(pair.len(), 2, "expected two distinct amounts");
+        assert_eq!(&"between $15M $20M"[pair[0].start..pair[0].end], "$15M");
+        assert_eq!(&"between $15M $20M"[pair[1].start..pair[1].end], "$20M");
     }
 }

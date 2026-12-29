@@ -327,6 +327,9 @@ fn extract_thread(
     // matching any query term; no matches → full thread + notice
     // (same contract as the generic pipeline).
     let mut focus_missed = false;
+    let mut focus_omitted = false;
+    let total_parsed = parsed_comments.len();
+    let mut partial: Option<super::PartialContent> = None;
     if let Some(q) = opts.focus.as_ref().filter(|q| !q.trim().is_empty()) {
         let terms: Vec<String> = q
             .to_lowercase()
@@ -344,16 +347,38 @@ fn extract_thread(
         if matched.is_empty() {
             focus_missed = true;
             parsed_comments.truncate(MAX_COMMENTS);
+            if comments.len() > MAX_COMMENTS {
+                partial = Some(super::PartialContent {
+                    reason: std::borrow::Cow::Borrowed("thread truncated at comment limit"),
+                    items_found: parsed_comments.len(),
+                    items_total: Some(comments.len()),
+                });
+            }
         } else {
             let kept = matched.len();
+            focus_omitted = kept < total_parsed;
             md.push_str(&format!(
                 "*(focus \"{}\": showing {kept} of {} comments)*\n\n",
-                q,
-                parsed_comments.len()
+                q, total_parsed
             ));
             parsed_comments = matched;
-            parsed_comments.truncate(MAX_COMMENTS);
+            if kept > MAX_COMMENTS {
+                parsed_comments.truncate(MAX_COMMENTS);
+                partial = Some(super::PartialContent {
+                    reason: std::borrow::Cow::Borrowed(
+                        "matching comments truncated at comment limit",
+                    ),
+                    items_found: parsed_comments.len(),
+                    items_total: Some(kept),
+                });
+            }
         }
+    } else if comments.len() > MAX_COMMENTS {
+        partial = Some(super::PartialContent {
+            reason: std::borrow::Cow::Borrowed("thread truncated at comment limit"),
+            items_found: parsed_comments.len(),
+            items_total: Some(comments.len()),
+        });
     }
 
     if !parsed_comments.is_empty() {
@@ -376,10 +401,10 @@ fn extract_thread(
         }
     }
 
-    if comments.len() > MAX_COMMENTS {
+    if let Some(p) = &partial {
         md.push_str(&format!(
             "*(thread truncated at {MAX_COMMENTS} comments of {})*\n",
-            comments.len()
+            p.items_total.unwrap_or(comments.len())
         ));
     }
 
@@ -400,9 +425,9 @@ fn extract_thread(
         site: Some("news.ycombinator.com".to_string()),
         total_chars: total,
         next_offset: next,
-        blocks_total: parsed_comments.len(),
+        blocks_total: comments.len(),
         blocks_shown: parsed_comments.len(),
-        focus_omitted: false,
+        focus_omitted,
         tokens_est,
         thin: parsed_comments.is_empty() && total < 800,
         content_kind: ContentKind::Forum,
@@ -414,7 +439,7 @@ fn extract_thread(
         images: Vec::new(),
         fingerprint: None,
         via: None,
-        partial: None,
+        partial,
     })
 }
 
@@ -560,5 +585,25 @@ mod tests {
             "focus must search comments past MAX_COMMENTS:\n{}",
             ex.markdown
         );
+        assert!(ex.focus_omitted, "focus dropped non-matching comments");
+        assert!(
+            ex.partial.is_none(),
+            "focus searched all 160 comments and showed the single match without truncation"
+        );
+
+        // Unfocused read of >150 comments truncates and MUST signal partial content.
+        let full = extract(
+            &html,
+            "https://news.ycombinator.com/item?id=999",
+            &ExtractOptions::default(),
+        )
+        .unwrap();
+        let partial = full
+            .partial
+            .as_ref()
+            .expect("truncated HN thread must set partial");
+        assert_eq!(partial.items_found, MAX_COMMENTS);
+        assert_eq!(partial.items_total, Some(160));
+        assert!(!full.focus_omitted);
     }
 }

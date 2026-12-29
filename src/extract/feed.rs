@@ -6,7 +6,7 @@
 
 use serde_json::Value;
 
-use super::{ContentKind, ExtractOptions, Extracted};
+use super::{ContentKind, ExtractOptions, Extracted, PartialContent};
 
 /// Max items rendered before truncating (feeds can run to hundreds).
 const MAX_ITEMS: usize = 60;
@@ -261,6 +261,11 @@ fn finish(
     let max_chars = opts.max_chars.unwrap_or(16_000).max(200);
     let (slice, next) = crate::extract::paginate_public(&md, opts.offset, max_chars);
     let tokens_est = slice.len() / 4;
+    let partial = (total_items > MAX_ITEMS).then_some(PartialContent {
+        reason: std::borrow::Cow::Borrowed("feed truncated at item limit"),
+        items_found: shown,
+        items_total: Some(total_items),
+    });
     Some(Extracted {
         page: None,
         markdown: slice,
@@ -284,17 +289,17 @@ fn finish(
         images: Vec::new(),
         fingerprint: None,
         via: None,
-        partial: None,
+        partial,
     })
 }
 
-/// First direct-child text of `el` matching any tag name.
+/// First direct-child visible text of `el` matching any tag name.
 fn child_text(el: scraper::ElementRef<'_>, names: &[&str]) -> Option<String> {
     for child in el.children() {
         if let Some(c) = scraper::ElementRef::wrap(child)
             && names.contains(&c.value().name())
         {
-            let t: String = c.text().collect::<Vec<_>>().join("");
+            let t = super::inline::visible_text(c);
             let t = t.trim();
             if !t.is_empty() {
                 return Some(t.to_string());
@@ -323,7 +328,7 @@ fn first_text(doc: &scraper::Html, sels: &[&str]) -> Option<String> {
         if let Ok(sel) = scraper::Selector::parse(s)
             && let Some(el) = doc.select(&sel).next()
         {
-            let t: String = el.text().collect::<Vec<_>>().join("");
+            let t = super::inline::visible_text(el);
             let t = t.trim();
             if !t.is_empty() {
                 return Some(t.to_string());
@@ -487,5 +492,38 @@ mod clean_html_guard_tests {
         let out = clean_html("<p>Hello <script>var leak = 1;</script> world</p>");
         assert!(!out.contains("leak"), "{out}");
         assert_eq!(out, "Hello world");
+    }
+
+    #[test]
+    fn cdata_script_and_style_never_leak_and_truncated_feeds_set_partial() {
+        let mut items = String::new();
+        for i in 0..65 {
+            items.push_str(&format!(
+                r#"<item>
+                  <title><![CDATA[Item {i}]]></title>
+                  <link>https://example.com/p/{i}</link>
+                  <description><![CDATA[<p>Visible summary {i}</p><script>window.__secret_token = "leak_{i}";</script><style>.ad {{ display: none; }}</style>]]></description>
+                </item>"#
+            ));
+        }
+        let rss = format!(
+            r#"<?xml version="1.0"?><rss version="2.0"><channel><title>Feed</title>{items}</channel></rss>"#
+        );
+        let ex = super::extract(
+            rss.as_bytes(),
+            "application/rss+xml",
+            "https://example.com/rss.xml",
+            &super::ExtractOptions::default(),
+        )
+        .expect("rss extracts");
+        assert!(ex.markdown.contains("Visible summary 0"), "{}", ex.markdown);
+        assert!(!ex.markdown.contains("__secret_token"), "{}", ex.markdown);
+        assert!(!ex.markdown.contains("display: none"), "{}", ex.markdown);
+        let partial = ex
+            .partial
+            .as_ref()
+            .expect("truncated feed must set partial");
+        assert_eq!(partial.items_found, super::MAX_ITEMS);
+        assert_eq!(partial.items_total, Some(65));
     }
 }
