@@ -776,8 +776,11 @@ pub fn check_args(tool: &ToolSpec, args: &Value) -> Result<(), String> {
                     "remove {name} from web_search. Browser fallback applies to web_fetch only."
                 ));
             }
+            let names: Vec<_> = tool.params.iter().map(|p| p.name).collect();
             return Err(format!(
-                "unknown parameter {name:?}; use the current tools/list schema"
+                "unknown parameter {name:?}; {} takes {}",
+                tool.name,
+                names.join(", ")
             ));
         }
     }
@@ -825,8 +828,9 @@ pub fn check_args(tool: &ToolSpec, args: &Value) -> Result<(), String> {
         };
         if !valid {
             return Err(format!(
-                "{} has the wrong type or size; use the current tools/list schema",
-                p.name
+                "{} has the wrong type or size; its schema is {}",
+                p.name,
+                mcp_schema(tool)["inputSchema"]["properties"][p.name]
             ));
         }
     }
@@ -1239,6 +1243,26 @@ mod tests {
         // Every connected client pays for the schema on every turn.
         let bytes = mcp_schema(tool).to_string().len();
         assert!(bytes < 3_600, "web_fetch schema grew to {bytes} bytes");
+    }
+
+    #[test]
+    fn a_refused_argument_is_told_what_the_tool_takes() {
+        let url = "https://e.test/";
+        let refused = |args: Value| check_args(fetch_tool(), &args).unwrap_err();
+
+        let unknown = refused(json!({"url": url, "query": "rate limit"}));
+        assert!(
+            unknown.starts_with("unknown parameter \"query\"; web_fetch takes url, "),
+            "{unknown}"
+        );
+        assert!(unknown.contains(", focus, "), "{unknown}");
+
+        let too_many = refused(json!({"url": url, "must_contain": vec!["term"; 9]}));
+        assert!(
+            too_many.starts_with("must_contain has the wrong type or size; its schema is {"),
+            "{too_many}"
+        );
+        assert!(too_many.contains("\"maxItems\":8"), "{too_many}");
     }
 
     #[test]
