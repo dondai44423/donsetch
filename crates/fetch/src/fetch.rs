@@ -1265,7 +1265,9 @@ impl Worker {
         let mut lane_host = gate_host.clone();
         let mut reload_note: Option<String> = None;
         if std::env::var("V5_ENGINE_LOG").is_ok() {
-            eprintln!(
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr(),
                 "[engine] reload check: navigate={:?} cookies={} url={}",
                 lane.navigate,
                 lane.cookies.len(),
@@ -1297,7 +1299,9 @@ impl Worker {
                     .store_cookies(&gate_host, identity.name, lane.cookies.clone());
                 let reload_cookie = self.state.cookie_header_for(&response.url, identity.name);
                 if std::env::var("V5_ENGINE_LOG").is_ok() {
-                    eprintln!(
+                    use std::io::Write;
+                    let _ = writeln!(
+                        std::io::stderr(),
                         "[engine] reload cookies: {} in the jar",
                         reload_cookie
                             .as_deref()
@@ -1319,7 +1323,9 @@ impl Worker {
                 };
                 if let Some(reloaded) = reloaded {
                     if std::env::var("V5_ENGINE_LOG").is_ok() {
-                        eprintln!(
+                        use std::io::Write;
+                        let _ = writeln!(
+                            std::io::stderr(),
                             "[engine] reload -> {} {}B",
                             reloaded.status,
                             reloaded.body.len()
@@ -1361,9 +1367,12 @@ impl Worker {
                         ) {
                             Ok(second) => {
                                 if std::env::var("V5_ENGINE_LOG").is_ok() {
-                                    eprintln!(
+                                    use std::io::Write;
+                                    let _ = writeln!(
+                                        std::io::stderr(),
                                         "[engine] reload lane stop={} text={} chars",
-                                        second.stop, second.text_chars
+                                        second.stop,
+                                        second.text_chars
                                     );
                                 }
                                 reload_note = Some(format!(
@@ -1378,7 +1387,11 @@ impl Worker {
                             }
                             Err(error) => {
                                 if std::env::var("V5_ENGINE_LOG").is_ok() {
-                                    eprintln!("[engine] reload lane error: {error}");
+                                    use std::io::Write;
+                                    let _ = writeln!(
+                                        std::io::stderr(),
+                                        "[engine] reload lane error: {error}"
+                                    );
                                 }
                             }
                         }
@@ -1388,8 +1401,10 @@ impl Worker {
         }
         let lane_ms = lane.ms.max(lane_started.elapsed().as_secs_f64() * 1000.0);
         if std::env::var("V5_ENGINE_LOG").is_ok() {
+            use std::io::Write;
             for entry in &lane.transcript {
-                eprintln!(
+                let _ = writeln!(
+                    std::io::stderr(),
                     "[engine] transcript {} {} {}B",
                     entry.status,
                     entry.url,
@@ -3780,7 +3795,9 @@ impl Worker {
                                     });
                                     if let Some(Ok(retry)) = retry {
                                         if std::env::var("V5_ENGINE_LOG").is_ok() {
-                                            eprintln!(
+                                            use std::io::Write;
+                                            let _ = writeln!(
+                                                std::io::stderr(),
                                                 "[engine] retry {} cookie={} -> {} ({}B)",
                                                 retry_url,
                                                 retry_cookie.is_some(),

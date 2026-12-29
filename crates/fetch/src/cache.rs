@@ -240,22 +240,32 @@ pub fn policy(headers: &[(String, String)], now: i64) -> Policy {
     let date = field("date").first().and_then(|value| http_date(value));
     let age = field("age")
         .first()
-        .and_then(|value| value.trim().parse::<i64>().ok())
-        .unwrap_or(0)
-        .max(0);
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(|value| i64::try_from(value).unwrap_or(i64::MAX))
+        .unwrap_or(0);
     let max_age = directives
         .iter()
         .find_map(|token| token.strip_prefix("max-age="))
-        .map(|value| value.trim_matches('"').parse::<i64>().ok());
+        .map(|value| {
+            value
+                .trim_matches('"')
+                .parse::<u64>()
+                .ok()
+                .map(|secs| i64::try_from(secs).unwrap_or(i64::MAX))
+        });
     let lifetime = match max_age {
-        // A malformed max-age is stale (RFC 9111 §4.2.1).
+        // A malformed or negative max-age is stale (RFC 9111 §1.2.2, §4.2.1).
         Some(parsed) => parsed.unwrap_or(0),
         None => match (field("expires").first(), date) {
-            (Some(expires), Some(date)) => http_date(expires).map(|at| at - date).unwrap_or(0),
+            (Some(expires), Some(date)) => http_date(expires)
+                .map(|at| at.saturating_sub(date).max(0))
+                .unwrap_or(0),
             _ => 0,
         },
     };
-    let apparent = date.map(|date| (now - date).max(0)).unwrap_or(0);
+    let apparent = date
+        .map(|date| now.saturating_sub(date).max(0))
+        .unwrap_or(0);
     // HTTP/1.0's Pragma: no-cache counts when no Cache-Control speaks.
     let pragma = directives.is_empty()
         && field("pragma")
@@ -264,7 +274,9 @@ pub fn policy(headers: &[(String, String)], now: i64) -> Policy {
     let fresh = if has("no-cache") || pragma {
         0
     } else {
-        (lifetime - age.max(apparent)).clamp(0, FRESH_CAP_SECS)
+        lifetime
+            .saturating_sub(age.max(apparent))
+            .clamp(0, FRESH_CAP_SECS)
     };
     Policy {
         store: true,
@@ -319,7 +331,7 @@ pub fn entry(
         headers: kept,
         confirmed_unix: now,
         fresh_until_unix: if policy.fresh_secs > 0 {
-            now + policy.fresh_secs
+            now.saturating_add(policy.fresh_secs)
         } else {
             0
         },
@@ -411,7 +423,7 @@ pub fn confirmed(
         .then(|| hash(cookie.unwrap_or_default().as_bytes()));
     entry.confirmed_unix = now;
     entry.fresh_until_unix = if policy.store && policy.fresh_secs > 0 {
-        now + policy.fresh_secs
+        now.saturating_add(policy.fresh_secs)
     } else {
         0
     };
@@ -1321,5 +1333,36 @@ mod tests {
         assert_eq!(http_date("Sun, 06 Nov 2026 25:49:37 GMT"), None);
         assert_eq!(http_date("Sun, 06 Nov 2026 08:60:37 GMT"), None);
         assert!(http_date("Sun, 06 Nov 1994 08:49:37 GMT").is_some());
+    }
+
+    #[test]
+    fn negative_max_age_and_extreme_age_never_overflow_or_become_fresh() {
+        let neg = policy(
+            &headers(&[
+                ("cache-control", "max-age=-1"),
+                ("age", "9223372036854775807"),
+            ]),
+            NOW,
+        );
+        assert!(neg.store);
+        assert_eq!(neg.fresh_secs, 0);
+
+        let min_i64 = policy(
+            &headers(&[
+                ("cache-control", "max-age=-9223372036854775808"),
+                ("age", "1"),
+            ]),
+            NOW,
+        );
+        assert_eq!(min_i64.fresh_secs, 0);
+
+        let huge_u64 = policy(
+            &headers(&[
+                ("cache-control", "max-age=18446744073709551615"),
+                ("age", "0"),
+            ]),
+            NOW,
+        );
+        assert_eq!(huge_u64.fresh_secs, FRESH_CAP_SECS);
     }
 }

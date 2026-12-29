@@ -50,47 +50,31 @@ pub fn fuse_dom_and_transcript(
     }
 
     // 2. Score individual transcript responses (OpenAPI, HTML fragment, Entity JSON, Collection JSON).
-    let mut best: Option<(usize, String, String, String)> = None;
-    // Every usable candidate, so a payload that does not answer the URL's own
-    // question can be passed over for one that does.
-    let mut candidates: Vec<(usize, String, String, String)> = Vec::new();
-    // The request each candidate came from: its own URL says which question it
-    // answered.
+    // Each candidate stores `(score, title, html, note, is_json)` paired 1-to-1 with `request_urls`
+    // so both query-URL selection and multi-section JSON combining always preserve the highest-scoring
+    // candidate regardless of response arrival order.
+    let mut candidates: Vec<(usize, String, String, String, bool)> = Vec::new();
     let mut request_urls: Vec<String> = Vec::new();
-    let mut combined_sections: Vec<String> = Vec::new();
-    let mut combined_title = String::new();
 
     for entry in &data_entries {
         let body = entry.body.as_deref().unwrap_or_default().trim();
         if let Ok(json) = serde_json::from_str::<Value>(body) {
-            if let Some(scored) = synthesize_openapi(&json, &entry.url)
+            if let Some((score, title, html, note)) = synthesize_openapi(&json, &entry.url)
                 .or_else(|| synthesize_json_payload(&json, &entry.url, page_url))
             {
-                let (score, title, html, note) = scored;
-                if score >= 250 {
-                    if combined_title.is_empty() && !title.is_empty() {
-                        combined_title = title.clone();
-                    }
-                    if combined_sections.len() < 3 {
-                        combined_sections.push(html.clone());
-                    }
-                }
-                if best.as_ref().is_none_or(|(b, _, _, _)| score > *b) {
-                    best = Some((score, title.clone(), html.clone(), note.clone()));
-                }
-                candidates.push((score, title, html, note));
+                candidates.push((score, title, html, note, true));
                 request_urls.push(entry.url.clone());
             }
         } else if looks_like_html_fragment(body) {
-            let text_len = visible_fragment_chars(body);
-            if text_len >= 200 {
+            let plain_text = visible_fragment_text(body);
+            let text_len = plain_text.chars().count();
+            let title = extract_first_heading(body).unwrap_or_default();
+            if text_len >= 200
+                && !crate::contract::is_wall_or_error_fragment(body, &title, &plain_text)
+            {
                 let score = text_len.min(15_000);
-                let title = extract_first_heading(body).unwrap_or_default();
                 let note = "synthesized html fragment from wire transcript".to_string();
-                if best.as_ref().is_none_or(|(b, _, _, _)| score > *b) {
-                    best = Some((score, title.clone(), body.to_string(), note.clone()));
-                }
-                candidates.push((score, title, body.to_string(), note));
+                candidates.push((score, title, body.to_string(), note, false));
                 request_urls.push(entry.url.clone());
             }
         } else if body.len() >= 250 && (body.starts_with("# ") || body.contains("\n## ")) {
@@ -103,16 +87,19 @@ pub fn fuse_dom_and_transcript(
                 .trim()
                 .to_string();
             let note = "synthesized markdown document from wire transcript".to_string();
-            if best.as_ref().is_none_or(|(b, _, _, _)| score > *b) {
-                best = Some((score, title.clone(), rendered.clone(), note.clone()));
-            }
-            candidates.push((score, title, rendered, note));
+            candidates.push((score, title, rendered, note, false));
             request_urls.push(entry.url.clone());
         }
     }
 
-    let (score, title, primary_html, note) = best?;
-    if score < 180 {
+    let best_idx = candidates
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, (score, _, _, _, _))| *score)?
+        .0;
+    let (best_score, mut final_title, mut primary_html, mut final_note, best_is_json) =
+        candidates[best_idx].clone();
+    if best_score < 180 {
         return None;
     }
     // The answer must answer the question. When the caller's URL carries a
@@ -122,9 +109,7 @@ pub fn fuse_dom_and_transcript(
     // Non-search query parameters (utm_*, intl=nosplash, tab, ref) never trigger
     // this filter, so entity/OpenAPI/fragment pages with tracking params stay intact.
     let terms = url_terms(page_url);
-    let primary_html = if terms.is_empty() {
-        primary_html
-    } else {
+    if !terms.is_empty() {
         let mentions = |html: &str| {
             let lower = html.to_ascii_lowercase();
             terms.iter().any(|term| lower.contains(term.as_str()))
@@ -132,67 +117,88 @@ pub fn fuse_dom_and_transcript(
         let collections: Vec<_> = candidates
             .iter()
             .enumerate()
-            .filter(|(_, (_, _, _, note))| note.contains(" items from wire transcript"))
+            .filter(|(_, (_, _, _, note, _))| note.contains(" items from wire transcript"))
             .collect();
-        if collections.is_empty() {
+        let chosen_idx = if collections.is_empty() {
             // No JSON collection answered; keep a non-collection candidate only
             // if its request URL or rendered body actually answers the query.
-            let matched = candidates
+            candidates
                 .iter()
                 .enumerate()
-                .filter(|(index, (score, _, html, _))| {
+                .filter(|(index, (score, _, html, _, _))| {
                     *score >= 180
                         && (request_urls.get(*index).is_some_and(|url| {
                             let low = url.to_ascii_lowercase();
                             terms.iter().any(|term| low.contains(term.as_str()))
                         }) || mentions(html))
                 })
-                .max_by_key(|(_, (score, _, _, _))| *score);
-            match matched {
-                Some((_, (_, _, html, _))) => html.clone(),
-                None => return None,
-            }
+                .max_by_key(|(_, (score, _, _, _, _))| *score)
+                .map(|(index, _)| index)?
         } else {
             // The request that asked the question names it too: Target's product
             // list comes from a request whose own URL carries `keyword=headphones`,
             // while the side panel's survey does not. Prefer that, then the body.
             let asked_in_url = collections
                 .iter()
-                .filter_map(|(index, (score, _, html, _))| {
+                .filter_map(|(index, (score, _, _, _, _))| {
                     let url = request_urls.get(*index)?;
                     let low = url.to_ascii_lowercase();
                     (*score >= 180 && terms.iter().any(|term| low.contains(term.as_str())))
-                        .then(|| (*score, html.clone()))
+                        .then_some((*score, *index))
                 })
                 .max_by_key(|(score, _)| *score)
-                .map(|(_, html)| html);
+                .map(|(_, index)| index);
             match asked_in_url {
-                Some(html) => html,
+                Some(index) => index,
                 None => {
                     let asked = collections
                         .iter()
-                        .filter(|(_, (score, _, html, _))| *score >= 180 && mentions(html))
-                        .max_by_key(|(_, (score, _, _, _))| *score);
+                        .filter(|(_, (score, _, html, _, _))| *score >= 180 && mentions(html))
+                        .max_by_key(|(_, (score, _, _, _, _))| *score)
+                        .map(|(index, _)| *index);
                     match asked {
-                        Some((_, (_, _, html, _))) => html.clone(),
-                        None if mentions(&primary_html) => primary_html,
+                        Some(index) => index,
+                        None if mentions(&primary_html) => best_idx,
                         None => return None,
                     }
                 }
             }
+        };
+        let (_, title, html, note, _) = &candidates[chosen_idx];
+        final_title = title.clone();
+        primary_html = html.clone();
+        final_note = note.clone();
+    }
+    let section_html = if terms.is_empty() && best_is_json {
+        let mut json_sections: Vec<&(usize, String, String, String, bool)> = candidates
+            .iter()
+            .filter(|(score, _, _, _, is_json)| *is_json && *score >= 250)
+            .collect();
+        if json_sections.len() > 1 {
+            // Highest-scoring JSON payload always leads so earlier low-scoring
+            // responses can never crowd out the primary document.
+            json_sections.sort_by_key(|a| std::cmp::Reverse(a.0));
+            if final_title.is_empty() {
+                if let Some(t) = json_sections
+                    .iter()
+                    .find_map(|(_, title, _, _, _)| (!title.is_empty()).then_some(title))
+                {
+                    final_title = t.clone();
+                }
+            }
+            json_sections
+                .into_iter()
+                .take(3)
+                .map(|(_, _, html, _, _)| html.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            primary_html
         }
-    };
-    let section_html = if terms.is_empty() && combined_sections.len() > 1 {
-        combined_sections.join("\n")
     } else {
         primary_html
     };
-    let final_title = if !title.is_empty() {
-        title
-    } else {
-        combined_title
-    };
-    build_fused(dom_html, page_url, &final_title, &section_html, note)
+    build_fused(dom_html, page_url, &final_title, &section_html, final_note)
 }
 
 /// The words a search URL asks about: values of search-query parameters only,
@@ -503,12 +509,21 @@ fn synthesize_openapi(json: &Value, source_url: &str) -> Option<(usize, String, 
     ))
 }
 
+/// True when a string carries reader-facing prose or a link rather than a bare
+/// code, timestamp, hash, or machine token. Non-ASCII text (e.g. CJK) does not
+/// require spaces.
+fn is_substantive_text(text: &str) -> bool {
+    text.starts_with("http://")
+        || text.starts_with("https://")
+        || (text.chars().count() >= 24 && (text.contains(' ') || !text.is_ascii()))
+}
+
 /// Do these records carry something a reader reads? A row is information when it
 /// names something *and* says something about it: a sentence, a description, a
-/// link. Form schemas, field enumerations and status lists name their fields and
-/// nothing else — fusing one wraps a page in its own scaffolding, which is how
-/// Target's search page became a list of input types.
-fn records_carry_content(items: &[Value]) -> bool {
+/// link. Form schemas, field enumerations, UUID/flag lists and status lists name
+/// their fields and nothing else — fusing one wraps a page in its own scaffolding,
+/// which is how Target's search page became a list of input types.
+fn records_carry_content(items: &[Value], min_named: usize) -> bool {
     let mut named = 0usize;
     let mut substantive = 0usize;
     for item in items.iter().filter_map(Value::as_object) {
@@ -524,7 +539,10 @@ fn records_carry_content(items: &[Value]) -> bool {
             .unwrap_or(item);
         let mut has_name = false;
         let mut has_substance = false;
-        for value in row.values() {
+        for (key, value) in row {
+            if is_identifier_key(key) {
+                continue;
+            }
             match value {
                 Value::String(text) => {
                     let text = text.trim();
@@ -533,15 +551,16 @@ fn records_carry_content(items: &[Value]) -> bool {
                     }
                     has_name = true;
                     // A sentence, a description or a link is content; a bare
-                    // identifier, a colour or a field type is not.
-                    if text.chars().count() >= 24 || text.starts_with("http") {
+                    // identifier, a timestamp, a colour or a field type is not.
+                    if is_substantive_text(text) {
                         has_substance = true;
                     }
                 }
                 Value::Array(inner) => {
-                    let substantial = inner.iter().filter_map(Value::as_str).any(|text| {
-                        text.trim().chars().count() >= 24 || text.trim().starts_with("http")
-                    });
+                    let substantial = inner
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|text| is_substantive_text(text.trim()));
                     if substantial {
                         has_substance = true;
                         has_name = true;
@@ -557,12 +576,12 @@ fn records_carry_content(items: &[Value]) -> bool {
             }
         }
     }
-    named >= 3 && substantive * 2 >= named
+    named >= min_named && substantive * 2 >= named
 }
 
-/// Whether a JSON object carries a page: a named field, a nested structure, or
-/// enough prose. A flat map of metrics (a WAF quota reply) does not.
-fn page_like_object(map: &serde_json::Map<String, Value>) -> bool {
+/// Whether a JSON object directly carries a non-empty string under a reader-facing
+/// page field (`title`, `name`, `description`, `text`, `readme`, `author`, ...).
+fn has_page_like_string(map: &serde_json::Map<String, Value>) -> bool {
     const PAGE_LIKE_KEYS: &[&str] = &[
         "display_name",
         "displayName",
@@ -580,23 +599,86 @@ fn page_like_object(map: &serde_json::Map<String, Value>) -> bool {
         "byline",
         "slug",
     ];
-    let named = PAGE_LIKE_KEYS.iter().any(|key| {
+    PAGE_LIKE_KEYS.iter().any(|key| {
         map.get(*key)
             .and_then(Value::as_str)
             .is_some_and(|value| !value.trim().is_empty())
-    });
+    })
+}
+
+/// Whether a JSON object carries a page: a named field, a nested structure, or
+/// enough prose. A flat map of metrics (a WAF quota reply) does not.
+fn page_like_object(map: &serde_json::Map<String, Value>) -> bool {
     let structured = map
         .values()
         .any(|value| value.is_array() || value.is_object());
     // Ids and counters inflate a byte count without being a page; only a named
     // field or a nested structure makes an object page-like.
-    named || structured
+    has_page_like_string(map) || structured
 }
 
-/// A key that only identifies its record: `id`, `rest_id`, `userId`, or one of
-/// GraphQL's reserved `__` names such as `__typename`.
+/// A key that only identifies its record: `id`, `rest_id`, `userId`, `uuid`,
+/// `guid`, `urn`, `cursor`, `etag`, or one of GraphQL's reserved `__` names
+/// such as `__typename`.
 fn is_identifier_key(key: &str) -> bool {
-    key == "id" || key.ends_with("_id") || key.ends_with("Id") || key.starts_with("__")
+    let low = key.to_ascii_lowercase();
+    key.starts_with("__")
+        || key.ends_with("Id")
+        || key.ends_with("ID")
+        || key.ends_with("Uuid")
+        || key.ends_with("UUID")
+        || key.ends_with("Guid")
+        || key.ends_with("GUID")
+        || matches!(
+            low.as_str(),
+            "id" | "uuid" | "guid" | "urn" | "cursor" | "etag"
+        )
+        || low.ends_with("_id")
+        || low.ends_with("_uuid")
+        || low.ends_with("_guid")
+}
+
+/// True when a JSON envelope is a GraphQL error-only response (`errors` present
+/// while `data` is absent, null, or empty).
+fn is_graphql_error_envelope(json: &Value) -> bool {
+    let Some(map) = json.as_object() else {
+        return false;
+    };
+    let has_errors = map
+        .get("errors")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty());
+    if !has_errors {
+        return false;
+    }
+    map.get("data")
+        .is_none_or(|d| d.is_null() || d.as_object().is_some_and(|m| m.is_empty()))
+}
+
+/// True when a prose-less JSON object is a REST / RFC 7807 Problem Details /
+/// GraphQL error or refusal payload returned on HTTP 200 rather than page content.
+fn is_api_error_object(map: &serde_json::Map<String, Value>, has_prose: bool, title: &str) -> bool {
+    if has_prose {
+        return false;
+    }
+    let has_error_field = map.get("error").is_some_and(|v| match v {
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Bool(b) => *b,
+        Value::Object(o) => !o.is_empty(),
+        _ => false,
+    });
+    if has_error_field {
+        return true;
+    }
+    let has_error_status = ["status", "statusCode", "status_code"].iter().any(|k| {
+        map.get(*k)
+            .and_then(Value::as_u64)
+            .is_some_and(|code| (400..=599).contains(&code))
+    });
+    if has_error_status {
+        return true;
+    }
+    !title.is_empty() && crate::contract::refusal_title(title, "").is_some()
 }
 
 pub fn synthesize_json_payload(
@@ -604,6 +686,9 @@ pub fn synthesize_json_payload(
     request_url: &str,
     page_url: &str,
 ) -> Option<(usize, String, String, String)> {
+    if is_graphql_error_envelope(json) {
+        return None;
+    }
     // Unwrap common envelope wrappers (`data`, `result`, `payload`, `data.attributes` JSON:API).
     let target = unwrap_json_envelope(json);
 
@@ -621,7 +706,7 @@ pub fn synthesize_json_payload(
         // rows of ids and counters. It is also not a page through its field
         // *names*: a form schema names its inputs (`textArea`, `select`) and
         // fuses as scaffolding around a page that is already there.
-        if !named || !records_carry_content(items) {
+        if !named || !records_carry_content(items, 2) {
             return None;
         }
         return render_json_array(items, request_url, page_url);
@@ -645,8 +730,10 @@ pub fn synthesize_json_payload(
         "jobPostings",
     ] {
         if let Some(Value::Array(arr)) = map.get(key) {
-            if let Some(built) = render_json_array(arr, request_url, page_url) {
-                return Some(built);
+            if records_carry_content(arr, 2) {
+                if let Some(built) = render_json_array(arr, request_url, page_url) {
+                    return Some(built);
+                }
             }
         }
     }
@@ -690,7 +777,7 @@ pub fn synthesize_json_payload(
                     .iter()
                     .filter_map(Value::as_object)
                     .any(page_like_object)
-                && records_carry_content(items)
+                && records_carry_content(items, 3)
             {
                 if let Some(built) = render_json_array(items, request_url, page_url) {
                     return Some(built);
@@ -774,6 +861,24 @@ pub fn synthesize_json_payload(
             .filter(|s| s.trim().len() >= 80)
             .map(|s| (*k, s.trim()))
     });
+
+    if is_api_error_object(map, prose.is_some(), &title) {
+        return None;
+    }
+
+    let has_dep_sizes = map
+        .get("dependencySizes")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+
+    // An entity object renders only its title, prose, dependencySizes, and flat
+    // scalars — never arbitrary nested objects. An object with no title, no
+    // prose, no dependencySizes, and no reader-facing page field (e.g. an
+    // `/api/config` blob or a GraphQL node whose content sits deeper under
+    // `legacy`/`details`) has nothing to render as a page.
+    if title.is_empty() && prose.is_none() && !has_dep_sizes && !has_page_like_string(map) {
+        return None;
+    }
 
     // Untitled and without prose, a record is a page only through its fields.
     // When most of them are identifiers, what it says is somewhere else.
@@ -1100,7 +1205,8 @@ fn looks_like_html_fragment(body: &str) -> bool {
     if !head.starts_with('<') || head.starts_with("<?xml") {
         return false;
     }
-    let low = head.get(..512).unwrap_or(head).to_ascii_lowercase();
+    let end = head.floor_char_boundary(head.len().min(512));
+    let low = head[..end].to_ascii_lowercase();
     low.contains("<div")
         || low.contains("<section")
         || low.contains("<article")
@@ -1110,12 +1216,14 @@ fn looks_like_html_fragment(body: &str) -> bool {
         || low.contains("<table")
 }
 
-fn visible_fragment_chars(html: &str) -> usize {
+fn visible_fragment_text(html: &str) -> String {
     let cleaned = crate::contract::strip_noise(html);
     let doc = scraper::Html::parse_fragment(&cleaned);
     crate::contract::normalize(&doc.root_element().text().collect::<Vec<_>>().join(" "))
-        .chars()
-        .count()
+}
+
+fn visible_fragment_chars(html: &str) -> usize {
+    visible_fragment_text(html).chars().count()
 }
 
 fn extract_first_heading(html: &str) -> Option<String> {
@@ -1453,5 +1561,155 @@ mod tests {
         .expect("search fusion picks product list");
         assert!(fused_search.html.contains("Sony Wireless Headphones"));
         assert!(!fused_search.html.contains("Downtown Store Location"));
+    }
+
+    #[test]
+    fn config_blobs_error_payloads_and_uuid_scaffolding_arrays_are_refused() {
+        // 1. Untitled config/GraphQL record with more non-id flags than IDs and
+        //    actual content nested deeper must not synthesize as the page.
+        let nested_tweet = serde_json::json!({"data": {"tweet": {"result": {
+            "__typename": "Tweet",
+            "id": "1617979122625712128",
+            "rest_id": "1617979122625712128",
+            "is_translatable": false,
+            "has_birdwatch_notes": false,
+            "can_dm": false,
+            "verified": true,
+            "legacy": {"full_text": "Actual post body lives deeper"}
+        }}}});
+        assert!(synthesize_json_payload(
+            &nested_tweet,
+            "https://api.x.com/graphql",
+            "https://x.com/"
+        )
+        .is_none());
+        let config_blob = serde_json::json!({
+            "status": "ok",
+            "version": 2,
+            "cache_ttl": 300,
+            "region": "us-east-1",
+            "authenticated": false,
+            "flags": {"dark_mode": true}
+        });
+        assert!(synthesize_json_payload(
+            &config_blob,
+            "https://api.test/config",
+            "https://a.test/"
+        )
+        .is_none());
+
+        // 2. HTTP 200 API error envelopes (RFC 7807 Problem Details, REST error,
+        //    GraphQL error-only) must never synthesize as content.
+        for err_json in [
+            serde_json::json!({
+                "title": "Forbidden",
+                "status": 403,
+                "detail": "You do not have permission to view this resource.",
+                "type": "about:blank"
+            }),
+            serde_json::json!({
+                "name": "UnauthorizedError",
+                "error": "Unauthorized",
+                "code": "AUTH_REQUIRED",
+                "message": "Sign in to continue reading."
+            }),
+            serde_json::json!({
+                "errors": [{"message": "Rate limit exceeded for anonymous viewer"}],
+                "data": null
+            }),
+        ] {
+            assert!(
+                synthesize_json_payload(&err_json, "https://api.test/v1", "https://a.test/")
+                    .is_none(),
+                "API error payload should be refused: {err_json}"
+            );
+        }
+
+        // 3. Named wrapper arrays of bare labels/UUIDs/timestamps must not bypass
+        //    records_carry_content.
+        let uuid_flags = serde_json::json!({
+            "items": (1..=15).map(|i| serde_json::json!({
+                "id": format!("550e8400-e29b-41d4-a716-4466554400{i:02}"),
+                "name": format!("feature_flag_{i}"),
+                "updated_at": "2026-12-29T12:00:00.000Z"
+            })).collect::<Vec<_>>()
+        });
+        assert!(
+            synthesize_json_payload(&uuid_flags, "https://api.test/flags", "https://a.test/")
+                .is_none()
+        );
+
+        // Negative: a real 2-item named collection with prose descriptions still works,
+        // and a real documentation entity discussing HTTP 403 errors with prose still works.
+        let real_list = serde_json::json!({
+            "hits": [
+                {"title": "Rust 1.90 release notes", "description": "Highlights of the latest compiler and standard library changes."},
+                {"title": "Cargo resolver updates", "description": "Improved workspace dependency unification and offline lockfile speed."}
+            ]
+        });
+        assert!(
+            synthesize_json_payload(&real_list, "https://api.test/news", "https://a.test/")
+                .is_some()
+        );
+        let doc_about_403 = serde_json::json!({
+            "title": "Handling HTTP 403 Forbidden Responses",
+            "status": 403,
+            "readme": "When an upstream API answers with HTTP 403 Forbidden, verify credentials, token scopes, and origin rules before retrying the call. ".repeat(2)
+        });
+        assert!(synthesize_json_payload(
+            &doc_about_403,
+            "https://api.test/docs/403",
+            "https://a.test/"
+        )
+        .is_some());
+    }
+
+    #[test]
+    fn transcript_fusion_never_drops_highest_scoring_candidate_or_fuses_wall_fragment() {
+        let empty_dom =
+            "<html><head><title>App</title></head><body><div id=\"root\"></div></body></html>";
+        // Three early low-scoring JSON objects followed by the actual primary document
+        // must keep the primary document rather than dropping it at the 3-section cap.
+        let small = |name: &str| {
+            serde_json::json!({
+                "name": name,
+                "version": "1.0.0",
+                "license": "MIT",
+                "owner": "acme",
+                "visibility": "public"
+            })
+            .to_string()
+        };
+        let primary_readme = serde_json::json!({
+            "name": "primary-widget",
+            "version": "4.2.0",
+            "readme": "# Primary Documentation\n\nDetailed architectural overview explaining every configuration knob and runtime invariant. ".repeat(4)
+        })
+        .to_string();
+        let entries = vec![
+            transcript_entry("https://api.test/a", &small("aux-one")),
+            transcript_entry("https://api.test/b", &small("aux-two")),
+            transcript_entry("https://api.test/c", &small("aux-three")),
+            transcript_entry("https://api.test/primary", &primary_readme),
+        ];
+        let fused = fuse_dom_and_transcript(empty_dom, "https://a.test/pkg", &entries)
+            .expect("fused primary");
+        assert!(
+            fused.html.contains("Detailed architectural overview"),
+            "highest-scoring JSON candidate must not be crowded out: {}",
+            fused.html
+        );
+
+        // An HTML fragment that is actually a login or access-denied stub must be refused.
+        let wall_frag = "<div><h1>Access Denied</h1><p>You don't have permission to access this resource on this server. Please contact support with reference number 18.a5f43717.1794020675.1e1ea2d1 for assistance.</p></div>";
+        assert!(
+            fuse_dom_and_transcript(
+                empty_dom,
+                "https://a.test/docs",
+                &[transcript_entry("https://api.test/frag.html", wall_frag)],
+            )
+            .is_none(),
+            "refusal HTML fragment must not fuse as content"
+        );
     }
 }

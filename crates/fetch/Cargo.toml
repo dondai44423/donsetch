@@ -42,3 +42,8 @@ ego-tree = "0.11"
 # Public Suffix List (already pinned in the workspace lockfile) for RFC 6265
 # eTLD+1 cookie boundaries (github.io, pages.dev, co.uk, etc.).
 psl = "=2.1.282"
+
+[lints.clippy]
+# Release builds use panic = "abort"; raw eprintln! aborts on EPIPE when an
+# MCP host closes stderr. Always use `let _ = writeln!(std::io::stderr(), ...)`.
+print_stderr = "deny"

@@ -354,7 +354,12 @@ impl MinedContract {
             }
             BlueprintKind::HtmlFragment => {
                 let trimmed = body.trim();
-                if !trimmed.starts_with('<') {
+                let prefix_end = trimmed.floor_char_boundary(trimmed.len().min(32));
+                if !trimmed.starts_with('<')
+                    || trimmed[..prefix_end]
+                        .to_ascii_lowercase()
+                        .starts_with("<!doctype")
+                {
                     return Err(shape());
                 }
                 let stripped = crate::contract::strip_noise(trimmed);
@@ -367,12 +372,19 @@ impl MinedContract {
                     return Err(shape());
                 }
                 let heading_sel = scraper::Selector::parse("h1, h2, title").ok();
-                let title = heading_sel
+                let heading = heading_sel
                     .as_ref()
                     .and_then(|sel| parsed.select(sel).next())
                     .map(|el| crate::contract::normalize(&el.text().collect::<Vec<_>>().join(" ")))
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| host.to_string());
+                    .filter(|s| !s.is_empty());
+                if crate::contract::is_wall_or_error_fragment(
+                    trimmed,
+                    heading.as_deref().unwrap_or_default(),
+                    &plain_text,
+                ) {
+                    return Err("the fragment is a wall, login, or outage page".into());
+                }
+                let title = heading.unwrap_or_else(|| host.to_string());
                 let html = format!(
                     "<!DOCTYPE html><html><head><title>{}</title></head><body><main>{}</main></body></html>",
                     escape_html_text(&title),
@@ -2423,5 +2435,72 @@ mod tests {
         assert_eq!(mined.kind, BlueprintKind::Collection);
         assert_eq!(mined.array_path, vec!["jobPostings".to_string()]);
         assert_eq!(mined.url_field, Some(vec!["url".to_string()]));
+    }
+
+    #[test]
+    fn html_fragment_replay_rejects_wall_login_and_full_doctype_pages() {
+        let contract = MinedContract {
+            kind: BlueprintKind::HtmlFragment,
+            host: "docs.example".into(),
+            identity: "chrome-local".into(),
+            shape: "/components/*".into(),
+            method: "GET".into(),
+            url: "https://docs.example/fragments/{{0}}.html".into(),
+            min_items: 1,
+            ..Default::default()
+        };
+        let denied = "<div><h1>Access Denied</h1><p>You don't have permission to access this resource on this server. Reference #18.a5f43717.1794020675.1e1ea2d1.</p></div>";
+        assert!(
+            contract
+                .extract_payload(
+                    denied,
+                    "https://docs.example/fragments/btn.html",
+                    "https://docs.example/components/btn",
+                    "docs.example",
+                )
+                .is_err(),
+            "access-denied HTML fragment must break replay"
+        );
+        let login = "<div><h2>Sign in to continue</h2><form><input type='password' name='pw'><p>Please enter your account password to continue reading internal documentation pages.</p></form></div>";
+        assert!(
+            contract
+                .extract_payload(
+                    login,
+                    "https://docs.example/fragments/btn.html",
+                    "https://docs.example/components/btn",
+                    "docs.example",
+                )
+                .is_err(),
+            "login HTML fragment must break replay"
+        );
+        let full_doc = format!(
+            "<!DOCTYPE html><html><body><p>{}</p></body></html>",
+            "Full document returned instead of fragment. ".repeat(5)
+        );
+        assert!(
+            contract
+                .extract_payload(
+                    &full_doc,
+                    "https://docs.example/fragments/btn.html",
+                    "https://docs.example/components/btn",
+                    "docs.example",
+                )
+                .is_err(),
+            "full <!DOCTYPE html> redirect must break HtmlFragment replay"
+        );
+        // Negative: genuine documentation fragment still replays cleanly.
+        let good = format!(
+            "<div class=\"docs\"><h2>Button API</h2><p>{}</p></div>",
+            "Buttons trigger actions when activated and support disabled and focus states cleanly. "
+                .repeat(3)
+        );
+        assert!(contract
+            .extract_payload(
+                &good,
+                "https://docs.example/fragments/btn.html",
+                "https://docs.example/components/btn",
+                "docs.example",
+            )
+            .is_ok());
     }
 }

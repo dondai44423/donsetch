@@ -1,4 +1,5 @@
 //! The fetch layer's dev CLI: carried identity and state.
+#![allow(clippy::print_stderr)]
 //!
 //! Commands
 //!   fetch <url>          one encounter, portfolio selection, state spent/earned

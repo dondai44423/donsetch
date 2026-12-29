@@ -1394,13 +1394,15 @@ pub fn mint_within(
     mint_within_via_policy(limits, url, html, identity, cookie_header, None, true)
 }
 
-fn document_text_len(html: &str) -> usize {
+fn document_text_len(document: &scraper::Html) -> usize {
     use scraper::Node;
-    fn walk(node: ego_tree::NodeRef<'_, Node>, total: &mut usize) {
+    let mut total = 0usize;
+    let mut stack = vec![document.tree.root()];
+    while let Some(node) = stack.pop() {
         for child in node.children() {
             match child.value() {
                 Node::Text(text) => {
-                    *total += text.text.chars().filter(|c| !c.is_whitespace()).count();
+                    total += text.text.chars().filter(|c| !c.is_whitespace()).count();
                 }
                 Node::Element(element) => {
                     if matches!(element.name(), "script" | "style" | "noscript" | "template") {
@@ -1411,15 +1413,12 @@ fn document_text_len(html: &str) -> usize {
                     }) {
                         continue;
                     }
-                    walk(child, total);
+                    stack.push(child);
                 }
-                _ => walk(child, total),
+                _ => stack.push(child),
             }
         }
     }
-    let document = scraper::Html::parse_document(html);
-    let mut total = 0usize;
-    walk(document.tree.root(), &mut total);
     total
 }
 
@@ -1434,6 +1433,7 @@ struct PrefetchBoard {
     ready: std::sync::Condvar,
     async_ready: tokio::sync::Notify,
     closed: std::sync::atomic::AtomicBool,
+    cancel: crate::http::Cancel,
 }
 
 impl PrefetchBoard {
@@ -1443,6 +1443,7 @@ impl PrefetchBoard {
             ready: std::sync::Condvar::new(),
             async_ready: tokio::sync::Notify::new(),
             closed: std::sync::atomic::AtomicBool::new(false),
+            cancel: crate::http::Cancel::new(),
         }
     }
 
@@ -1507,6 +1508,7 @@ impl PrefetchBoard {
 
     fn close(&self) {
         self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.cancel.cancel();
         self.ready.notify_all();
         self.async_ready.notify_waiters();
     }
@@ -1625,13 +1627,18 @@ fn start_prefetch(
             }
             return;
         };
-        let Ok(wire) = Wire::guarded(identity, &guard, proxy.as_deref()) else {
+        let policy = crate::http::Policy {
+            cancel: Some(board_bg.cancel.clone()),
+            ..crate::http::Policy::default()
+        };
+        let Ok(wire_handle) =
+            crate::http::WireHandle::guarded(identity, &guard, proxy.as_deref(), policy)
+        else {
             for (url, _, _) in &targets {
                 board_bg.finish_one(url, None);
             }
             return;
         };
-        let wire_handle = wire.handle();
         let page_host = Arc::new(page_host);
         let origin = Arc::new(origin);
         let page_url = Arc::new(page_url);
@@ -1965,8 +1972,11 @@ fn run_within(
         None => (url.to_string(), false),
     };
 
-    let should_run_content =
-        mode == Mode::Content && (is_shell || document_text_len(html) < text_target);
+    let should_run_content = mode == Mode::Content
+        && (is_shell
+            || content_doc
+                .as_ref()
+                .is_some_and(|doc| document_text_len(doc) < text_target));
     let prefetch = if should_run_content {
         content_doc.as_ref().and_then(|doc| {
             start_prefetch(

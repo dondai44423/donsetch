@@ -198,7 +198,8 @@ impl State {
     pub fn load_from(path: &std::path::Path) -> Self {
         let raw = read_state(path).unwrap_or_else(|e| {
             if e.kind() != std::io::ErrorKind::NotFound {
-                eprintln!("fetch state read failed: {e}");
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "fetch state read failed: {e}");
             }
             String::new()
         });
@@ -1214,7 +1215,7 @@ pub(crate) fn cookie_storage_target(
 
 /// True when a cookie stored under `stored_host` with `cookie_domain` may be
 /// sent to `request_host` (RFC 6265 §5.1.3).
-fn cookie_domain_matches(
+pub(crate) fn cookie_domain_matches(
     cookie_domain: Option<&str>,
     stored_host: &str,
     request_host: &str,
@@ -1357,7 +1358,8 @@ impl State {
         known: Option<FileStamp>,
     ) -> (State, Option<FileStamp>) {
         if let Err(e) = state_directory(path) {
-            eprintln!("fetch state directory unavailable: {e}");
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "fetch state directory unavailable: {e}");
             return (self.clone(), None);
         }
         let _lock = FileLock::take(path);
@@ -1522,14 +1524,16 @@ pub(crate) fn write_replacing(path: &std::path::Path, bytes: &[u8]) -> bool {
     let mut file = match opts.create_new(true).write(true).open(&temporary) {
         Ok(file) => file,
         Err(e) => {
-            eprintln!("fetch cache temporary file: {e}");
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "fetch cache temporary file: {e}");
             return false;
         }
     };
     let result = std::io::Write::write_all(&mut file, bytes);
     drop(file);
     if let Err(e) = result {
-        eprintln!("fetch cache write: {e}");
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "fetch cache write: {e}");
         let _ = std::fs::remove_file(&temporary);
         return false;
     }
@@ -1917,7 +1921,12 @@ mod tests {
             for _ in 0..5 {
                 job();
             }
-            eprintln!("  {label}: {:.1} ms", at.elapsed().as_secs_f64() * 200.0);
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr(),
+                "  {label}: {:.1} ms",
+                at.elapsed().as_secs_f64() * 200.0
+            );
         };
         let probe = current.clone();
         time("clone", &mut || drop(probe.clone()));
@@ -1934,7 +1943,9 @@ mod tests {
         time("stamp", &mut || {
             let _ = FileStamp::of(&path);
         });
-        eprintln!(
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr(),
             "state file {} KB, {:.1} ms per learning fetch (clone, absorb, merge, write)",
             bytes / 1024,
             started.elapsed().as_secs_f64() * 1000.0 / rounds as f64

@@ -103,6 +103,25 @@ pub struct WireHandle {
     policy: Policy,
 }
 
+impl WireHandle {
+    /// Standalone guarded async handle that runs on the caller's Tokio runtime
+    /// without allocating an extra owned runtime.
+    pub fn guarded(
+        identity: &Identity,
+        guard: &Arc<Guard>,
+        proxy: Option<&str>,
+        policy: Policy,
+    ) -> Result<Self, String> {
+        let client = build_client(identity, Some(guard), proxy, true, false)?;
+        Ok(Self {
+            client,
+            max_body: Some(guard.limits.response_body_max),
+            guarded: Some(Arc::clone(guard)),
+            policy,
+        })
+    }
+}
+
 /// Chrome's header order for a subresource on HTTP/2, measured from the
 /// reference browser (scripts, `fetch` and XHR). Author headers sit after
 /// `sec-ch-ua-platform`; `origin` sits before the fetch metadata on a request
@@ -491,10 +510,126 @@ pub fn default_hop(next: &str) -> Hop {
     }
 }
 
+/// A validated cookie recorded on one redirect hop, paired with the RFC 6265
+/// storage bucket (`bucket`) and normalized domain (`None` = host-only).
+struct ChainCookie {
+    bucket: String,
+    normalized_domain: Option<String>,
+    cookie: SetCookie,
+}
+
+impl ChainCookie {
+    fn from_hop(url: &str, cookie: SetCookie) -> Option<Self> {
+        let parsed = url::Url::parse(url).ok()?;
+        let host = parsed.host_str()?.to_ascii_lowercase();
+        let is_https = parsed.scheme() == "https";
+        // RFC 6265bis §5.6: non-HTTPS origins may never set __Secure- / __Host- cookies.
+        if !is_https && (cookie.name.starts_with("__Secure-") || cookie.name.starts_with("__Host-"))
+        {
+            return None;
+        }
+        if !crate::state::cookie_prefix_valid_parts(
+            &cookie.name,
+            cookie.secure,
+            cookie.domain.as_deref(),
+            cookie.path.as_deref(),
+        ) {
+            return None;
+        }
+        let (bucket, normalized_domain) =
+            crate::state::cookie_storage_target(&host, cookie.domain.as_deref())?;
+        Some(Self {
+            bucket,
+            normalized_domain,
+            cookie,
+        })
+    }
+
+    fn applies_to_host(&self, target_host: &str) -> bool {
+        if self.normalized_domain.is_none() {
+            self.bucket == target_host
+        } else {
+            crate::state::cookie_domain_matches(
+                self.normalized_domain.as_deref(),
+                &self.bucket,
+                target_host,
+            )
+        }
+    }
+}
+
+/// Build the `Cookie` header for a redirect hop at `url`: starts from `base`
+/// (pre-chain cookies for that hop) and applies every matching cookie set on
+/// earlier hops of this redirect chain in chronological order, honoring RFC
+/// 6265 host/domain matching (including `http -> https`, `apex -> www`, and
+/// `Domain=.site.com` across subdomains), `Secure`, `Path`, and expiration.
+fn chain_cookie_header(base: Option<&str>, chain: &[ChainCookie], url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok();
+    let target_host = parsed
+        .as_ref()
+        .and_then(|u| u.host_str())
+        .map(str::to_ascii_lowercase);
+    let path = parsed.as_ref().map(|u| u.path()).unwrap_or("/");
+    let is_https = parsed.as_ref().is_some_and(|u| u.scheme() == "https");
+    let mut jar: Vec<(String, String)> = base
+        .unwrap_or_default()
+        .split(';')
+        .filter_map(|pair| {
+            let (name, value) = pair.trim().split_once('=')?;
+            Some((name.to_string(), value.to_string()))
+        })
+        .collect();
+    let now = unix_now();
+    if let Some(ref host) = target_host {
+        for entry in chain {
+            if !entry.applies_to_host(host) {
+                continue;
+            }
+            if entry.cookie.secure && !is_https {
+                continue;
+            }
+            if !crate::state::path_matches(entry.cookie.path.as_deref(), path) {
+                continue;
+            }
+            jar.retain(|(name, _)| name != &entry.cookie.name);
+            if entry
+                .cookie
+                .expires_unix
+                .is_none_or(|expires| expires > now)
+            {
+                jar.push((entry.cookie.name.clone(), entry.cookie.value.clone()));
+            }
+        }
+    }
+    (!jar.is_empty()).then(|| {
+        jar.iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    })
+}
+
+/// Cookies from `chain` that belong to the chain's final host (never leaking
+/// host-only or foreign-origin cookies from earlier hops onto another host).
+fn chain_cookies_for_host(chain: Vec<ChainCookie>, final_url: &str) -> Vec<SetCookie> {
+    let Some(final_host) = url::Url::parse(final_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+    else {
+        return Vec::new();
+    };
+    chain
+        .into_iter()
+        .filter(|entry| entry.applies_to_host(&final_host))
+        .map(|entry| entry.cookie)
+        .collect()
+}
+
 /// The `Cookie` header of a redirect hop: the request's own (for the initial
 /// origin), with what the earlier hops of this `(host, scheme)` set applied in
 /// order (a later value replaces an earlier one; an expired one removes it),
 /// respecting `Secure` and RFC 6265 §5.1.4 path boundaries.
+#[cfg(test)]
 fn hop_cookie_header(original: Option<&str>, set: &[SetCookie], url: &str) -> Option<String> {
     let parsed = url::Url::parse(url).ok();
     let host = parsed
@@ -1222,9 +1357,7 @@ impl Wire {
         let mut url = call.url.to_string();
         let mut method = call.method.to_string();
         let mut body = call.body;
-        let mut kept: Vec<SetCookie> = Vec::new();
-        let mut hop_jars: std::collections::HashMap<(String, String), Vec<SetCookie>> =
-            std::collections::HashMap::new();
+        let mut chain_cookies: Vec<ChainCookie> = Vec::new();
         let mut downgraded_to_get = false;
         let mut hop_sec_fetch_site: Option<&str> = extra
             .iter()
@@ -1246,19 +1379,19 @@ impl Wire {
             let here = host_and_scheme(&url);
             let same = here.is_some() && here == first;
             let same_origin = first_origin.is_some() && origin_tuple(&url) == first_origin;
-            // A browser's next hop carries what the redirect just set on that
-            // same `(host, scheme)` — including after `http -> https` or
-            // `apex -> www` transitions — without leaking across origins.
-            let hop_cookie = if same && hop > 0 {
-                hop_cookie_header(call.cookie, &kept, &url)
-            } else if same {
+            // A browser's next hop carries pre-existing cookies for that target
+            // overlaid with matching RFC 6265 cookies set on earlier hops of
+            // this redirect chain — preserving cookies across `http -> https`,
+            // `apex -> www`, and subdomain hops without leaking across origins.
+            let hop_cookie = if hop == 0 {
                 call.cookie.map(str::to_string)
             } else {
-                let stored_for_hop = policy.hop_cookies.as_ref().and_then(|lookup| lookup(&url));
-                match here.as_ref().and_then(|k| hop_jars.get(k)) {
-                    Some(jar) => hop_cookie_header(stored_for_hop.as_deref(), jar, &url),
-                    None => stored_for_hop,
-                }
+                let base = if same {
+                    call.cookie.map(str::to_string)
+                } else {
+                    policy.hop_cookies.as_ref().and_then(|lookup| lookup(&url))
+                };
+                chain_cookie_header(base.as_deref(), &chain_cookies, &url)
             };
             let mut owned_headers: Vec<(String, String)> = Vec::new();
             let headers: Vec<(&str, &str)> = if hop == 0 {
@@ -1318,13 +1451,10 @@ impl Wire {
                 },
                 left,
             )?;
-            if same {
-                kept.append(&mut response.cookies);
-            } else if let Some(ref key) = here {
-                hop_jars
-                    .entry(key.clone())
-                    .or_default()
-                    .append(&mut response.cookies);
+            for cookie in response.cookies.drain(..) {
+                if let Some(entry) = ChainCookie::from_hop(&url, cookie) {
+                    chain_cookies.push(entry);
+                }
             }
             let location = response
                 .headers
@@ -1342,11 +1472,7 @@ impl Wire {
                 _ => None,
             };
             let Some(next) = next else {
-                response.cookies = if same {
-                    kept
-                } else {
-                    here.and_then(|k| hop_jars.remove(&k)).unwrap_or_default()
-                };
+                response.cookies = chain_cookies_for_host(chain_cookies, &response.url);
                 response.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
                 return Ok(response);
             };
@@ -1360,11 +1486,7 @@ impl Wire {
             match verdict {
                 Hop::Follow => {}
                 Hop::Stop => {
-                    response.cookies = if same {
-                        kept
-                    } else {
-                        here.and_then(|k| hop_jars.remove(&k)).unwrap_or_default()
-                    };
+                    response.cookies = chain_cookies_for_host(chain_cookies, &response.url);
                     response.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
                     return Ok(response);
                 }
@@ -1808,6 +1930,70 @@ mod describe_tests {
             hop_cookie_header(None, &set, "https://a.test/docs/guide").as_deref(),
             Some("docs=1; sec=2")
         );
+    }
+
+    #[test]
+    fn redirect_chain_preserves_cookies_across_scheme_and_subdomain_hops_without_cross_site_leaks()
+    {
+        use super::{chain_cookie_header, chain_cookies_for_host, ChainCookie, SetCookie};
+        let mk = |name: &str, value: &str, domain: Option<&str>, secure: bool| SetCookie {
+            name: name.into(),
+            value: value.into(),
+            domain: domain.map(str::to_string),
+            path: Some("/".into()),
+            expires_unix: None,
+            secure,
+            http_only: false,
+        };
+        let mut chain = Vec::new();
+        // 1. http -> https on same host keeps host-only cookie, rejects __Secure- on http.
+        if let Some(c) =
+            ChainCookie::from_hop("http://example.com/", mk("http_sid", "a1", None, false))
+        {
+            chain.push(c);
+        }
+        assert!(
+            ChainCookie::from_hop(
+                "http://example.com/",
+                mk("__Secure-forged", "bad", None, true)
+            )
+            .is_none(),
+            "plain HTTP hop must not mint __Secure- cookies"
+        );
+        // 2. apex -> www and auth -> www share Domain=.example.com cookie.
+        if let Some(c) = ChainCookie::from_hop(
+            "https://auth.example.com/login",
+            mk("sso", "tok9", Some(".example.com"), true),
+        ) {
+            chain.push(c);
+        }
+        // Host-only cookie on auth.example.com must NOT leak to www.example.com.
+        if let Some(c) = ChainCookie::from_hop(
+            "https://auth.example.com/login",
+            mk("auth_only", "priv", None, true),
+        ) {
+            chain.push(c);
+        }
+
+        assert_eq!(
+            chain_cookie_header(None, &chain, "https://example.com/home").as_deref(),
+            Some("http_sid=a1; sso=tok9")
+        );
+        assert_eq!(
+            chain_cookie_header(None, &chain, "https://www.example.com/home").as_deref(),
+            Some("sso=tok9")
+        );
+        // Plain HTTP must not receive Secure sso cookie.
+        assert_eq!(
+            chain_cookie_header(None, &chain, "http://www.example.com/home"),
+            None
+        );
+        // Unrelated site receives nothing.
+        assert_eq!(chain_cookie_header(None, &chain, "https://evil.org/"), None);
+
+        let returned = chain_cookies_for_host(chain, "https://www.example.com/home");
+        let names: Vec<&str> = returned.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["sso"]);
     }
 
     #[test]

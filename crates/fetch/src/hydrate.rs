@@ -385,6 +385,10 @@ fn is_unhydrated_next_data(raw: &str) -> bool {
     let Ok(val) = serde_json::from_str::<Value>(raw) else {
         return false;
     };
+    is_unhydrated_next_data_value(&val)
+}
+
+fn is_unhydrated_next_data_value(val: &Value) -> bool {
     let Some(page_props) = val
         .get("props")
         .and_then(|p| p.get("pageProps"))
@@ -1095,6 +1099,12 @@ const NOISE_COLLECTION_KEYS: &[&str] = &[
     "megamenu",
     "sitemap",
     "sitelinks",
+    "consent",
+    "cookies",
+    "analytics",
+    "telemetry",
+    "tracking",
+    "errors",
 ];
 
 fn is_noise_path(path: &[String]) -> bool {
@@ -1104,7 +1114,7 @@ fn is_noise_path(path: &[String]) -> bool {
     })
 }
 
-type CollectionRow = (String, String, Option<String>);
+type CollectionRow = (String, String, Option<String>, bool);
 
 fn render_inline_candidate(
     source_name: &str,
@@ -1118,7 +1128,7 @@ fn render_inline_candidate(
             .get("props")
             .and_then(|p| p.get("pageProps"))
             .and_then(Value::as_object)?;
-        if props.is_empty() || props.values().all(Value::is_null) {
+        if props.is_empty() || is_unhydrated_next_data_value(value) {
             return None;
         }
     }
@@ -1139,19 +1149,20 @@ fn render_inline_candidate(
         if rows.len() < 3 {
             continue;
         }
-        // A menu is a list of labels; a page's rows point somewhere or say
-        // something. A collection whose rows are bare names is the site's
-        // navigation shipped as JSON, and materializing it hides the page.
+        // A menu or UUID-only config list is a list of labels; a page's rows
+        // carry an explicit link or descriptive detail. Synthesizing a fallback
+        // child URL from `id` must not turn bare `{id, name}` config records
+        // into an informative collection.
         let informative = rows
             .iter()
-            .filter(|(_, detail, url)| url.is_some() || !detail.is_empty())
+            .filter(|(_, detail, _, explicit_url)| *explicit_url || !detail.is_empty())
             .count();
         if informative * 2 < rows.len() {
             continue;
         }
         let total_chars: usize = rows
             .iter()
-            .map(|(t, d, _)| t.chars().count() + d.chars().count())
+            .map(|(t, d, _, _)| t.chars().count() + d.chars().count())
             .sum();
         if total_chars < 90 {
             continue;
@@ -1207,7 +1218,7 @@ fn render_inline_candidate(
             body_html.push_str(&format!("<h1>{}</h1>\n<ul>\n", escape_html(&heading)));
             let mut sample = Vec::new();
             let mut sample_urls = Vec::new();
-            for (title, detail, url) in &rows {
+            for (title, detail, url, _) in &rows {
                 if sample.len() < 5 {
                     sample.push(title.clone());
                 }
@@ -1501,21 +1512,28 @@ fn extract_collection_rows(elements: &[Value], page_url: &str) -> Vec<Collection
             }
         }
 
-        let item_url = URL_KEYS
+        let explicit_url = URL_KEYS
             .iter()
             .find_map(|k| obj.get(*k).and_then(Value::as_str))
             .and_then(|raw| resolve_item_url(raw, page_url))
-            .or_else(|| {
-                // Common SPA pattern (e.g., Ashby job postings): each item has UUID `id`
-                // and mounts directly under `<page_url>/<id>`.
-                obj.get("id")
-                    .and_then(Value::as_str)
-                    .filter(|id| looks_like_route_id(id))
-                    .and_then(|id| join_child_segment(page_url, id))
-            })
             .filter(|u| seen_urls.insert(u.clone()));
+        let has_explicit_url = explicit_url.is_some();
+        let item_url = explicit_url.or_else(|| {
+            // Common SPA pattern (e.g., Ashby job postings): each item has UUID `id`
+            // and mounts directly under `<page_url>/<id>`.
+            obj.get("id")
+                .and_then(Value::as_str)
+                .filter(|id| looks_like_route_id(id))
+                .and_then(|id| join_child_segment(page_url, id))
+                .filter(|u| seen_urls.insert(u.clone()))
+        });
 
-        out.push((title.to_string(), details.join(" · "), item_url));
+        out.push((
+            title.to_string(),
+            details.join(" · "),
+            item_url,
+            has_explicit_url,
+        ));
     }
     out
 }
@@ -1812,5 +1830,40 @@ mod tests {
         assert!(!is_telemetry_url(
             "https://media.licdn.com/dms/image/v2/photo"
         ));
+    }
+
+    #[test]
+    fn inline_materializer_rejects_unhydrated_next_data_with_booleans_and_uuid_only_config_lists() {
+        // Unhydrated __NEXT_DATA__ carrying boolean flags alongside null initialResult
+        // must be skipped even if other top-level Next.js fields contain object arrays.
+        let unhydrated_next = r#"<!doctype html><html><head><title>App</title></head><body>
+            <div id="__next"></div>
+            <script id="__NEXT_DATA__" type="application/json">{
+                "props":{"pageProps":{"initialResult":null,"isMobile":false}},
+                "runtimeLists":[{"title":"Link One","url":"/one","description":"Side menu link one"},
+                                {"title":"Link Two","url":"/two","description":"Side menu link two"},
+                                {"title":"Link Three","url":"/three","description":"Side menu link three"}]
+            }</script>
+        </body></html>"#;
+        assert!(
+            materialize_inline_state(unhydrated_next, "https://app.test/pkg/react").is_none(),
+            "unhydrated __NEXT_DATA__ with boolean flags must not materialize"
+        );
+
+        // Bare {id, name} UUID config list without explicit URLs or details must not
+        // self-qualify as informative content through synthesized child route IDs.
+        let uuid_config = r#"<!doctype html><html><head><title>App</title></head><body>
+            <div id="root"></div>
+            <script>window.__INITIAL_STATE__ = {"catalog":[
+                {"id":"11111111-2222-3333-4444-555555555551","name":"Experiment Alpha Variant"},
+                {"id":"11111111-2222-3333-4444-555555555552","name":"Experiment Beta Variant"},
+                {"id":"11111111-2222-3333-4444-555555555553","name":"Experiment Gamma Variant"},
+                {"id":"11111111-2222-3333-4444-555555555554","name":"Experiment Delta Variant"}
+            ]};</script>
+        </body></html>"#;
+        assert!(
+            materialize_inline_state(uuid_config, "https://app.test/page").is_none(),
+            "bare UUID+name list without details or explicit URLs must not materialize"
+        );
     }
 }

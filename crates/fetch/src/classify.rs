@@ -394,7 +394,10 @@ pub fn classify(evidence: Evidence<'_>) -> Verdict {
 
     // A document whose only way forward is a login form needs a session, not a
     // program and not another identity.
-    if lower.contains("type=\"password\"") || lower.contains("type=password") {
+    if lower.contains("type=\"password\"")
+        || lower.contains("type='password'")
+        || lower.contains("type=password")
+    {
         found.push("login form".into());
         return Verdict {
             class: Class::WallState,

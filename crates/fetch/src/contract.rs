@@ -295,6 +295,36 @@ fn gate_page(title: &str, text: &str) -> Option<&'static str> {
     None
 }
 
+/// True when an HTML fragment (from wire transcript fusion or `HtmlFragment`
+/// replay) is actually a login form, refusal/interstitial, human-verification
+/// check, gate page, or short outage notice rather than real page content.
+pub(crate) fn is_wall_or_error_fragment(html: &str, heading: &str, plain_text: &str) -> bool {
+    let low_html = html.to_ascii_lowercase();
+    if low_html.contains("type=\"password\"")
+        || low_html.contains("type='password'")
+        || low_html.contains("type=password")
+    {
+        return true;
+    }
+    if gate_page(heading, plain_text).is_some() {
+        return true;
+    }
+    if plain_text.chars().count() <= HUMAN_ASK_TEXT_MAX {
+        if refusal_title(heading, heading).is_some() || refusal_page(html).is_some() {
+            return true;
+        }
+        let folded = fold_quotes(&format!("{heading} {plain_text}").to_lowercase());
+        if crate::classify::ASKS_HUMAN
+            .iter()
+            .any(|phrase| folded.contains(*phrase))
+            || OUTAGE_PHRASES.iter().any(|phrase| folded.contains(*phrase))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Typographic quotes as their ASCII forms, so `you’re` matches `you're`.
 pub(crate) fn fold_quotes(text: &str) -> String {
     text.replace(['\u{2019}', '\u{2018}', '\u{02bc}'], "'")
@@ -428,7 +458,10 @@ fn is_complete_small_static_page(
         return false;
     }
     let lower = body.to_ascii_lowercase();
-    if lower.contains("type=\"password\"") || lower.contains("type=password") {
+    if lower.contains("type=\"password\"")
+        || lower.contains("type='password'")
+        || lower.contains("type=password")
+    {
         return false;
     }
     if crate::classify::REFUSALS
