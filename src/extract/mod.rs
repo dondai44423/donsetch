@@ -12,6 +12,7 @@
 mod amount;
 pub mod blocks;
 pub mod charset;
+mod embedded;
 pub mod fallback;
 pub mod feed;
 pub mod focus;
@@ -674,7 +675,18 @@ pub fn extract(
         None
     };
 
-    let extracted = downstream(
+    // The whole text, before focus or a length limit cuts it.
+    let shown = neutral_identity.clone().unwrap_or_else(|| {
+        let mut text = meta.description.clone().unwrap_or_default();
+        for block in &all_blocks {
+            text.push(' ');
+            text.push_str(&block.body_text());
+        }
+        text
+    });
+    let unread = |shown: &str| embedded::unread_prose(&doc, &meta, url, shown);
+
+    let mut extracted = downstream(
         &meta,
         all_blocks,
         raw_len,
@@ -723,6 +735,12 @@ pub fn extract(
         // a WAF quota/config blob mined out of a page is not the page.
         js.thin = !verdict.is_content() || metric_table(&js.markdown);
         js.page = Some(verdict);
+        // The rescue can recover a summary and leave the article behind.
+        if !js.thin
+            && let Some(whole) = jsdata::extract(&html_text, url, &ExtractOptions::default())
+        {
+            js.partial = unread(&whole.markdown);
+        }
         return Ok(js);
     }
 
@@ -753,7 +771,13 @@ pub fn extract(
         // The fallback reads the same document: its verdict holds.
         fb.thin = !page.verdict.is_content();
         fb.page = Some(page.verdict);
+        if !fb.thin {
+            fb.partial = unread(&shown);
+        }
         return Ok(fb);
+    }
+    if !extracted.thin {
+        extracted.partial = unread(&shown);
     }
     Ok(extracted)
 }
