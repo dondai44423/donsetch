@@ -1,5 +1,33 @@
 # Changelog
 
+## [5.9.1] - 2026-12-29
+
+### Fixed
+
+- **Fetch synthesis, hydration, replay & wire reliability:**
+  - Refused untitled records made mostly of identifiers, boolean config blobs, HTTP 200 GraphQL/REST error payloads, and UUID/ID-only scaffolding arrays when building pages from API replies or inline state, letting pages such as X escalate cleanly to the browser instead of serving raw identifiers (#548, thanks to Marco Giamberduca, @MarcoG57).
+  - Hardened transcript fusion and HTML fragment replay: kept the highest-scoring section, refused wall/login/outage fragments and full-page HTML replays, recognized single-quoted `type='password'` login gates, and preserved technical docs parameter tables while still stripping WAF quota dumps.
+  - Preserved RFC 6265 cookies across `http` → `https`, apex → `www`, and same-site subdomain redirect hops without leaking host-only or cross-site cookies, rejected `__Secure-`/`__Host-` cookies from plain HTTP hops, guarded negative/extreme `Cache-Control: max-age` and `Age` headers against overflow, replaced remaining raw `eprintln!` calls in `donsetch-fetch` (enforced via `clippy::print_stderr = "deny"`), made `document_text_len` iterative while reusing the parsed DOM, and cancelled in-flight V8 prefetch transfers on early exit without allocating an extra Tokio runtime.
+- **Browser tier & bypass cache:**
+  - Preserved live post-wait HTTP error statuses (`403`, `404`, `429`, `502`, `503`) from browser snapshots instead of rewriting error pages to `200 ContentOk` and caching them.
+  - Separated `see` and `eval` artifact parsing so spilled previews or inline HTML text cannot shadow inline DOM output or delete Chrome profile or lane-management files (`proxy.stamp`, `last-used`, `profile/`).
+  - Made persistent `bladebro mcp` lanes cancel-safe so cancelled, timed-out, or desynchronized exchanges cleanly tear down and respawn the worker instead of serving stale replies.
+  - Made bypass cache timestamp refreshes and writes atomic so concurrent readers cannot observe truncated JSON files and fire duplicate requests.
+- **PDF layout & OCR:**
+  - Fixed connected-component extraction in pixel-fused PDF layout (`InkMask::components`) so multi-row visual blocks preserve their full vertical bounds and exact pixel area instead of collapsing to 1-pixel height with double-counted area.
+  - Fixed automatic OCR script selection to pick the highest-confidence non-empty recognizer (`en`, `zh`, `deva`) instead of unconditionally locking low-confidence Devanagari output.
+- **Extraction & MCP `web_fetch`:**
+  - Matched `<number> <magnitude> <currency>` phrases bidirectionally in `must_contain` and `focus` (e.g. `15 million euros`, `500k USD`, `15M€`, `2 billion dollars`) without letting adjacent amounts consume the next currency symbol.
+  - Made `tier2="force"` bypass YouTube, search-prewarm, Reddit-expand, and browser render caches, and stopped `since_last` and explicit `lang` fetches from serving stale search-prewarm bodies.
+  - Kept change banners and `changed`/`changed_sections` metadata out of `must_contain` probes and resumed (`offset > 0`) pagination chunks.
+  - Marked truncated Hacker News threads (>150 comments) and RSS/Atom/JSON feeds (>60 items) as partial so missing `must_contain` phrases stay `unverified` instead of false `no_match`, and stripped `<script>`/`<style>` subtrees inside CDATA feed descriptions.
+- **Search, crawl & interactive TUI:**
+  - Fixed search ledger token leaks across budget-capped, deferred wave-2, cached, late, and env-proxied lanes, and stopped persisting transient in-flight `reserved` counts to disk.
+  - Budgeted all physical requests for cold `parallel-mcp` handshakes (3 requests) and expired-session retries so concurrent search lanes do not fail with unexpected `budget-skipped` errors.
+  - Fixed `crawl diff` to verify scope filters, `max_pages` coverage, and sitemap `<lastmod>` trustworthiness before short-circuiting as unchanged.
+  - Kept hosts whose crawl seed required Tier-2 browser recovery on single-flight pacing instead of bursting concurrent direct HTTP requests into a bot wall, and decayed persisted crawl governor penalty boxes by file age without resetting untouched host ages on save.
+  - Stopped `relative_window` from mapping forward-looking queries (`next 3 days`) to past news windows or overflowing on large numbers; matched search definition/download cues on whole words so `undefined` does not disable dictionary penalties; excluded locally `paced` engines from failing in `search --doctor`; made RSS/news XML entity decoding linear-time and tag/namespace parsing exact (including XML-namespaced sitemaps and 7-hash Markdown lines); and ignored unrecognized ANSI escape sequences in the settings TUI instead of mapping them to `Esc`.
+
 ## [5.9.0] - 2026-12-28
 
 ### Fixed
