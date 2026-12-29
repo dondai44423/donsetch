@@ -876,16 +876,17 @@ pub fn materialize_inline_state(html: &str, page_url: &str) -> Option<InlineMate
     }
     // React streams a page's content in hidden `S:` segments that its script
     // moves into place: when they hold more than the state, they are the page.
-    let streamed: usize = doc
-        .select(&SEL_STREAMED)
-        .map(|segment| subtree_visible_non_ws(*segment))
-        .sum();
+    let mut streamed = ShellAssessment::default();
+    for segment in doc.select(&SEL_STREAMED) {
+        walk_body(*segment, false, &mut streamed);
+    }
+    let streamed = streamed.main_text_chars;
     // A materialized state is only a page when it reads like one: a metrics or
     // config blob (a WAF quota reply in TikTok's universal data) is not the
     // document, and materializing it hides the real page behind a table.
     best.filter(|(_, materialized)| inline_document_has_substance(&materialized.html))
         .map(|(_, materialized)| materialized)
-        .filter(|m| streamed <= content_text_chars(&Html::parse_document(&m.html)))
+        .filter(|m| streamed == 0 || streamed <= content_text_chars(&Html::parse_document(&m.html)))
 }
 
 /// Whether a materialized document carries prose a reader came for. A sentence
@@ -1798,6 +1799,27 @@ mod tests {
         for small in ["", "Terms and privacy"] {
             assert!(materialize_inline_state(&page(&segment(small)), url).is_some());
         }
+    }
+
+    #[test]
+    fn an_inline_article_survives_a_longer_streamed_menu() {
+        let prose = "The committee reviewed every measurement twice. ".repeat(8);
+        let links = r#"<a href="/topic">Another section of the site</a> "#.repeat(40);
+        let page = |streamed: &str| {
+            format!(
+                r#"<html><head><title>A report</title></head><body>
+                <script>window.__INITIAL_STATE__ = {{"article":{{"title":"A report","body":"{prose}"}}}};</script>
+                <div hidden id="S:0">{streamed}</div></body></html>"#
+            )
+        };
+        let url = "https://news.test/a-report";
+        for chrome in ["nav", "footer"] {
+            let menu = format!("<{chrome}>{links}</{chrome}>");
+            let kept = materialize_inline_state(&page(&menu), url).expect(chrome);
+            assert!(kept.html.contains(prose.trim()), "{}", kept.html);
+        }
+        // The same text outside a menu is content, and there is more of it.
+        assert!(materialize_inline_state(&page(&links), url).is_none());
     }
 
     #[test]
