@@ -677,17 +677,38 @@ pub fn ocr_page(
                 return Ok((zh, "zh"));
             }
             let deva = imp::run_ocr(bitmap, &imp::RecKind::Deva)?;
-            // Deva last resort: whatever it produces is the best we have.
-            if !deva.is_empty() {
-                return Ok((deva, "deva"));
-            }
-            // Nothing recognized at all: return the non-empty candidate if any.
-            if !zh.is_empty() {
-                return Ok((zh, "zh"));
-            }
-            Ok((en, "en"))
+            Ok(pick_best_ocr(en, zh, deva))
         }
     }
+}
+
+/// Choose the highest-confidence non-empty OCR result across the `auto`
+/// cascade candidates (tie-breaking in cascade order: `en`, `zh`, `deva`).
+#[cfg(any(feature = "ocr", test))]
+fn pick_best_ocr(
+    en: Vec<OcrLine>,
+    zh: Vec<OcrLine>,
+    deva: Vec<OcrLine>,
+) -> (Vec<OcrLine>, &'static str) {
+    let candidates = [("en", en), ("zh", zh), ("deva", deva)];
+    let mut best_idx: Option<usize> = None;
+    let mut best_conf = f32::NEG_INFINITY;
+    for (idx, (_, lines)) in candidates.iter().enumerate() {
+        if lines.is_empty() {
+            continue;
+        }
+        let conf = mean_confidence(lines);
+        if conf > best_conf {
+            best_conf = conf;
+            best_idx = Some(idx);
+        }
+    }
+    let winner = best_idx.unwrap_or(0);
+    let (label, lines) = candidates
+        .into_iter()
+        .nth(winner)
+        .expect("winner index in bounds");
+    (lines, label)
 }
 
 #[cfg(not(feature = "ocr"))]
@@ -865,5 +886,46 @@ mod tests {
             !CACHE.reaper_active(),
             "ttl=0 keeps engine without spawning a reaper"
         );
+    }
+
+    #[test]
+    fn auto_ocr_cascade_picks_highest_confidence_not_unconditional_deva() {
+        let line = |text: &str, confidence: f32| super::OcrLine {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 100.0,
+            y1: 12.0,
+            text: text.to_string(),
+            confidence,
+        };
+        // Low-confidence noisy English (0.50) must beat even lower-confidence Deva (0.18).
+        let (lines, kind) = super::pick_best_ocr(
+            vec![line("Noisy scan", 0.50)],
+            vec![line("noise", 0.25)],
+            vec![line("गड़बड़", 0.18)],
+        );
+        assert_eq!(kind, "en");
+        assert_eq!(lines[0].text, "Noisy scan");
+
+        // Higher-confidence Zh (0.52) beats En (0.40) and Deva (0.20).
+        let (_, kind) = super::pick_best_ocr(
+            vec![line("garbled", 0.40)],
+            vec![line("中文测试", 0.52)],
+            vec![line("गड़बड़", 0.20)],
+        );
+        assert_eq!(kind, "zh");
+
+        // Genuine Devanagari (0.54) wins when it actually has the best confidence.
+        let (_, kind) = super::pick_best_ocr(
+            vec![line("garbled", 0.20)],
+            vec![line("garbled", 0.22)],
+            vec![line("हिन्दी पाठ", 0.54)],
+        );
+        assert_eq!(kind, "deva");
+
+        // All empty falls back to "en" cleanly.
+        let (lines, kind) = super::pick_best_ocr(vec![], vec![], vec![]);
+        assert_eq!(kind, "en");
+        assert!(lines.is_empty());
     }
 }

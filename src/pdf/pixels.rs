@@ -527,7 +527,9 @@ impl InkMask {
                 let (ya, yb) = (runs[ra as usize].y0, runs[rb as usize].y0);
                 let (x2a, x2b) = (runs[ra as usize].x1, runs[rb as usize].x1);
                 let (y2a, y2b) = (runs[ra as usize].y1, runs[rb as usize].y1);
-                let aa = runs[ra as usize].area + runs[rb as usize].area;
+                let aa = runs[ra as usize]
+                    .area
+                    .saturating_add(runs[rb as usize].area);
                 runs[ra as usize].x0 = xa.min(xb);
                 runs[ra as usize].y0 = ya.min(yb);
                 runs[ra as usize].x1 = x2a.max(x2b);
@@ -571,21 +573,17 @@ impl InkMask {
             prev_run_ids = cur;
         }
 
-        let mut roots: std::collections::HashMap<u32, Region> = std::collections::HashMap::new();
-        for i in 0..runs.len() {
-            let r = find(&mut runs, i as u32);
-            roots
-                .entry(r)
-                .or_insert(Region {
-                    x0: runs[i].x0,
-                    y0: runs[i].y0,
-                    x1: runs[i].x1,
-                    y1: runs[i].y1,
-                    area: 0,
-                })
-                .area += runs[i].area;
-        }
-        roots.into_values().filter(|r| r.area >= min_area).collect()
+        runs.into_iter()
+            .enumerate()
+            .filter(|(i, r)| r.parent == *i as u32 && r.area >= min_area)
+            .map(|(_, r)| Region {
+                x0: r.x0,
+                y0: r.y0,
+                x1: r.x1,
+                y1: r.y1,
+                area: r.area,
+            })
+            .collect()
     }
 }
 
@@ -641,6 +639,44 @@ mod tests {
         assert_eq!(regions.len(), 2, "expected two visual blocks: {regions:?}");
         let top = regions.iter().find(|r| r.y0 < 10).unwrap();
         assert!(top.x0 <= 5 && top.x1 >= 22);
+    }
+
+    #[test]
+    fn components_preserves_full_vertical_bounds_and_exact_pixel_area() {
+        // U-shaped connected component: two vertical arms (rows 2..8) joined by
+        // a horizontal bridge on row 8, plus an isolated 2x2 block.
+        let mut m = mask(40, 20);
+        for y in 2..8 {
+            for x in 4..7 {
+                m.buf[y * 40 + x] = 1; // left arm: 6 * 3 = 18 px
+            }
+            for x in 14..17 {
+                m.buf[y * 40 + x] = 1; // right arm: 6 * 3 = 18 px
+            }
+        }
+        for x in 4..17 {
+            m.buf[8 * 40 + x] = 1; // bridge: 13 px
+        }
+        // Total U-shape area = 18 + 18 + 13 = 49 px; bounds x=[4,17), y=[2,9).
+        for y in 12..14 {
+            for x in 30..32 {
+                m.buf[y * 40 + x] = 1; // isolated 2x2 = 4 px
+            }
+        }
+
+        let comps = m.components(4);
+        assert_eq!(comps.len(), 2, "expected two components: {comps:?}");
+        let u = comps.iter().find(|r| r.x0 == 4).expect("U component");
+        assert_eq!((u.x0, u.y0, u.x1, u.y1), (4, 2, 17, 9));
+        assert_eq!(u.area, 49);
+
+        let small = comps.iter().find(|r| r.x0 == 30).expect("2x2 component");
+        assert_eq!((small.x0, small.y0, small.x1, small.y1), (30, 12, 32, 14));
+        assert_eq!(small.area, 4);
+        // Min-area filter drops the 4-px component without being fooled by double-counted area.
+        let filtered = m.components(5);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].area, 49);
     }
 
     #[test]
