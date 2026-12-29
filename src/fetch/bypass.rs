@@ -693,9 +693,9 @@ fn cache_touch(cache_dir: &Path, url: &str, render: bool) {
     };
     entry.ts = now_ts();
     if let Ok(json) = serde_json::to_string(&entry) {
-        // Page bodies the unlocker returned: owner-only like the
-        // rest of the page-bearing stores.
-        let _ = crate::config::write_private(&path, json.as_bytes());
+        // Page bodies the unlocker returned: owner-only and atomic so
+        // concurrent readers never observe a truncated JSON file.
+        let _ = crate::config::write_private_atomic(&path, json.as_bytes());
     }
 }
 
@@ -713,17 +713,9 @@ fn cache_put(cache_dir: &Path, url: &str, render: bool, outcome: &BypassOutcome,
         content_type: outcome.content_type.clone(),
         body: base64::engine::general_purpose::STANDARD.encode(&outcome.body),
     };
-    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let path = dir.join(format!("{key}.json"));
-    let tmp = dir.join(format!("{key}.{}.{seq}.tmp", std::process::id()));
-    if crate::config::write_private(
-        &tmp,
-        serde_json::to_string(&entry).unwrap_or_default().as_bytes(),
-    )
-    .is_ok()
-    {
-        let _ = std::fs::rename(&tmp, &path);
+    if let Ok(json) = serde_json::to_string(&entry) {
+        let _ = crate::config::write_private_atomic(&path, json.as_bytes());
     }
     cache_prune(&dir, max_entries);
 }

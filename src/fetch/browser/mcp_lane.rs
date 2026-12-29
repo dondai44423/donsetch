@@ -51,6 +51,12 @@ pub(super) struct McpWorker {
     stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
     next_id: AtomicU64,
+    /// Set while a JSON-RPC exchange is in flight; cleared only after a full
+    /// response frame is read cleanly. If a caller drops/cancels the future
+    /// mid-call or a transport/timeout/framing error occurs, this stays `true`
+    /// so the lane tears down and respawns the worker instead of reusing a
+    /// desynchronized stdio stream.
+    in_flight: bool,
     live_port: Arc<AtomicU16>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
     stderr_task: tokio::task::JoinHandle<()>,
@@ -150,6 +156,7 @@ impl McpWorker {
             stdin: Some(stdin),
             stdout: BufReader::new(stdout),
             next_id: AtomicU64::new(1),
+            in_flight: false,
             live_port,
             stderr_tail,
             stderr_task,
@@ -188,6 +195,12 @@ impl McpWorker {
     /// True while the `bladebro mcp` child process has not exited.
     pub(super) fn is_alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// True when the child process is alive and its stdio JSON-RPC stream is
+    /// synchronized (no cancelled, timed-out, or broken exchange left in flight).
+    pub(super) fn is_healthy(&mut self) -> bool {
+        !self.in_flight && self.is_alive()
     }
 
     /// The Chrome DevTools port currently held by this worker, if Chrome has
@@ -252,6 +265,7 @@ impl McpWorker {
             .stdin
             .as_mut()
             .ok_or_else(|| "bladebro mcp stdin is closed".to_string())?;
+        self.in_flight = true;
         tokio::time::timeout(timeout, async {
             stdin.write_all(line.as_bytes()).await?;
             stdin.flush().await
@@ -298,6 +312,7 @@ impl McpWorker {
             if msg.get("id").and_then(Value::as_u64) != Some(id) {
                 continue;
             }
+            self.in_flight = false;
             if let Some(err) = msg.get("error") {
                 let message = err
                     .get("message")
@@ -561,15 +576,76 @@ for raw in sys.stdin:
             .unwrap();
         assert_eq!(run, "ran 2 steps");
 
-        // Tool-level isError propagates as Err without killing the worker.
+        // Tool-level isError propagates as Err without killing or tainting the worker.
         let err = worker
             .call_tool("state", json!({"op": "fail"}), Duration::from_secs(5))
             .await
             .unwrap_err();
         assert!(err.contains("bad op"), "{err}");
         assert!(worker.is_alive());
+        assert!(worker.is_healthy());
 
+        // Cancelling a call mid-flight (or timing out) leaves the worker unhealthy
+        // so the lane tears it down instead of reading a stale response on reuse.
         worker.shutdown().await;
+
+        let slow_script = dir.join("slow-bladebro");
+        std::fs::write(
+            &slow_script,
+            r#"#!/usr/bin/env python3
+import json, sys, time
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    if msg.get("method") == "initialize":
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2024-11-05", "capabilities": {}}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    else:
+        time.sleep(0.35)
+        sys.exit(0)
+"#,
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&slow_script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&slow_script, perms).unwrap();
+        let mut slow_worker = McpWorker::spawn(
+            WorkerSpec {
+                binary: &slow_script,
+                home: &dir,
+                idle_secs: 300,
+                proxy_server: "http://127.0.0.1:1",
+                chrome_flags: "",
+                locale: None,
+                timezone: None,
+                signature: "gen1::".into(),
+                stop_stamp: String::new(),
+                lane_id: 1,
+            },
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("spawn slow mcp worker");
+        assert!(slow_worker.is_healthy());
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(50),
+            slow_worker.call_tool("act", json!({"action": "navigate"}), Duration::from_secs(5)),
+        )
+        .await;
+        assert!(
+            cancelled.is_err(),
+            "outer timeout should cancel in-flight rpc"
+        );
+        assert!(
+            !slow_worker.is_healthy(),
+            "cancelled mid-flight worker must be marked unhealthy for respawn"
+        );
+        slow_worker.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

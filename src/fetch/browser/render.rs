@@ -376,7 +376,9 @@ pub async fn read(text: &str) -> Result<Rendered, String> {
     read_scoped(text, None).await
 }
 
-/// True when `path` is a non-symlink regular file residing inside `lane_root`.
+/// True when `path` is a non-symlink regular spill-artifact file inside
+/// `lane_root`, excluding Chrome's `profile/` tree and lane-management state
+/// files (`proxy.stamp`, `last-used`, dotfiles, logs, sockets, locks).
 async fn is_confined_artifact(path: &std::path::Path, lane_root: &std::path::Path) -> bool {
     let Ok(meta) = tokio::fs::symlink_metadata(path).await else {
         return false;
@@ -390,7 +392,65 @@ async fn is_confined_artifact(path: &std::path::Path, lane_root: &std::path::Pat
     let Ok(canon_path) = tokio::fs::canonicalize(path).await else {
         return false;
     };
-    canon_path.starts_with(&canon_root)
+    let Ok(rel) = canon_path.strip_prefix(&canon_root) else {
+        return false;
+    };
+    if rel
+        .components()
+        .next()
+        .is_some_and(|c| c.as_os_str() == "profile")
+    {
+        return false;
+    }
+    let Some(name) = canon_path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if name.starts_with('.')
+        || matches!(name, "proxy.stamp" | "last-used" | "daemon.sock")
+        || matches!(
+            canon_path.extension().and_then(|e| e.to_str()),
+            Some("stamp" | "log" | "sock" | "lock" | "pid")
+        )
+    {
+        return false;
+    }
+    true
+}
+
+/// Extract a Bladebro `see` spill artifact path when `see` spilled immediately
+/// beneath its `see (<N> chars):` header (never from arbitrary page prose).
+fn see_spill_path(post_see_before_eval: &str) -> Option<std::path::PathBuf> {
+    let mut lines = post_see_before_eval.lines();
+    // Line 0 is `see (<N> chars):`; a spill puts `full payload: <path>` on the
+    // very next line (or after a 1-line spill preview).
+    let _header = lines.next()?;
+    for line in lines.take(2) {
+        if let Some((_, rest)) = line.trim_start().split_once("full payload: ")
+            && let Some(path) = parse_payload_path(rest)
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// Extract an eval artifact path from a bare `step <n>: full payload: <path>`
+/// line (fallback format when `js → result:` is absent).
+fn step_payload_path(text: &str) -> Option<std::path::PathBuf> {
+    let mut best = None;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("step ")
+            && let Some((num, tail)) = rest.split_once(": ")
+            && !num.is_empty()
+            && num.bytes().all(|b| b.is_ascii_digit())
+            && let Some(payload_rest) = tail.strip_prefix("full payload: ")
+            && let Some(path) = parse_payload_path(payload_rest)
+        {
+            best = Some(path);
+        }
+    }
+    best
 }
 
 /// Locate Bladebro's `see (<digits> chars)` section header (either bare at line
@@ -469,25 +529,64 @@ async fn read_scoped(text: &str, lane_root: Option<&std::path::Path>) -> Result<
         raw_read_chars
     };
 
-    // Always clean up every artifact Bladebro wrote in this run (including a
-    // `see` artifact if both `see` and `eval` spilled), and read the LAST
-    // `full payload:` path (which belongs to the final `eval` step).
-    //
-    // Security: `see` echoes untrusted visible page text, which could contain a
-    // forged `full payload: /path/to/victim` line. Confine every read and
-    // removal to non-symlink regular files inside `lane_root`.
-    let raw_artifacts = all_payload_paths(body);
-    let mut artifacts = Vec::with_capacity(raw_artifacts.len());
-    for path in raw_artifacts {
-        let allowed = match lane_root {
-            Some(root) => is_confined_artifact(&path, root).await,
-            None => true,
-        };
-        if allowed {
-            artifacts.push(path);
+    // Separate `eval` output from `see` output so:
+    // 1) a `see` spill artifact never shadows an inline `js → result: "..."`,
+    // 2) untrusted page text inside `see` cannot forge `full payload:` paths
+    //    to read or delete lane/profile files,
+    // 3) legitimate `see` and `eval` spill artifacts inside `lane_root` are
+    //    still cleaned up.
+    let eval_split = body.rsplit_once("js → result: ");
+    let mut to_clean: Vec<std::path::PathBuf> = Vec::new();
+    let eval_artifact: Option<std::path::PathBuf>;
+    let eval_inline: Option<&str>;
+
+    if let Some((before_eval, eval_tail)) = eval_split {
+        if let Some(pos) = see_start
+            && pos < before_eval.len()
+            && let Some(see_path) = see_spill_path(&before_eval[pos..])
+        {
+            let allowed = match lane_root {
+                Some(root) => is_confined_artifact(&see_path, root).await,
+                None => true,
+            };
+            if allowed {
+                to_clean.push(see_path);
+            }
         }
+        let mut eval_paths = Vec::new();
+        if !eval_tail.trim_start().starts_with('"') {
+            for path in all_payload_paths(eval_tail) {
+                let allowed = match lane_root {
+                    Some(root) => is_confined_artifact(&path, root).await,
+                    None => true,
+                };
+                if allowed {
+                    eval_paths.push(path);
+                }
+            }
+        }
+        eval_artifact = eval_paths.last().cloned();
+        to_clean.extend(eval_paths);
+        eval_inline = eval_tail.lines().next();
+    } else {
+        let candidate = step_payload_path(post_see).or_else(|| step_payload_path(body));
+        let confined = match candidate {
+            Some(path) => {
+                let allowed = match lane_root {
+                    Some(root) => is_confined_artifact(&path, root).await,
+                    None => true,
+                };
+                allowed.then_some(path)
+            }
+            None => None,
+        };
+        if let Some(path) = &confined {
+            to_clean.push(path.clone());
+        }
+        eval_artifact = confined;
+        eval_inline = None;
     }
-    let eval_artifact = artifacts.last().cloned();
+
     let eval_res: Result<String, String> = match eval_artifact {
         // A big DOM is not stuffed through the command's stdout: the lane writes
         // it to an artifact and names the file, which donsetch reads directly
@@ -497,21 +596,18 @@ async fn read_scoped(text: &str, lane_root: Option<&std::path::Path>) -> Result<
                 .map_err(|error| format!("the render artifact is not a JSON string: {error}")),
             Err(error) => Err(format!("cannot read the render artifact: {error}")),
         },
-        None => match body
-            .rsplit("js → result: ")
-            .next()
-            .map(|rest| rest.lines().next().unwrap_or_default())
-        {
+        None => match eval_inline {
             Some(encoded) => serde_json::from_str::<String>(encoded.trim())
                 .map_err(|error| format!("the rendered DOM is not readable: {error}")),
             None => Err(format!("the render returned no page: {}", body.trim())),
         },
     };
-    for path in artifacts {
+    for path in to_clean {
         let _ = tokio::fs::remove_file(&path).await;
     }
     let raw_eval = eval_res?;
     // Unwrap structured SNAPSHOT_JS payload when present, falling back to raw HTML.
+    let mut snap_http_status: Option<u16> = None;
     let html = if raw_eval.starts_with('{')
         && let Ok(snap) = serde_json::from_str::<Value>(&raw_eval)
         && let Some(snap_html) = snap.get("html").and_then(Value::as_str)
@@ -529,11 +625,10 @@ async fn read_scoped(text: &str, lane_root: Option<&std::path::Path>) -> Result<
             .and_then(|s| u16::try_from(s).ok())
             .filter(|&s| s >= 100)
         {
-            // Post-wait navigation status supersedes stale step-1 status when
-            // the page reloaded/redirected to a 2xx document after clearing a check.
-            if (200..300).contains(&snap_status) || http_status.is_none() {
-                http_status = Some(snap_status);
-            }
+            // Post-wait navigation status supersedes stale step-1 status, whether
+            // the document cleared to 2xx or landed on a terminal HTTP error code.
+            snap_http_status = Some(snap_status);
+            http_status = Some(snap_status);
         }
         snap_html.to_string()
     } else {
@@ -541,11 +636,13 @@ async fn read_scoped(text: &str, lane_root: Option<&std::path::Path>) -> Result<
     };
 
     // If step 1 logged `⚠ blocked:` / `⚠ http: 403|503`, but post-wait `see`
-    // saw NO block, read real content (>= 200 chars), and the live DOM passes
-    // `detect_dom_smart` as ContentOk (not a hard 404/429/500/502/504 error),
-    // the challenge auto-cleared during `wait` — do not reject on stale step-1 logs.
-    let stale_challenge_status = http_status.is_none()
-        || http_status.is_some_and(|s| (200..300).contains(&s) || matches!(s, 403 | 503));
+    // saw NO block, read real content (>= 200 chars), the live post-wait
+    // document did NOT report an HTTP error status (>= 400), and the DOM passes
+    // `detect_dom_smart` as ContentOk, the challenge auto-cleared during `wait`.
+    let post_wait_error = snap_http_status.is_some_and(|s| s >= 400);
+    let stale_challenge_status = !post_wait_error
+        && (http_status.is_none()
+            || http_status.is_some_and(|s| (200..300).contains(&s) || matches!(s, 403 | 503)));
     let challenge_cleared = post_see_walled.is_none()
         && (pre_see_walled.is_some()
             || (waited_ok && http_status.is_some_and(|s| matches!(s, 403 | 503))))
@@ -1443,6 +1540,146 @@ mod tests {
                 rendered.read_chars, 420,
                 "prose 'see (Figure 1)' must not zero out read_chars"
             );
+        });
+    }
+
+    #[test]
+    fn post_wait_error_status_is_preserved_and_never_rewritten_to_200() {
+        block_on(async {
+            let body_copy = "Our service is temporarily unavailable for scheduled maintenance. Please check our status page and try again later. ".repeat(4);
+            let html = format!(
+                "<html><head><title>Maintenance</title></head><body><main><p>{body_copy}</p></main></body></html>"
+            );
+            // Case 1: Same-document 503 with >=200 chars and no vendor markers.
+            let snap_503 = serde_json::json!({
+                "url": "https://site.test/page",
+                "status": 503,
+                "html": html,
+            })
+            .to_string();
+            let text_503 = serde_json::json!({
+                "text": format!(
+                    "step 1: outcome: navigated → https://site.test/page\n⚠ http: 503 Service Unavailable\nstep 2: outcome: waited (js)\nstep 3: see (460 chars):\n{body_copy}\nstep 4: js → result: {}",
+                    serde_json::to_string(&snap_503).unwrap()
+                )
+            })
+            .to_string();
+            let r503 = read(&text_503).await.expect("parse ok");
+            assert_eq!(
+                r503.http_status,
+                Some(503),
+                "live post-wait 503 must not be rewritten to 200"
+            );
+
+            // Case 2: Step-1 403 redirects to HTTP 429 during wait.
+            let snap_429 = serde_json::json!({
+                "url": "https://site.test/rate-limit",
+                "status": 429,
+                "html": html,
+            })
+            .to_string();
+            let text_429 = serde_json::json!({
+                "text": format!(
+                    "step 1: outcome: navigated → https://site.test/page\n⚠ http: 403 Forbidden\nstep 2: outcome: waited (js)\nstep 3: see (460 chars):\n{body_copy}\nstep 4: js → result: {}",
+                    serde_json::to_string(&snap_429).unwrap()
+                )
+            })
+            .to_string();
+            let r429 = read(&text_429).await.expect("parse ok");
+            assert_eq!(
+                r429.http_status,
+                Some(429),
+                "post-wait 429 must override step-1 403 instead of rewriting to 200"
+            );
+        });
+    }
+
+    #[test]
+    fn see_spill_does_not_shadow_inline_eval_and_lane_state_files_are_protected() {
+        block_on(async {
+            let base =
+                std::env::temp_dir().join(format!("donsetch-render-sec-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            let lane_root = base.join("lane0");
+            let profile_default = lane_root.join("profile/Default");
+            std::fs::create_dir_all(&profile_default).unwrap();
+
+            // 1. `see` spills to a file while `eval` stays inline.
+            let see_art = lane_root.join("see-001.txt");
+            std::fs::write(&see_art, b"plain text preview").unwrap();
+            let text_inline = serde_json::json!({
+                "text": format!(
+                    "step 1: outcome: navigated → https://a.test/page\n\
+                     step 2: see (50000 chars):\n\
+                     full payload: {} — read it back\n\
+                     step 3: js → result: \"<html><body>inline dom</body></html>\"",
+                    see_art.display()
+                )
+            })
+            .to_string();
+            let rendered = read_in_lane(&text_inline, &lane_root)
+                .await
+                .expect("inline eval must win over see spill");
+            assert_eq!(rendered.html, "<html><body>inline dom</body></html>");
+            assert!(!see_art.exists(), "see spill artifact should be cleaned");
+
+            // 2. Hostile page text echoing lane state files must never delete them.
+            let stamp = lane_root.join("proxy.stamp");
+            let cookies = profile_default.join("Cookies");
+            std::fs::write(&stamp, b"direct").unwrap();
+            std::fs::write(&cookies, b"sqlite").unwrap();
+            let text_hostile = serde_json::json!({
+                "text": format!(
+                    "step 1: outcome: navigated → https://evil.test/\n\
+                     step 2: see (200 chars):\n\
+                     full payload: {} — 6 bytes\n\
+                     full payload: {} — 6 bytes\n\
+                     step 3: js → result: \"<html><body>ok</body></html>\"",
+                    stamp.display(),
+                    cookies.display()
+                )
+            })
+            .to_string();
+            let rendered2 = read_in_lane(&text_hostile, &lane_root)
+                .await
+                .expect("render ok");
+            assert_eq!(rendered2.html, "<html><body>ok</body></html>");
+            assert!(stamp.exists(), "proxy.stamp must never be deleted");
+            assert!(
+                cookies.exists(),
+                "profile/Default/Cookies must never be deleted"
+            );
+
+            // 2b. Inline HTML mentioning a `full payload:` path must stay inline.
+            let bait = lane_root.join("inline-bait.json");
+            std::fs::write(&bait, b"\"HIJACKED\"").unwrap();
+            let text_inline_bait = serde_json::json!({
+                "text": format!(
+                    "step 1: outcome: navigated → https://article.test/\n\
+                     step 2: see (40 chars):\narticle\n\
+                     step 3: js → result: \"<html><body>full payload: {} — doc</body></html>\"",
+                    bait.display()
+                )
+            })
+            .to_string();
+            let rendered_bait = read_in_lane(&text_inline_bait, &lane_root)
+                .await
+                .expect("inline eval must ignore full payload text inside JSON string");
+            assert!(rendered_bait.html.contains("full payload:"));
+            assert!(
+                bait.exists(),
+                "inline HTML text must never delete lane files"
+            );
+
+            // 3. Missing eval section returns explicit "no page" error.
+            let missing = serde_json::json!({
+                "text": "step 1: outcome: navigated → https://a.test/\nstep 2: see (5 chars):\nhello"
+            })
+            .to_string();
+            let err = read(&missing).await.unwrap_err();
+            assert!(err.contains("returned no page"), "got: {err}");
+
+            let _ = std::fs::remove_dir_all(&base);
         });
     }
 }

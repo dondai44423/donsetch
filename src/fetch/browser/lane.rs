@@ -335,7 +335,7 @@ impl Pool {
         let Some(worker) = guard.as_mut() else {
             return false;
         };
-        worker.is_alive() && worker.live_port().is_some()
+        worker.is_healthy() && worker.live_port().is_some()
     }
 
     /// Gracefully shut down every persistent MCP worker held by this pool.
@@ -772,7 +772,7 @@ impl Pool {
         let mut guard = slot.lock().await;
 
         let needs_spawn = match guard.as_mut() {
-            Some(worker) => !worker.is_alive() || !worker.matches(&signature, &stop_stamp),
+            Some(worker) => !worker.is_healthy() || !worker.matches(&signature, &stop_stamp),
             None => true,
         };
         if needs_spawn {
@@ -805,16 +805,12 @@ impl Pool {
                 Ok(text)
             }
             Err(err) => {
-                // On transport failure or timeout the stdio JSON-RPC stream may
-                // hold a late response; tear down the worker so the next call
-                // starts cleanly.
-                let broken = !worker.is_alive()
-                    || err.contains("did not answer")
-                    || err.contains("did not accept")
-                    || err.contains("closed stdout")
-                    || err.contains("write to bladebro mcp")
-                    || err.contains("read from bladebro mcp");
-                if broken && let Some(old) = guard.take() {
+                // On transport failure, framing error, or timeout the stdio
+                // JSON-RPC stream may be desynchronized or hold a late reply;
+                // tear down any unhealthy worker so the next call starts clean.
+                if !worker.is_healthy()
+                    && let Some(old) = guard.take()
+                {
                     old.shutdown().await;
                 }
                 Err(err)
@@ -849,7 +845,7 @@ impl Pool {
                 let mut guard = slot.lock().await;
                 guard
                     .as_mut()
-                    .is_some_and(|w| w.is_alive() && w.matches(&expected, &stop_stamp))
+                    .is_some_and(|w| w.is_healthy() && w.matches(&expected, &stop_stamp))
             } else {
                 false
             };
