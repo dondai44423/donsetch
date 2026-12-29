@@ -593,6 +593,12 @@ fn page_like_object(map: &serde_json::Map<String, Value>) -> bool {
     named || structured
 }
 
+/// A key that only identifies its record: `id`, `rest_id`, `userId`, or one of
+/// GraphQL's reserved `__` names such as `__typename`.
+fn is_identifier_key(key: &str) -> bool {
+    key == "id" || key.ends_with("_id") || key.ends_with("Id") || key.starts_with("__")
+}
+
 pub fn synthesize_json_payload(
     json: &Value,
     request_url: &str,
@@ -769,7 +775,10 @@ pub fn synthesize_json_payload(
             .map(|s| (*k, s.trim()))
     });
 
-    if title.is_empty() && prose.is_none() && scalars.len() < 4 {
+    // Untitled and without prose, a record is a page only through its fields.
+    // When most of them are identifiers, what it says is somewhere else.
+    let ids = scalars.iter().filter(|(k, _)| is_identifier_key(k)).count();
+    if title.is_empty() && prose.is_none() && (scalars.len() < 4 || ids * 2 > scalars.len()) {
         return None;
     }
 
@@ -1305,6 +1314,34 @@ mod tests {
             .is_some(),
             "a named package entity is a document"
         );
+    }
+
+    #[test]
+    fn a_record_of_identifiers_is_not_the_page() {
+        // X's reply for a post, cut to its shape: the text sits deeper than the
+        // fields an entity is built from.
+        let post = serde_json::json!({"data": {"tweet_result_by_rest_id": {"result": {
+            "__isTweetResult": "Tweet",
+            "__typename": "Tweet",
+            "id": "VHdlZXQ6MTYxNzk3OTEyMjYyNTcxMjEyOA==",
+            "rest_id": "1617979122625712128",
+            "is_translatable": false,
+            "details": {"full_text": "The hottest new programming language is English"}
+        }}}});
+        let built = synthesize_json_payload(&post, "https://api.x.com/graphql", "https://x.com/");
+        assert!(built.is_none(), "{built:?}");
+    }
+
+    #[test]
+    fn a_short_comment_with_its_ids_is_still_a_page() {
+        let comment = serde_json::json!({
+            "id": 7,
+            "author_id": 42,
+            "text": "Works on my machine.",
+            "created_at": "2026-12-29",
+        });
+        let built = synthesize_json_payload(&comment, "https://api.test/7", "https://a.test/");
+        assert!(built.is_some());
     }
 
     fn transcript_entry(url: &str, body: &str) -> TranscriptEntry {
