@@ -50,7 +50,7 @@ The text searched by `must_contain` and `focus` includes visible article notes, 
 - **PDF phrase checks** search the extracted body. The source URL, document metadata and reader notices cannot supply a match. Full reads still show the notices.
 - **PDF lists** keep printed markers such as `2. text` and `- (b) text`. Checkboxes and radio buttons show the option, field name and selection state when available.
 - **HTML lists** honor `start`, `reversed`, `type` and item `value`. Nested lists count independently.
-- **Phrase checks** keep small rates such as `$0.00000012` distinct from zero. A missing phrase on a partial read remains `unverified`, including through an optional provider.
+- **Phrase checks** keep small rates such as `$0.00000012` distinct from zero. A missing phrase on a partial read remains `unverified`, including through an optional provider. A page that shows little and still holds the rest of its article in its embedded data is a partial read.
 - **Change reports** use complete saved text up to 64 KiB per page. Larger pages keep a fingerprint for detecting unchanged reads.
 - **Partial PDFs** report readable pages in `items_found` and the document total in `items_total`. The reader skips pages over 1,048,576 characters and continues with later pages. Skipped pages, the page cap, load failures and scans without recovered text all make a missing phrase `unverified`.
 - **Failed PDFs** return `ok: false` for that URL. A file above the size limit returns `content.oversize`. Encrypted, corrupt or mislabeled PDFs return `content.extract`. Check `next_action` before retrying.

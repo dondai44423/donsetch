@@ -712,7 +712,7 @@ const CONFIG_WORDS: &[&str] = &[
 /// `configurable`, `environment` or `content` are read as usual. A false
 /// hit drops one subtree from the rescue; the document's own reading is
 /// untouched.
-fn config_key(key: &str) -> bool {
+pub(super) fn config_key(key: &str) -> bool {
     id_words(key)
         .iter()
         .any(|w| CONFIG_WORDS.contains(&w.as_str()))
