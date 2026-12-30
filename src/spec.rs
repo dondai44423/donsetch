@@ -36,7 +36,8 @@ pub enum ParamKind {
     StrOrListMax(usize),
     /// JSON string from a fixed set; CLI validated choices.
     Enum(&'static [&'static str]),
-    /// JSON `true`/`false` or one string of a fixed set. The first string
+    /// JSON `true`/`false`, also quoted (some MCP clients send every value as
+    /// a string), or one string of a fixed set. The first string
     /// is the mode `true` means: on the CLI the bare flag and
     /// `--flag=<first>` both send `true`, and `--flag=<value>` sends any
     /// other string as itself.
@@ -775,8 +776,11 @@ pub fn check_args(tool: &ToolSpec, args: &Value) -> Result<(), String> {
                     "remove {name} from web_search. Browser fallback applies to web_fetch only."
                 ));
             }
+            let names: Vec<_> = tool.params.iter().map(|p| p.name).collect();
             return Err(format!(
-                "unknown parameter {name:?}; use the current tools/list schema"
+                "unknown parameter {name:?}; {} takes {}",
+                tool.name,
+                names.join(", ")
             ));
         }
     }
@@ -786,8 +790,12 @@ pub fn check_args(tool: &ToolSpec, args: &Value) -> Result<(), String> {
             None | Some(Value::Null) => continue,
             Some(v) => v,
         };
-        if let ParamKind::Enum(variants) = p.kind {
-            if value.as_str().is_some_and(|s| variants.contains(&s)) {
+        if let ParamKind::Enum(variants) | ParamKind::BoolOr(variants) = p.kind {
+            let or_bool = matches!(p.kind, ParamKind::BoolOr(_));
+            let text = value.as_str();
+            if text.is_some_and(|s| variants.contains(&s))
+                || (or_bool && (value.is_boolean() || matches!(text, Some("true" | "false"))))
+            {
                 continue;
             }
             let allowed = variants
@@ -795,7 +803,11 @@ pub fn check_args(tool: &ToolSpec, args: &Value) -> Result<(), String> {
                 .map(|v| format!("\"{v}\""))
                 .collect::<Vec<_>>()
                 .join(", ");
-            return Err(format!("{} must be one of {allowed}; got {value}", p.name));
+            let bools = if or_bool { "true, false, " } else { "" };
+            return Err(format!(
+                "{} must be one of {bools}{allowed}; got {value}",
+                p.name
+            ));
         }
         let strings = |limit: usize| {
             value
@@ -809,18 +821,16 @@ pub fn check_args(tool: &ToolSpec, args: &Value) -> Result<(), String> {
             ParamKind::StrList => strings(usize::MAX),
             ParamKind::StrListMax(max) => strings(max),
             ParamKind::SetTrue | ParamKind::SetFalse => value.is_boolean(),
-            ParamKind::BoolOr(variants) => {
-                value.is_boolean() || value.as_str().is_some_and(|s| variants.contains(&s))
-            }
             ParamKind::BoolOrStr => {
                 value.is_boolean() || value.as_str().is_some_and(|s| !s.trim().is_empty())
             }
-            ParamKind::Enum(_) => unreachable!("enums checked above"),
+            ParamKind::Enum(_) | ParamKind::BoolOr(_) => unreachable!("enums checked above"),
         };
         if !valid {
             return Err(format!(
-                "{} has the wrong type or size; use the current tools/list schema",
-                p.name
+                "{} has the wrong type or size; its schema is {}",
+                p.name,
+                mcp_schema(tool)["inputSchema"]["properties"][p.name]
             ));
         }
     }
@@ -1233,6 +1243,26 @@ mod tests {
         // Every connected client pays for the schema on every turn.
         let bytes = mcp_schema(tool).to_string().len();
         assert!(bytes < 3_600, "web_fetch schema grew to {bytes} bytes");
+    }
+
+    #[test]
+    fn a_refused_argument_is_told_what_the_tool_takes() {
+        let url = "https://e.test/";
+        let refused = |args: Value| check_args(fetch_tool(), &args).unwrap_err();
+
+        let unknown = refused(json!({"url": url, "query": "rate limit"}));
+        assert!(
+            unknown.starts_with("unknown parameter \"query\"; web_fetch takes url, "),
+            "{unknown}"
+        );
+        assert!(unknown.contains(", focus, "), "{unknown}");
+
+        let too_many = refused(json!({"url": url, "must_contain": vec!["term"; 9]}));
+        assert!(
+            too_many.starts_with("must_contain has the wrong type or size; its schema is {"),
+            "{too_many}"
+        );
+        assert!(too_many.contains("\"maxItems\":8"), "{too_many}");
     }
 
     #[test]
