@@ -802,6 +802,9 @@ pub fn materialize_inline_state(html: &str, page_url: &str) -> Option<InlineMate
         std::sync::LazyLock::new(|| Selector::parse("[data-page]").expect("data-page selector"));
     static SEL_DATA_PROPS: std::sync::LazyLock<Selector> =
         std::sync::LazyLock::new(|| Selector::parse("[data-props]").expect("data-props selector"));
+    static SEL_STREAMED: std::sync::LazyLock<Selector> = std::sync::LazyLock::new(|| {
+        Selector::parse(r#"div[hidden][id^="S:"]"#).expect("streamed selector")
+    });
 
     let doc = Html::parse_document(html);
     let page_title = doc
@@ -871,11 +874,19 @@ pub fn materialize_inline_state(html: &str, page_url: &str) -> Option<InlineMate
             }
         }
     }
+    // React streams a page's content in hidden `S:` segments that its script
+    // moves into place: when they hold more than the state, they are the page.
+    let mut streamed = ShellAssessment::default();
+    for segment in doc.select(&SEL_STREAMED) {
+        walk_body(*segment, false, &mut streamed);
+    }
+    let streamed = streamed.main_text_chars;
     // A materialized state is only a page when it reads like one: a metrics or
     // config blob (a WAF quota reply in TikTok's universal data) is not the
     // document, and materializing it hides the real page behind a table.
     best.filter(|(_, materialized)| inline_document_has_substance(&materialized.html))
         .map(|(_, materialized)| materialized)
+        .filter(|m| streamed == 0 || streamed <= content_text_chars(&Html::parse_document(&m.html)))
 }
 
 /// Whether a materialized document carries prose a reader came for. A sentence
@@ -1763,6 +1774,52 @@ mod tests {
         assert!(m
             .html
             .contains("https://jobs.ashbyhq.com/linear/11111111-2222-3333-4444-555555555551"));
+    }
+
+    #[test]
+    fn inline_settings_never_replace_a_streamed_document() {
+        // lesswrong.com: the site's settings beside an article still in its
+        // hidden segment.
+        let page = |body: &str| {
+            format!(
+                r#"<html><head><title>A post</title></head><body>
+                <script>window.publicInstanceSettings = {{"LessWrong":{{"title":"LessWrong","homepagePosts":{{"feeds":[
+                    {{"name":"frontpage","label":"Frontpage Posts","description":"The best posts, as voted by readers."}},
+                    {{"name":"curated","label":"Curated Posts","description":"Posts selected by the moderation team."}},
+                    {{"name":"community","label":"Community Posts","description":"Recent posts from all readers."}}
+                ]}}}}}};</script>{body}</body></html>"#
+            )
+        };
+        let url = "https://www.lesswrong.com/posts/1/a-post";
+        let segment =
+            |text: &str| format!(r#"<div hidden id="S:0"><article>{text}</article></div>"#);
+        let article = segment(&"We asked agents to review every file. ".repeat(12));
+        assert!(materialize_inline_state(&page(&article), url).is_none());
+        // A segment with less than the state does not replace it.
+        for small in ["", "Terms and privacy"] {
+            assert!(materialize_inline_state(&page(&segment(small)), url).is_some());
+        }
+    }
+
+    #[test]
+    fn an_inline_article_survives_a_longer_streamed_menu() {
+        let prose = "The committee reviewed every measurement twice. ".repeat(8);
+        let links = r#"<a href="/topic">Another section of the site</a> "#.repeat(40);
+        let page = |streamed: &str| {
+            format!(
+                r#"<html><head><title>A report</title></head><body>
+                <script>window.__INITIAL_STATE__ = {{"article":{{"title":"A report","body":"{prose}"}}}};</script>
+                <div hidden id="S:0">{streamed}</div></body></html>"#
+            )
+        };
+        let url = "https://news.test/a-report";
+        for chrome in ["nav", "footer"] {
+            let menu = format!("<{chrome}>{links}</{chrome}>");
+            let kept = materialize_inline_state(&page(&menu), url).expect(chrome);
+            assert!(kept.html.contains(prose.trim()), "{}", kept.html);
+        }
+        // The same text outside a menu is content, and there is more of it.
+        assert!(materialize_inline_state(&page(&links), url).is_none());
     }
 
     #[test]
