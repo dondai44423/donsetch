@@ -7,6 +7,7 @@
 - `web_fetch` now accepts `"true"` and `"false"` for `links` from MCP clients that send booleans as strings (#549, thanks to Marco Giamberduca, @MarcoG57).
 - Fixed a case where `web_fetch` treated a tracking iframe inside `<noscript>` as page text and marked Gemini API docs as complete. Browser fallback can now retrieve the missing documentation (#550, thanks to Marco Giamberduca, @MarcoG57).
 - MCP tools now list accepted parameter names when a call uses an unknown name and show the expected type or size limit when a value is invalid (#551, thanks to Marco Giamberduca, @MarcoG57).
+- Fixed a case where `web_fetch` returned site settings instead of the post on LessWrong and Alignment Forum (#552, thanks to Marco Giamberduca, @MarcoG57).
 
 ## [5.9.1] - 2026-12-29
 
