@@ -771,8 +771,13 @@ pub fn extract(
         // The fallback reads the same document: its verdict holds.
         fb.thin = !page.verdict.is_content();
         fb.page = Some(page.verdict);
-        if !fb.thin {
-            fb.partial = unread(&shown);
+        // Its text is not the blocks' text, and `fb` may hold one page of it.
+        let whole = ExtractOptions::default();
+        if !fb.thin
+            && let Some(whole) =
+                fallback::text_from_root(&doc, root, &meta, url, &whole, usize::MAX)
+        {
+            fb.partial = unread(&whole.markdown);
         }
         return Ok(fb);
     }

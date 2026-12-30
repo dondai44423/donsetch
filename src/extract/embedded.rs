@@ -410,6 +410,32 @@ mod tests {
     }
 
     #[test]
+    fn text_the_fallback_recovered_is_not_missing() {
+        // The blocks lose the text of a quote that opens with a heading.
+        let (title, long) = ("Quarterly meter report", prose());
+        let page = |text: &str| {
+            let data = json!({"title": title, "body": long});
+            format!(
+                "<blockquote><h2>Results</h2>{text}</blockquote><script>var reportData = {data};</script>"
+            )
+        };
+        let url = "https://example.com/report";
+        for max_chars in [None, Some(200)] {
+            let opts = ExtractOptions {
+                max_chars,
+                ..Default::default()
+            };
+            assert!(read(url, title, &page(&long), &opts).partial.is_none());
+            // What the fallback leaves behind is still missing.
+            assert!(
+                read(url, title, &page(&long[..310]), &opts)
+                    .partial
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
     fn text_already_on_the_page_is_not_missing() {
         let (url, title) = (
             "https://daily.dev/posts/hype-abc",
