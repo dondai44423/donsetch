@@ -201,14 +201,14 @@ The CLI and MCP tools use the same engine. No account setup sits between install
 
 If your agent keeps choosing built-in tools, add the [short routing instructions](docs/setup.md#help-your-agent-choose-donsetch) to its project instructions. Restart the session after an upgrade so the agent sees the current tools.
 
-Fetch accepts public URLs only. URLs with a username or password are rejected before any request. For HTTP Basic Auth or a signed-in page, use a separate browser such as Bladebro.
+Fetch accepts public URLs only and rejects embedded credentials before connecting. Use a separate browser such as Bladebro for HTTP Basic Auth or signed-in pages.
 
 > [!NOTE]
 > **What to expect from keyless local search:** Public search engines rate-limit aggressively, so some engines will go into cooldown or fail temporarily after use and need time to recover. Don't expect every engine to work without issues on every run—that's normal. Because DonSeTch spreads queries across multiple engines and routes around cooled-down ones, local search still produces usable results most of the time, which is enough for nearly all day-to-day work. If you run heavy, continuous research sessions, every local engine can end up rate-limited or in cooldown at once; for that workload, configure an [optional search provider / self-hosted SearXNG](#optional-keys) or a [proxy pool](#proxies-without-the-guesswork) (both available in `donsetch settings`).
 
 ### Read less. Keep the evidence.
 
-Every view works over the extracted source, including PDFs and site adapters. You choose what comes back:
+Views work on extracted text, including PDFs and site adapters.
 
 | Question | Option | Response |
 |---|---|---|
@@ -225,7 +225,9 @@ donsetch fetch https://doc.rust-lang.org/std/vec/struct.Vec.html \
   --must-contain with_capacity --must-contain amortized
 ```
 
-HTML and PDF lists keep source numbering, including lists that start midway through a sequence. PDF phrase checks can find words split across lines when the document also prints them whole. Phrase checks include visible article notes, warnings and forum replies. Amounts match by value, so `15M` can find `EUR 15 000 000`. If part of the page is unread, a missing phrase stays `unverified`. Use `--links` when you need citation URLs.
+HTML and PDF lists keep their numbering, even mid-sequence. Phrase checks include visible notes, warnings and forum replies. They can rejoin split PDF words printed whole elsewhere and match amounts by value (`15M` finds `EUR 15 000 000`). Use `--links` for citation URLs.
+
+DonSeTch flags partial reads when a summary omits much of an embedded article or product description. Missing phrases stay `unverified`. Retry in a browser with `--tier2 force`.
 
 Crawl pages with a shared introduction keep separate handles when their content differs. If the job runs out of characters, raise `--max-chars` when resuming it.
 

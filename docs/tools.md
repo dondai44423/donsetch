@@ -6,9 +6,9 @@ Run `donsetch tools` for live MCP JSON schemas or `donsetch <command> --help` fo
 
 ## Fetch
 
-Use a public URL without a username or password. Since 3.2.4, fetch rejects credentials in the URL before it contacts the site. HTTP Basic Auth is unsupported, including with `tier2="force"`. Use a separate authenticated browser such as Bladebro for protected sites. Keep credentials out of prompts, shell history and shared logs.
+Fetch rejects URLs containing credentials before connecting. HTTP Basic Auth is unsupported even with `tier2="force"`. Use a separate authenticated browser such as Bladebro for protected sites. Keep credentials out of prompts, shell history and shared logs.
 
-The old `tier` argument is rejected. Omit it for automatic browser fallback. Use `mode` on crawl only. If a full page is cut off, `next_action` shows how to continue at `next_offset` or request a smaller view. For links, pass `links="handles"` and reuse the returned handles in the same MCP session.
+Fetch rejects the old `tier` argument. Omit it for automatic browser fallback. Only crawl accepts `mode`. For truncated reads, follow `next_action` to resume at `next_offset` or request a smaller view.
 
 ```bash
 donsetch fetch https://example.com
@@ -20,7 +20,7 @@ donsetch fetch https://example.com/pricing --must-contain "free tier" --must-con
 
 Returns clean Markdown (or a requested slice) across HTML, PDFs, feeds, JSON, plain text, and site adapters (Reddit, GitHub, Stack Exchange, YouTube, Wikipedia, docs, package registries — marked `via=adapter:…`).
 
-The text searched by `must_contain` and `focus` includes visible article notes, warnings, forum posts and thread titles. A cookie panel alone cannot confirm what a page says, even with `tier2="force"`. Check `content_ok` before treating a missing phrase as evidence.
+`must_contain` and `focus` include visible article notes, warnings, forum posts and thread titles. A cookie panel alone cannot confirm page content, even with `tier2="force"`. Check `content_ok` before interpreting a missing phrase.
 
 | MCP argument | CLI flag | Behavior |
 |---|---|---|
@@ -31,7 +31,7 @@ The text searched by `must_contain` and `focus` includes visible article notes, 
 | `section` | `--section` | Read one `sN` ID or heading title (including subsections); combinable with `must_contain` or `focus` |
 | `max_chars` | `--max-chars` | Output cap: default 16,000 single URL / 48,000 batch total |
 | `offset` | `--offset` | Resume from returned `next_offset` (character offset in rendered Markdown; keep the same view) |
-| `links` | `--links` / `--links=handles` | `urls` (`true`) keeps full URLs; `handles` emits session-local `L-` handles; default keeps anchor text only |
+| `links` | `--links` / `--links=handles` | `urls` (`true`) keeps full URLs. `handles` returns session-local `L-` handles. `false` (default) keeps anchor text only. MCP also accepts `"true"` and `"false"`. |
 | `since_last` | `--since-last` | Compare heading names, levels, order and section text against the last read. Without a full saved baseline, a changed page comes back in place of a diff. |
 | `image_text` | `--image-text` | OCR up to 4 content images (`ocr` build required) |
 | `transcript` | `--transcript` / `--transcript=<lang>` | YouTube videos: fetch and append timestamped transcript (`true` for default/English, or BCP-47 code like `es`); off by default to save tokens, searchable by `focus`, `must_contain`, and `section` |
@@ -50,7 +50,8 @@ The text searched by `must_contain` and `focus` includes visible article notes, 
 - **PDF phrase checks** search the extracted body. The source URL, document metadata and reader notices cannot supply a match. Full reads still show the notices.
 - **PDF lists** keep printed markers such as `2. text` and `- (b) text`. Checkboxes and radio buttons show the option, field name and selection state when available.
 - **HTML lists** honor `start`, `reversed`, `type` and item `value`. Nested lists count independently.
-- **Phrase checks** keep small rates such as `$0.00000012` distinct from zero. A missing phrase on a partial read remains `unverified`, including through an optional provider. A page that shows little and still holds the rest of its article in its embedded data is a partial read.
+- **Phrase checks** keep small rates such as `$0.00000012` distinct from zero. A missing phrase on a partial read remains `unverified`, including through an optional provider.
+- **Partial HTML reads** retain the extracted text. Before pagination, a short read missing substantial embedded text from the same article or product gets `content_complete: false` and a `partial_reason`. Retry with `tier2="force"`.
 - **Change reports** use complete saved text up to 64 KiB per page. Larger pages keep a fingerprint for detecting unchanged reads.
 - **Partial PDFs** report readable pages in `items_found` and the document total in `items_total`. The reader skips pages over 1,048,576 characters and continues with later pages. Skipped pages, the page cap, load failures and scans without recovered text all make a missing phrase `unverified`.
 - **Failed PDFs** return `ok: false` for that URL. A file above the size limit returns `content.oversize`. Encrypted, corrupt or mislabeled PDFs return `content.extract`. Check `next_action` before retrying.
@@ -202,7 +203,7 @@ Launches an [installed Chromium-family browser](setup.md#browser-for-screenshots
 
 ## Result contract
 
-Default MCP responses lead with `[meta] {JSON}` followed by Markdown (`--json` prints the full envelope on CLI; `-q` silences stderr stats). Classified failures return normal tool results with `ok: false`; protocol errors stay JSON-RPC errors.
+MCP returns `[meta] {JSON}` then Markdown by default. CLI `--json` prints the full envelope and `-q` silences stderr stats. Classified failures return `ok: false`. Protocol errors remain JSON-RPC errors. Parameter errors list accepted names, choices, types or size limits.
 
 | Field | Meaning |
 |---|---|
