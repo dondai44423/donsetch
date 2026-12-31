@@ -16,7 +16,7 @@ use crate::challenge::akamai_bm_verify;
 use crate::classify::{classify, Class, Evidence, Verdict, Wall};
 use crate::contract::{verify, verify_response, Content, Contract};
 use crate::datapath;
-use crate::http::Wire;
+use crate::http::{Exchange, Wire};
 use crate::identity::{self, Identity};
 use crate::state::{State, StoredCookie};
 use serde::{Deserialize, Serialize};
@@ -930,7 +930,6 @@ impl Worker {
                     Err(reason) => crate::http::Hop::Deny(reason),
                 }
             })),
-            hop_cookies: self.cookie_lookup(identity.name),
             ..crate::http::Policy::default()
         };
         self.set_document_guard(Some(&host), allow_private);
@@ -1621,7 +1620,7 @@ impl Worker {
             };
         };
         let response = {
-            let wire = match self.wire(identity) {
+            let wire = match self.exchange(identity, false, false) {
                 Ok(wire) => wire,
                 Err(error) => {
                     return Attempt {
@@ -1691,26 +1690,16 @@ impl Worker {
         }
     }
 
-    /// Build a cheap `Arc`-snapshotted redirect-hop cookie lookup for `identity`.
-    fn cookie_lookup(&self, identity: &'static str) -> Option<crate::http::CookieLookup> {
-        if self.state.cookies.is_empty() {
-            return None;
-        }
-        let jar = self.state.cookies.clone();
-        Some(Arc::new(move |url: &str| {
-            crate::state::cookie_header_for_jar(&jar, url, identity)
-        }))
+    fn wire(&mut self, identity: &'static Identity) -> Result<Exchange<'_>, String> {
+        self.exchange(identity, false, true)
     }
 
-    fn wire(&mut self, identity: &'static Identity) -> Result<&Wire, String> {
-        self.wire_with_http1(identity, false)
-    }
-
-    fn wire_with_http1(
+    fn exchange(
         &mut self,
         identity: &'static Identity,
         http1_only: bool,
-    ) -> Result<&Wire, String> {
+        cookies: bool,
+    ) -> Result<Exchange<'_>, String> {
         let guard_key = if self.guard.is_some() {
             self.guard_key.clone()
         } else {
@@ -1748,7 +1737,7 @@ impl Worker {
         }
         let wire = self.wires.get(&key).expect("wire just inserted");
         wire.set_policy(self.policy.clone());
-        Ok(wire)
+        Ok(wire.with_jar(cookies.then_some(&self.state)))
     }
 
     /// Sleep `wait`, or less when the caller stops waiting: a cancelled fetch
@@ -1848,11 +1837,11 @@ impl Worker {
         self.policy = once.policy.clone();
         self.set_document_guard(Some(&host), once.allow_private);
         let stateless_redirect = is_stateless_redirect_url(&once.url);
-        let cookie = if once.cookies && !stateless_redirect {
-            self.policy.hop_cookies = self.cookie_lookup(identity.name);
+        let use_jar = once.cookies && !stateless_redirect;
+        self.policy.hop_cookies = None;
+        let cookie = if use_jar {
             self.state.cookie_header_for(&once.url, identity.name)
         } else {
-            self.policy.hop_cookies = None;
             None
         };
         let headers: Vec<(&str, &str)> = once
@@ -1861,7 +1850,7 @@ impl Worker {
             .map(|(name, value)| (name.as_str(), value.as_str()))
             .collect();
         let result = self
-            .wire_with_http1(identity, once.http1_only)
+            .exchange(identity, once.http1_only, use_jar)
             .and_then(|wire| {
                 wire.call(
                     identity,
@@ -2787,13 +2776,9 @@ impl Worker {
             };
             let pending_entry = self.pending.as_ref().map(|pending| pending.entry.clone());
             let mut validators_sent = !conditional.is_empty();
-            self.policy.hop_cookies = if stateless_redirect {
-                None
-            } else {
-                self.cookie_lookup(identity.name)
-            };
+            self.policy.hop_cookies = None;
             let mut response = {
-                let wire = match self.wire(identity) {
+                let wire = match self.exchange(identity, false, !stateless_redirect) {
                     Ok(wire) => wire,
                     Err(error) => {
                         attempts.push(Attempt {

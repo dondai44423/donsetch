@@ -1049,11 +1049,41 @@ impl State {
     pub fn cookie_header_for(&self, url: &str, identity: &str) -> Option<String> {
         cookie_header_for_jar(&self.cookies, url, identity)
     }
+
+    /// RFC 6265bis §5.7 step 16. Check the actual storage buckets, including
+    /// host-only cookies a parent domain cannot see on its own requests.
+    /// An insecure cookie at /docs may not shadow a Secure one at /, but
+    /// the reverse is allowed: the more specific path still goes first.
+    pub(crate) fn shadows_secure_cookie(
+        &self,
+        bucket: &str,
+        identity: &str,
+        candidate: &StoredCookie,
+    ) -> bool {
+        let now = now_unix();
+        let path = candidate.path.as_deref().unwrap_or("/");
+        let subdomain = |host: &str, parent: &str| {
+            host.strip_suffix(parent)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+        };
+        self.cookies.iter().any(|(domain, per_id)| {
+            (domain == bucket
+                || ((subdomain(domain, bucket) || subdomain(bucket, domain))
+                    && site_of(domain) == site_of(bucket)))
+                && per_id.get(identity).is_some_and(|cookies| {
+                    cookies.iter().any(|old| {
+                        old.secure
+                            && old.name == candidate.name
+                            && old.expires_unix.is_none_or(|expiry| expiry > now)
+                            && path_matches(old.path.as_deref(), path)
+                    })
+                })
+        })
+    }
 }
 
-/// Pure jar lookup used by both [`State::spendable`] and redirect-hop cookie
-/// callbacks without holding `&State` across a wire call.
-pub(crate) fn spendable_from_jar(
+/// Shared by the session lookup and the redirect chain's staged jar.
+fn spendable_from_jar(
     jar: &BTreeMap<String, Shared<BTreeMap<String, Vec<StoredCookie>>>>,
     host: &str,
     identity: &str,
@@ -1080,13 +1110,9 @@ pub(crate) fn spendable_from_jar(
                 if !cookie_domain_matches(cookie.domain.as_deref(), &parent, &host) {
                     continue;
                 }
-                let path = cookie.path.as_deref().unwrap_or("/");
-                // Avoid duplicate (name, path) if the more-specific host already has one.
-                if out.iter().any(|seen| {
-                    seen.name == cookie.name && seen.path.as_deref().unwrap_or("/") == path
-                }) {
-                    continue;
-                }
+                // A host cookie and a parent-domain cookie can legitimately
+                // share a name and path. Keep both until the request's scheme
+                // and path have been checked, with the host-specific one first.
                 out.push(cookie.clone());
             }
         }
@@ -1095,7 +1121,7 @@ pub(crate) fn spendable_from_jar(
 }
 
 /// Pure `Cookie` header builder for a snapshotted jar map (cheap `Arc` clone).
-pub(crate) fn cookie_header_for_jar(
+fn cookie_header_for_jar(
     jar: &BTreeMap<String, Shared<BTreeMap<String, Vec<StoredCookie>>>>,
     url: &str,
     identity: &str,

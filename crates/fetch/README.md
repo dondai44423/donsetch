@@ -129,7 +129,7 @@ By default the connector checks DNS answers locally and pins the proxy tunnel to
 6. **Public interface:** query `datapath.rs` if defined for the URL (`transport: "data"`).
 7. **Mined replay:** execute stored `mine.rs` HTTP template before JS (`transport: "replay"`).
 8. **V8 program:** run the site's own program — challenge mint (AWS WAF upgrades `plain` → `chrome-local`; Cloudflare on the last allowed attempt; Akamai `sec-if-cpt`, DataDome interstitial and Reddit's token form as the class that received them) or the content lane once (`shell` on the receiving identity; `incomplete` after the last identity). If a plain client receives a shell, retry with a browser profile first. Cookies a response hands back are kept whether or not the session persists, and a wall that changed the cookie header is answered once more by the same identity with what it was given, before any other identity and before any program.
-9. **Remember:** merge scores, sticky route, cookies, credentials, and mined contracts to disk.
+9. **Remember:** merge scores, sticky route, cookies, credentials, and mined contracts to disk. Redirects apply cookie protections at the source of each response before forwarding or saving changes.
 
 | Outcome | Wall class | Action / ownership |
 |---|---|---|

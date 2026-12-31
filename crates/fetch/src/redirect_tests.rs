@@ -437,6 +437,87 @@ fn a_cookie_goes_only_where_its_host_scheme_and_path_allow() {
 }
 
 #[test]
+fn a_standalone_request_keeps_its_header_when_a_redirect_adds_a_cookie() {
+    let server = Server::start(|request| match request.path.as_str() {
+        "/start" => full(302, &[("Location", "/next"), ("Set-Cookie", "added=2")], ""),
+        _ => Reply::ok(request.header("cookie").unwrap_or_default().to_string()),
+    });
+    let identity = crate::identity::lookup("chrome").unwrap();
+    let wire = crate::http::Wire::via(identity, None).unwrap();
+    let response = wire
+        .call(
+            identity,
+            crate::http::Call {
+                method: "GET",
+                url: &server.url("/start"),
+                cookie: Some("original=1"),
+                timeout: Duration::from_secs(5),
+                extra: &[],
+                body: None,
+                cap: None,
+                kind: Kind::Navigate,
+            },
+        )
+        .unwrap();
+    assert_eq!(response.body, "original=1; added=2");
+}
+
+#[test]
+fn http_redirects_preserve_secure_cookies_in_the_session_and_on_the_wire() {
+    let server = Server::start(|request| match request.path.as_str() {
+        "/start" => full(
+            302,
+            &[
+                ("Location", "/account/view"),
+                ("Set-Cookie", "sid=new; Path=/account"),
+                ("Set-Cookie", "sid=child; Path=/account/view"),
+                ("Set-Cookie", "plain=kept; Path=/"),
+                ("Set-Cookie", "flagged=drop; Secure; Path=/"),
+                ("Set-Cookie", "__sEcUrE-token=drop; Secure; Path=/"),
+                ("Set-Cookie", "__hOsT-token=drop; Secure; Path=/"),
+            ],
+            "",
+        ),
+        _ => full(
+            200,
+            &[("Set-Cookie", "sid=; Max-Age=0; Path=/account")],
+            request.header("cookie").unwrap_or_default(),
+        ),
+    });
+    let session = Session::new(false);
+    session.learn_cookies(
+        "127.0.0.1",
+        "chrome",
+        vec![crate::state::StoredCookie {
+            name: "sid".into(),
+            value: "original".into(),
+            domain: None,
+            path: Some("/account".into()),
+            expires_unix: None,
+            secure: true,
+            http_only: true,
+        }],
+    );
+    let reply = session
+        .once(&Once {
+            identity: Some("chrome".into()),
+            cookies: true,
+            allow_private: true,
+            ..Once::new(server.url("/start"))
+        })
+        .expect("follow redirect");
+    assert_eq!(reply.bytes, b"plain=kept");
+    assert_eq!(reply.cookies, [("plain".to_string(), "kept".to_string())]);
+    assert_eq!(
+        session
+            .state()
+            .cookie_header_for("https://127.0.0.1/account/view", "chrome")
+            .as_deref(),
+        Some("sid=original; plain=kept")
+    );
+}
+
+#[test]
 fn a_resource_that_is_not_a_document_is_content_on_the_first_answer() {
     let server = Server::start(|request| match request.path.as_str() {
         "/api" => full(

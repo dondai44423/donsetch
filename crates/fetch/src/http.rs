@@ -4,6 +4,7 @@
 
 use crate::envelope::Guard;
 use crate::identity::Identity;
+use crate::state::State;
 use futures_util::StreamExt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -515,6 +516,7 @@ pub fn default_hop(next: &str) -> Hop {
 struct ChainCookie {
     bucket: String,
     normalized_domain: Option<String>,
+    https: bool,
     cookie: SetCookie,
 }
 
@@ -523,9 +525,9 @@ impl ChainCookie {
         let parsed = url::Url::parse(url).ok()?;
         let host = parsed.host_str()?.to_ascii_lowercase();
         let is_https = parsed.scheme() == "https";
-        // RFC 6265bis §5.6: non-HTTPS origins may never set __Secure- / __Host- cookies.
-        if !is_https && (cookie.name.starts_with("__Secure-") || cookie.name.starts_with("__Host-"))
-        {
+        // Validate before the next hop changes the scheme. Prefix checks
+        // below require Secure regardless of the spelling of either prefix.
+        if !is_https && cookie.secure {
             return None;
         }
         if !crate::state::cookie_prefix_valid_parts(
@@ -541,6 +543,7 @@ impl ChainCookie {
         Some(Self {
             bucket,
             normalized_domain,
+            https: is_https,
             cookie,
         })
     }
@@ -554,6 +557,46 @@ impl ChainCookie {
                 &self.bucket,
                 target_host,
             )
+        }
+    }
+}
+
+/// Keep the original jar read-only. Stage accepted redirect cookies locally
+/// so each hop sees earlier changes, even before the final host is known.
+#[derive(Default)]
+struct RedirectCookies<'a> {
+    original: Option<&'a State>,
+    staged: Option<State>,
+    accepted: Vec<ChainCookie>,
+}
+
+impl RedirectCookies<'_> {
+    fn jar(&self) -> Option<&State> {
+        self.staged.as_ref().or(self.original)
+    }
+
+    fn receive(&mut self, url: &str, identity: &str, cookies: Vec<SetCookie>, redirect: bool) {
+        for cookie in cookies {
+            let Some(entry) = ChainCookie::from_hop(url, cookie) else {
+                continue;
+            };
+            if !entry.https
+                && self.jar().is_some_and(|jar| {
+                    jar.shadows_secure_cookie(&entry.bucket, identity, &entry.cookie)
+                })
+            {
+                continue;
+            }
+            // Only a redirect that actually sets a cookie needs a copy.
+            // Buckets are Arc-backed; writes detach only the affected host.
+            if redirect {
+                let jar = self.staged.get_or_insert_with(|| State {
+                    cookies: self.original.map(|s| s.cookies.clone()).unwrap_or_default(),
+                    ..State::default()
+                });
+                jar.store_cookies(&entry.bucket, identity, vec![entry.cookie.clone()]);
+            }
+            self.accepted.push(entry);
         }
     }
 }
@@ -1222,6 +1265,28 @@ impl Wire {
         }
     }
 
+    pub fn call(&self, identity: &Identity, call: Call<'_>) -> Result<Response, String> {
+        self.with_jar(None).call(identity, call)
+    }
+
+    #[cfg(test)]
+    pub fn subresource(&self, identity: &Identity, call: Call<'_>) -> Result<Response, String> {
+        self.with_jar(None).subresource(identity, call)
+    }
+
+    pub(crate) fn with_jar<'a>(&'a self, jar: Option<&'a State>) -> Exchange<'a> {
+        Exchange { wire: self, jar }
+    }
+}
+
+/// A wire borrows the current session snapshot only while it is in use.
+/// A flattened header does not retain Secure, domain, path or expiry.
+pub(crate) struct Exchange<'a> {
+    wire: &'a Wire,
+    jar: Option<&'a State>,
+}
+
+impl Exchange<'_> {
     pub fn get(
         &self,
         url: &str,
@@ -1272,7 +1337,7 @@ impl Wire {
             timeout,
             extra,
             body,
-            self.max_body,
+            self.wire.max_body,
         )
     }
 
@@ -1320,11 +1385,11 @@ impl Wire {
 
     /// One request exactly as described, its redirects followed hop by hop under
     /// the wire's policy: each hop asked of the hop guard before it is dialed,
-    /// a cached page's validators sent on the first hop only, the cookie sent
-    /// only to the host (and scheme) it was read for, and only that host's
-    /// `Set-Cookie`s kept. The response is the last hop's, `url` its URL.
+    /// a cached page's validators sent on the first hop only, cookies scoped
+    /// to each hop and only accepted cookies for the final host returned.
     pub fn call(&self, identity: &Identity, call: Call<'_>) -> Result<Response, String> {
         let policy = self
+            .wire
             .policy
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1337,8 +1402,8 @@ impl Wire {
             timeout: call.timeout.min(policy.request_max),
             ..call
         };
-        if self.guarded.is_some() {
-            return self.send(identity, call, budget);
+        if self.wire.guarded.is_some() {
+            return self.wire.send(identity, call, budget);
         }
         let started = Instant::now();
         let first = host_and_scheme(call.url);
@@ -1357,7 +1422,14 @@ impl Wire {
         let mut url = call.url.to_string();
         let mut method = call.method.to_string();
         let mut body = call.body;
-        let mut chain_cookies: Vec<ChainCookie> = Vec::new();
+        let mut chain = RedirectCookies {
+            original: self.jar,
+            ..RedirectCookies::default()
+        };
+        // Standalone callers can supply a header without a session. Even
+        // after staging a redirect cookie, keep that original header in scope.
+        let header_only =
+            self.jar.is_none() && (call.cookie.is_some() || policy.hop_cookies.is_some());
         let mut downgraded_to_get = false;
         let mut hop_sec_fetch_site: Option<&str> = extra
             .iter()
@@ -1368,7 +1440,7 @@ impl Wire {
             .find(|(n, _)| n.eq_ignore_ascii_case("referer"))
             .map(|(_, v)| (*v).to_string());
         for hop in 0..=REDIRECTS_MAX {
-            if let Some(guard) = &self.remote_guard {
+            if let Some(guard) = &self.wire.remote_guard {
                 guard
                     .check_url(&url)
                     .map_err(|reason| format!("denied: {reason}"))?;
@@ -1385,13 +1457,17 @@ impl Wire {
             // `apex -> www`, and subdomain hops without leaking across origins.
             let hop_cookie = if hop == 0 {
                 call.cookie.map(str::to_string)
-            } else {
+            } else if header_only {
                 let base = if same {
                     call.cookie.map(str::to_string)
                 } else {
                     policy.hop_cookies.as_ref().and_then(|lookup| lookup(&url))
                 };
-                chain_cookie_header(base.as_deref(), &chain_cookies, &url)
+                chain_cookie_header(base.as_deref(), &chain.accepted, &url)
+            } else {
+                chain
+                    .jar()
+                    .and_then(|jar| jar.cookie_header_for(&url, identity.name))
             };
             let mut owned_headers: Vec<(String, String)> = Vec::new();
             let headers: Vec<(&str, &str)> = if hop == 0 {
@@ -1437,7 +1513,7 @@ impl Wire {
                     .collect()
             };
             let left = budget.saturating_sub(started.elapsed());
-            let mut response = self.send(
+            let mut response = self.wire.send(
                 identity,
                 Call {
                     method: &method,
@@ -1451,11 +1527,6 @@ impl Wire {
                 },
                 left,
             )?;
-            for cookie in response.cookies.drain(..) {
-                if let Some(entry) = ChainCookie::from_hop(&url, cookie) {
-                    chain_cookies.push(entry);
-                }
-            }
             let location = response
                 .headers
                 .iter()
@@ -1471,8 +1542,9 @@ impl Wire {
                     .map(|next| next.to_string()),
                 _ => None,
             };
+            chain.receive(&url, identity.name, response.cookies, next.is_some());
             let Some(next) = next else {
-                response.cookies = chain_cookies_for_host(chain_cookies, &response.url);
+                response.cookies = chain_cookies_for_host(chain.accepted, &response.url);
                 response.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
                 return Ok(response);
             };
@@ -1486,7 +1558,7 @@ impl Wire {
             match verdict {
                 Hop::Follow => {}
                 Hop::Stop => {
-                    response.cookies = chain_cookies_for_host(chain_cookies, &response.url);
+                    response.cookies = chain_cookies_for_host(chain.accepted, &response.url);
                     response.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
                     return Ok(response);
                 }
@@ -1509,7 +1581,9 @@ impl Wire {
         }
         Err(format!("redirect: more than {REDIRECTS_MAX} redirects"))
     }
+}
 
+impl Wire {
     /// One request. `timeout` bounds the wait for the response's head and
     /// any silence while its body arrives; `budget` (never less than
     /// `timeout`) bounds the whole exchange.
@@ -1994,6 +2068,97 @@ mod describe_tests {
         let returned = chain_cookies_for_host(chain, "https://www.example.com/home");
         let names: Vec<&str> = returned.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["sso"]);
+    }
+
+    #[test]
+    fn redirect_jar_compares_live_secure_scopes_before_forwarding_or_returning_changes() {
+        use super::{chain_cookies_for_host, RedirectCookies, SetCookie};
+        let cookie = |value: &str, path: &str, secure: bool| SetCookie {
+            name: "sid".into(),
+            value: value.into(),
+            domain: Some(".example.com".into()),
+            path: Some(path.into()),
+            expires_unix: None,
+            secure,
+            http_only: true,
+        };
+        let mut chain = RedirectCookies::default();
+        let target = "https://shop.example.com/docs/page";
+        chain.receive(
+            target,
+            "chrome",
+            vec![cookie("protected", "/docs", true)],
+            true,
+        );
+        let mut child = cookie("blocked", "/docs/page", false);
+        child.domain = None;
+        chain.receive(
+            "http://shop.example.com/",
+            "chrome",
+            vec![
+                child,
+                cookie("broader", "/", false),
+                cookie("other", "/docsearch", false),
+            ],
+            true,
+        );
+        let jar = chain.jar().unwrap();
+        assert_eq!(
+            jar.cookie_header_for(target, "chrome").as_deref(),
+            Some("sid=protected; sid=broader")
+        );
+        assert_eq!(
+            jar.cookie_header_for("http://shop.example.com/docsearch", "chrome")
+                .as_deref(),
+            Some("sid=other; sid=broader")
+        );
+        chain.receive(
+            target,
+            "chrome",
+            vec![cookie("updated", "/docs", false)],
+            false,
+        );
+        let accepted = chain_cookies_for_host(chain.accepted, target);
+        assert_eq!(
+            accepted
+                .iter()
+                .map(|c| c.value.as_str())
+                .collect::<Vec<_>>(),
+            ["protected", "broader", "other", "updated"]
+        );
+    }
+
+    #[test]
+    fn redirect_keeps_distinct_cookie_scopes_with_the_same_name_and_path() {
+        let mut chain = super::RedirectCookies::default();
+        let target = "https://shop.example.com/";
+        let host = super::SetCookie {
+            name: "lang".into(),
+            value: "local".into(),
+            domain: None,
+            path: Some("/".into()),
+            expires_unix: None,
+            secure: true,
+            http_only: false,
+        };
+        let domain = super::SetCookie {
+            value: "shared".into(),
+            domain: Some(".example.com".into()),
+            secure: false,
+            ..host.clone()
+        };
+        chain.receive(target, "chrome", vec![host], true);
+        chain.receive("https://example.com/", "chrome", vec![domain], true);
+        let jar = chain.jar().unwrap();
+        assert_eq!(
+            jar.cookie_header_for(target, "chrome").as_deref(),
+            Some("lang=local; lang=shared")
+        );
+        assert_eq!(
+            jar.cookie_header_for("http://shop.example.com/", "chrome")
+                .as_deref(),
+            Some("lang=shared")
+        );
     }
 
     #[test]
