@@ -76,7 +76,7 @@ impl BrowserAction {
                 "Shut down running warm Chrome lanes to free memory without deleting learned browser routing, cookies, or contracts."
             }
             Self::InstallBladebro => {
-                "Download and SHA-256-verify the native Bladebro companion binary used by Tier 2."
+                "Download Bladebro and verify its SHA-256 checksum. Running servers can use a new installation on the next browser read."
             }
             Self::ClearAllContracts => {
                 "Clear all mined API replay contracts across every host while keeping all session cookies, cached renders, browser ledger, and warm lanes intact."

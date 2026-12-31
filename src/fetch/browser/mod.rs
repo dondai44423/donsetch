@@ -35,7 +35,7 @@ pub mod trace;
 use trace::btrace;
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::{BrowserTier, SeedMode};
@@ -560,35 +560,28 @@ impl Tier2 {
     }
 }
 
-fn tier_slot() -> &'static Mutex<Option<Option<Arc<Tier2>>>> {
-    static TIER: OnceLock<Mutex<Option<Option<Arc<Tier2>>>>> = OnceLock::new();
-    TIER.get_or_init(|| Mutex::new(None))
-}
+static TIER: Mutex<Option<Arc<Tier2>>> = Mutex::new(None);
 
-/// The process-wide tier: discovered once, shared by every read in this process
-/// (the MCP daemon's concurrent calls lease the same pool). Refreshed live via
-/// [`refresh_tier`] when native Bladebro is auto-installed mid-process.
+/// Share an installed browser pool across concurrent reads. A miss lasts only
+/// for this call so a running MCP server sees installs by another process.
 pub fn tier() -> Option<Arc<Tier2>> {
-    let mut slot = tier_slot()
+    let mut slot = TIER
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(cached) = slot.as_ref() {
-        return cached.clone();
+    if slot.is_none() {
+        *slot = Tier2::discover();
     }
-    let discovered = Tier2::discover();
-    *slot = Some(discovered.clone());
-    discovered
+    slot.clone()
 }
 
 /// Re-probe the installed Bladebro binary and refresh the process-wide tier
 /// singleton (used after `install::install_native` lands a fresh binary).
 pub fn refresh_tier() -> Option<Arc<Tier2>> {
-    let discovered = Tier2::discover();
-    let mut slot = tier_slot()
+    let mut slot = TIER
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *slot = Some(discovered.clone());
-    discovered
+    *slot = Tier2::discover();
+    slot.clone()
 }
 
 /// Return the active tier-2 pool, installing Bladebro with explicit opt-in on
@@ -601,7 +594,7 @@ pub async fn ensure_tier() -> Option<Arc<Tier2>> {
         return None;
     }
     install::ensure_auto_installed().await?;
-    refresh_tier()
+    tier()
 }
 
 /// Locate an installed Bladebro binary using the configured path and default
@@ -737,11 +730,9 @@ pub async fn reset() -> Result<(), String> {
 }
 
 fn active_tier() -> Option<Arc<Tier2>> {
-    tier_slot()
-        .lock()
+    TIER.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone()
-        .flatten()
 }
 
 /// The seed mode, for status output.
@@ -757,6 +748,32 @@ mod tests {
     fn a_missing_binary_is_not_an_installed_binary() {
         assert!(!is_executable(Path::new("/nonexistent/bladebro")));
         assert!(is_executable(Path::new("/bin/sh")) || cfg!(windows));
+    }
+
+    #[tokio::test]
+    async fn a_running_server_picks_up_an_external_install_and_keeps_one_pool() {
+        // nextest isolates the process-wide config and browser pool.
+        let binary = std::env::temp_dir().join(format!(
+            "new-bladebro-{}.exe",
+            crate::handles::random_base62(16)
+        ));
+        let mut config = crate::config::DonsetchConfig::default();
+        config.browser.bladebro_path = binary.display().to_string();
+        crate::config::install(config).unwrap();
+        assert!(ensure_tier().await.is_none());
+        // Simulate another process installing the file without refreshing us.
+        let mut file = std::fs::OpenOptions::new();
+        file.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            file.mode(0o700);
+        }
+        file.open(&binary).unwrap();
+        let discovered = ensure_tier().await.expect("new installation");
+        std::fs::remove_file(&binary).unwrap();
+        assert_eq!(discovered.binary(), binary);
+        assert!(Arc::ptr_eq(&discovered, &tier().unwrap()));
     }
 
     #[test]

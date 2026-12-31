@@ -149,7 +149,7 @@ pub fn help() {
         "                      from renders (off = ~0.7-2.4s faster renders matching raw\n",
         "                      Bladebro speed; on = later pages drop to sub-second plain HTTP)\n",
         "  install [--force]   download & SHA-256-verify the native Bladebro companion binary\n",
-        "                      (bundled in releases, or install the pinned build explicitly)\n",
+        "                      Running servers pick it up on the next browser read.\n",
         "  warm                start one lane now, so the next escalation is milliseconds, not seconds\n",
         "  reset [host]        stop lanes and clear browser data, learned ledger, and harvested\n",
         "                      cookies/contracts (or pass a host to reset only that host;\n",
@@ -315,7 +315,7 @@ async fn install(force: bool) {
                     path.display()
                 ),
             );
-            cli::print_kv("tier 2", "ready (bundled stealth browser active)");
+            cli::print_kv("tier 2", "available on the next browser read when enabled");
         }
         Ok(browser::install::InstallOutcome::AlreadyInstalled { path }) => {
             cli::check_pass(

@@ -172,7 +172,7 @@ Browser-origin requests are restricted. `DONSETCH_HTTP_CORS` enables CORS mode a
 
 Fetch, search, and crawl work with no browser installed. Screenshots need an installed Chromium-family browser: Chromium, Chrome, or Edge on Windows.
 
-Release archives include native [Bladebro](https://github.com/dondai44423/bladebro). Updates replace the bundled copy. Set `[browser] bladebro_path` to use a separately managed build. If the companion is missing, `donsetch browser install` installs the pinned build. Set `DONSETCH_AUTO_BLADEBRO=1` to allow that download on first use. `DONSETCH_NO_AUTO_BLADEBRO=1` takes precedence. Use `donsetch browser off` to keep all reads in the local engine.
+Release archives include native [Bladebro](https://github.com/dondai44423/bladebro). Updates replace the bundled copy. Set `[browser] bladebro_path` to use a separately managed build. If Bladebro is missing, run `donsetch browser install`. A running MCP server checks again on the next browser read. Set `DONSETCH_AUTO_BLADEBRO=1` to allow that download on first use. `DONSETCH_NO_AUTO_BLADEBRO=1` takes precedence. Use `donsetch browser off` to keep all reads in the local engine.
 
 Manage tier-2 lanes, Bladebro updates, and learned per-host state (cookies, replay contracts, cached renders) interactively via **`donsetch browser manage`** (or **`donsetch settings browser`**). From scripts, use `donsetch browser reset [host]` with `--contracts` (clear stale replay contracts only), `--keep-cookies` (reset host renders/contracts while keeping cookies), or `--yes` (full reset without an interactive TTY prompt).
 

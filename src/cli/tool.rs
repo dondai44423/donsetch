@@ -967,7 +967,7 @@ pub fn print_top_help() {
         ),
         (
             "browser",
-            "Browser fallback (manage, status, on, off, harvest, install, warm, reset). See browser --help for BLADE_CHROME_FLAGS.",
+            "Browser fallback (manage, status, on, off, harvest, install, warm, reset). New installs work without restarting MCP. See browser --help for BLADE_CHROME_FLAGS.",
         ),
         (
             "stop",

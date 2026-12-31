@@ -370,7 +370,7 @@ donsetch settings set search.sequential true # Scriptable update for agents & au
 donsetch settings list --modified            # Inspect non-default settings (--json supported).
 donsetch browser manage                      # Open the interactive Browser TUI (lanes, learned hosts, cookies, selective reset).
 donsetch browser status                      # Tier 2: the switch, the lanes, and what renders learned.
-donsetch browser install                     # Install or refresh the native Bladebro companion (--force).
+donsetch browser install                     # Install Bladebro. Running servers detect it on the next browser read.
 donsetch browser off                         # Never start a browser for a fetch (on by default).
 donsetch browser harvest off                 # Speed-only mode: skip background state harvest (auto by default).
 donsetch browser warm                        # Start a lane now, so the next escalation is fast.
