@@ -16,6 +16,9 @@ pub struct Judgement {
     /// next read. A render we cannot parse is the site's page and our problem —
     /// it is not cached and it does not count against the host.
     pub cacheable: bool,
+    /// Pending lists need a fresh read. Never learn a replay from a filter
+    /// panel, loading slots, or the first few cards of a longer page.
+    pub list_incomplete: bool,
     /// The browser followed a redirect to a sign-in endpoint the caller did not
     /// ask for: never cache or harvest a login page under a content URL.
     pub login_redirected: bool,
@@ -54,6 +57,7 @@ pub async fn judge(rendered: &Rendered, url: &str) -> Judgement {
         return Judgement {
             ok: false,
             cacheable: false,
+            list_incomplete: false,
             login_redirected: false,
             text_hash: None,
         };
@@ -64,6 +68,7 @@ pub async fn judge(rendered: &Rendered, url: &str) -> Judgement {
         return Judgement {
             ok: true,
             cacheable: false,
+            list_incomplete: false,
             login_redirected: true,
             text_hash: None,
         };
@@ -74,6 +79,7 @@ pub async fn judge(rendered: &Rendered, url: &str) -> Judgement {
         return Judgement {
             ok: false,
             cacheable: false,
+            list_incomplete: false,
             login_redirected: false,
             text_hash: None,
         };
@@ -89,6 +95,7 @@ pub async fn judge(rendered: &Rendered, url: &str) -> Judgement {
         verified: false,
     };
     let mut cacheable = false;
+    let mut list_incomplete = false;
     let mut text_hash = None;
     let rejected =
         match extract::extract_off_worker(rendered.html.as_bytes(), "text/html", url, &options)
@@ -97,7 +104,8 @@ pub async fn judge(rendered: &Rendered, url: &str) -> Judgement {
             Ok(extracted) => {
                 // A lane may read hundreds of characters from a consent
                 // panel. Judge the DOM before caching or learning from it.
-                cacheable = !extracted.thin;
+                list_incomplete = extracted.list_incomplete();
+                cacheable = !extracted.thin && !list_incomplete;
                 if cacheable {
                     text_hash = content_hash(&extracted.markdown);
                 }
@@ -116,6 +124,7 @@ pub async fn judge(rendered: &Rendered, url: &str) -> Judgement {
     Judgement {
         ok,
         cacheable: ok && cacheable,
+        list_incomplete,
         login_redirected: false,
         text_hash: ok.then_some(text_hash).flatten(),
     }
@@ -191,6 +200,22 @@ mod tests {
         );
         let judged = block_on(judge(&page, "https://a.test/x"));
         assert!(!judged.ok && !judged.cacheable && judged.text_hash.is_none());
+    }
+
+    #[test]
+    fn a_partly_filled_list_is_usable_but_neither_snapshot_is_reusable() {
+        for (loaded, expected_ok) in [(0, false), (4, true)] {
+            let cards = "<article><h2>Premium coffee brewers</h2><p>Capacity 450 ml.</p></article>"
+                .repeat(loaded);
+            let html = format!(
+                "<main><h1>Search results</h1><p>Filter by price, brand or size. Prices from $25.00 to $199.00.</p><div class='product-grid'>{cards}{}</div></main>",
+                "<article class='placeholder'>Loading...</article>".repeat(10)
+            );
+            let page = rendered(&html, 450, None);
+            let j = block_on(judge(&page, "https://shop.test/search?q=coffee"));
+            assert_eq!(j.ok, expected_ok);
+            assert!(j.list_incomplete && !j.cacheable && j.text_hash.is_none());
+        }
     }
 
     #[test]

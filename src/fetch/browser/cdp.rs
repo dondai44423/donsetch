@@ -520,7 +520,7 @@ pub async fn park_lane_tab(lane_home: &Path) -> bool {
 }
 
 /// The page target's WebSocket URL on a DevTools port.
-async fn page_socket(port: u16) -> Result<String, String> {
+pub(super) async fn page_socket(port: u16) -> Result<String, String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let mut stream = tokio::time::timeout(

@@ -79,6 +79,19 @@ fn site() -> (String, Arc<AtomicUsize>) {
                 counter.fetch_add(1, Ordering::SeqCst);
                 let large;
                 let (mime, body) = match path.as_str() {
+                    "/search?q=coffee" | "/search?q=pending" | "/search?q=filters" => {
+                        let rows = match path.as_str() {
+                            "/search?q=coffee" => (0..10).map(|i| format!(
+                                "<article class='product-card'><h2><a href='/coffee/{i}'>Steel coffee brewer model {i}</a></h2><p>Capacity 500 ml. Price ${i}9.</p></article>"
+                            )).collect::<String>() + &"<article class='product-card-placeholder'></article>".repeat(50),
+                            "/search?q=pending" => "<li>Loading...</li>".repeat(60),
+                            _ => String::new(),
+                        };
+                        large = format!(
+                            "<html><body><main><h1>Search results</h1><div class='filters'><p>No selected filters. Filter by size, material, capacity or brand. Sort by best match. Price $8 $620+</p><p>Choose a category to see other available sizes. Shipping options and delivery dates may vary by location. Select your preferred stores and check in-store availability.</p></div><div class='product-grid'>{rows}</div></main></body></html>"
+                        );
+                        ("text/html; charset=utf-8", large.as_str())
+                    }
                     "/callouts" => ("text/html; charset=utf-8", CALLOUTS),
                     "/thread" => {
                         large = format!(
@@ -232,6 +245,47 @@ fn temp_dir(tag: &str) -> std::path::PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+#[test]
+fn incomplete_list_keeps_cards_and_never_confirms_absence() {
+    let (base, _) = site();
+    let dir = temp_dir("partial-list");
+    let mut s = Session::open(&dir);
+    let url = format!("{base}/search?q=coffee");
+    let (meta, body) = s.fetch(json!({"url":url, "max_chars":200}));
+    assert_eq!(meta["content_ok"], true, "{meta}");
+    assert_eq!(meta["content_complete"], false);
+    assert_eq!(meta["items_found"], 10);
+    assert_eq!(meta["items_total"], 60);
+    assert!(body.contains("Steel coffee brewer"), "{body}");
+    let action = meta["next_action"].as_str().unwrap();
+    assert!(
+        action.contains("offset=") && action.contains("Bladebro"),
+        "{action}"
+    );
+    let (probe, _) = s.fetch(json!({"url":url, "must_contain":"Porcelain brewer"}));
+    assert_eq!(probe["must_contain"]["verdict"], "unverified", "{probe}");
+    assert!(
+        probe["next_action"]
+            .as_str()
+            .unwrap()
+            .contains("agent browser")
+    );
+}
+
+#[test]
+fn empty_results_do_not_turn_filters_or_placeholders_into_an_answer() {
+    for q in ["pending", "filters"] {
+        let (base, _) = site();
+        let dir = temp_dir(q);
+        let mut s = Session::open(&dir);
+        let (meta, _) = s.fetch(json!({"url":format!("{base}/search?q={q}")}));
+        assert_eq!(meta["ok"], false, "{q}: {meta}");
+        assert_eq!(meta["content_ok"], false);
+        assert_eq!(meta["content_complete"], false);
+        assert_eq!(meta["code"], "content.incomplete", "{meta}");
+    }
 }
 
 #[test]

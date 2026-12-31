@@ -10,6 +10,21 @@ use crate::egress::request_route::RequestRoute;
 use crate::fetch::browser::trace::btrace;
 use crate::fetch::guards::display_fetch_url;
 
+const LIST_TIP: &str = "If you need the full list, scroll through the results in Bladebro (if installed) or another available agent browser.";
+
+fn unread_list_error(url: &str, trace: &Trace) -> Value {
+    tool_error_structured(
+        format!("No results were readable at {url}. The list may still be loading."),
+        "transient",
+        Some(json!({
+            "url": url,
+            "verdict": "Incomplete",
+            "next_action": LIST_TIP,
+            "escalation": trace.value(),
+        })),
+    )
+}
+
 /// State selected once for the whole call.
 struct FetchCall {
     session_stamp: String,
@@ -73,7 +88,7 @@ async fn fetch_with_budget(
     // and history processing. Never replace an existing recovery instruction.
     if let Some(state) = result.get_mut("structuredContent")
         && let Some(next) = state["next_offset"].as_u64()
-        && state.get("next_action").is_none()
+        && (state.get("next_action").is_none() || state["next_action"] == LIST_TIP)
         && state["ok"] != false
         && !["focus", "section", "must_contain"]
             .iter()
@@ -81,10 +96,17 @@ async fn fetch_with_budget(
         && args["toc"] != true
         && args["since_last"] != true
     {
-        state["next_action"] = json!(if daemon.cli {
-            format!("continue with --offset {next}, or start a new read with --focus or --toc")
+        let option = if daemon.cli {
+            format!("--offset {next}")
         } else {
-            format!("continue with offset={next}, or start a new read with focus or toc=true")
+            format!("offset={next}")
+        };
+        state["next_action"] = json!(if state["next_action"] == LIST_TIP {
+            format!("Continue the loaded items with {option}. {LIST_TIP}")
+        } else if daemon.cli {
+            format!("continue with {option}, or start a new read with --focus or --toc")
+        } else {
+            format!("continue with {option}, or start a new read with focus or toc=true")
         });
     }
     if link_mode(args) != LinkMode::Off {
@@ -1591,6 +1613,8 @@ async fn fetch_single_inner(
             finish_render(daemon, &host, &url, call, rendered, None, &mut trace).await
         {
             out = Some(outcome);
+        } else if trace.ran("tier2", "empty-list") {
+            return unread_list_error(&url, &trace);
         } else {
             if let Some(v3) = try_bypass(daemon, &url, &opts, &view, &mut trace).await {
                 return v3;
@@ -1630,6 +1654,9 @@ async fn fetch_single_inner(
             rendered_age = age;
         }
         out = Some(rendered);
+    }
+    if trace.ran("tier2", "empty-list") {
+        return unread_list_error(&url, &trace);
     }
     // If browser-first just rendered and failed (429 / IP backoff, OR a wall on
     // a host already known to wall tier 1), stop cleanly instead of burning 20s
@@ -1835,6 +1862,10 @@ async fn fetch_single_inner(
             }
             out = Some(rendered);
         }
+    }
+
+    if trace.ran("tier2", "empty-list") {
+        return unread_list_error(&url, &trace);
     }
 
     // v4.7 V03: JSON data endpoints are terminal at the local fetch.
@@ -2449,6 +2480,11 @@ async fn fetch_single_inner(
                 Err(_) => {}
             }
         }
+    }
+    if trace.ran("tier2", "empty-list")
+        || (!wall_like && !auth_gate && final_ex.as_ref().is_some_and(|e| e.missing_list()))
+    {
+        return unread_list_error(&url, &trace);
     }
     if wall_like {
         let v = extraction_wall.unwrap_or(Verdict::Challenge(Vendor::Generic));
@@ -3269,6 +3305,12 @@ async fn finish_render(
         ),
         ms as u128,
     );
+    // A list still loading is not proof of an access block. Do not
+    // penalize the host, persist a bad snapshot, or trigger paid recovery.
+    if judged.list_incomplete && !judged.ok {
+        trace.step("tier2", "empty-list", "no readable items", 0);
+        return None;
+    }
     trace.step(
         "tier2",
         "judge",
@@ -3355,7 +3397,10 @@ async fn finish_render(
     let html_bytes = rendered.html.as_bytes().to_vec();
     let lane = rendered.lane;
     let elapsed = rendered.elapsed;
-    if !judged.login_redirected && crate::fetch::browser::harvest_configured() {
+    if !judged.login_redirected
+        && !judged.list_incomplete
+        && crate::fetch::browser::harvest_configured()
+    {
         if daemon.background_harvest {
             if let Some(slot) = HarvestSlot::try_acquire(host) {
                 let fetcher = Arc::clone(&daemon.fetcher);
@@ -3571,7 +3616,9 @@ pub(super) async fn try_bypass(
             return None;
         }
     };
-    let failure = if ex.blocks_total == 0 || ex.markdown.trim().is_empty() {
+    let failure = if ex.missing_list() {
+        Some(extract::listings::EMPTY_REASON.to_owned())
+    } else if ex.blocks_total == 0 || ex.markdown.trim().is_empty() {
         Some("unlocker returned no extracted content".to_string())
     } else {
         content_fail(&ex, url, outcome.status, false, false).map(|(msg, _, _)| msg)
@@ -4447,6 +4494,9 @@ pub(super) fn finish_result(
         structured["content_complete"] = json!(false);
         structured["partial_reason"] = json!(partial.reason);
         structured["items_found"] = json!(partial.items_found);
+        if ex.list_incomplete() {
+            structured["next_action"] = json!(LIST_TIP);
+        }
         if let Some(total) = partial.items_total {
             structured["items_total"] = json!(total);
         }

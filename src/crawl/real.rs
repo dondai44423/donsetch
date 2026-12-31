@@ -359,7 +359,8 @@ pub fn build(
                     }
                     // Harvest cookies & mined contracts into the shared Fetcher so
                     // subsequent pages in this crawl ride tier 1 at plain-HTTP speed.
-                    if browser::harvest_configured()
+                    if !judged.list_incomplete
+                        && browser::harvest_configured()
                         && let Some(report) = browser::harvest::run(
                             fetcher.layer(),
                             &host,

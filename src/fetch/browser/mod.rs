@@ -31,6 +31,7 @@ pub mod policy;
 pub mod render;
 pub mod store;
 pub mod trace;
+mod viewport;
 
 use trace::btrace;
 
@@ -409,6 +410,14 @@ impl Tier2 {
             }
         }
 
+        // The optional list read gets at most three seconds, keeping time for
+        // the ownership check, parking and extraction even on a slow lane.
+        if pre_ownership_ok.is_ok()
+            && !wants_reload
+            && budget.saturating_sub(started.elapsed()) >= Duration::from_secs(4)
+        {
+            viewport::improve(&self.pool, &lease, &mut rendered).await;
+        }
         let landed = rendered
             .final_url
             .clone()

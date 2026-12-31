@@ -227,7 +227,7 @@ donsetch fetch https://doc.rust-lang.org/std/vec/struct.Vec.html \
 
 HTML and PDF lists keep their numbering, even mid-sequence. Phrase checks include visible notes, warnings and forum replies. They can rejoin split PDF words printed whole elsewhere and match amounts by value (`15M` finds `EUR 15 000 000`). Use `--links` for citation URLs.
 
-DonSeTch flags partial reads when a summary omits much of an embedded article or product description. Missing phrases stay `unverified`. Retry in a browser with `--tier2 force`.
+DonSeTch flags partial articles and lists. A missing phrase stays `unverified`. If a list still has unloaded items after a taller browser view, check it in Bladebro or another agent browser that can scroll. Filters and loading placeholders alone can trigger a failed read.
 
 Crawl pages with a shared introduction keep separate handles when their content differs. If the job runs out of characters, raise `--max-chars` when resuming it.
 
@@ -239,7 +239,7 @@ Crawl pages with a shared introduction keep separate handles when their content 
 
 [Open the route map at full size →](assets/readme/fetch-route.svg)
 
-When the local engine honestly cannot read a page — a challenge it cannot mint, a shell that never hydrates — tier 2 renders that one page in an owned [Bladebro](https://github.com/dondai44423/bladebro) browser and feeds the resulting DOM through the same extractor, wall detector and content contract. The browser never gets the final word: a rendered challenge page is still a wall, and a short rendered page is content. The rendered page is then kept with its age, so the next read of that URL costs milliseconds instead of another browser; and what the render proves — the browser's cookie jar, the page's own request contract — is kept only where a local read proves it again, so a site that needed one render stops needing it. A host whose renders never carry content stops being escalated at all. Your agent sees one tool either way — the answer says which transport served it (`browser:lane0`, `browser:cache`) and carries the escalation trace.
+When the local engine reaches a wall or an empty page, Bladebro renders it. The same extractor checks the result. A challenge still counts as a wall. The response reports how the page was read and the age of any reused snapshot. DonSeTch keeps cookies and data requests only after local verification and stops retrying hosts whose renders never yield content.
 
 Browser reads honor [Chrome startup flags](docs/setup.md#chrome-startup-flags-for-browser-reads) from `BLADE_CHROME_FLAGS`. Changing the requested language restarts the browser for that lane. Cached pages stay separate by language.
 

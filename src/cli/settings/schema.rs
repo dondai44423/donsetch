@@ -842,7 +842,7 @@ pub const SETTINGS: &[SettingSpec] = &[
         key: "tier",
         label: "Browser Tier",
         summary: "Render a walled or shell page once in an owned browser (auto | off)",
-        help: "`auto` lets tier 2 start when the local engine reads only a wall or a shell: one owned Bladebro browser renders the page, and the rendered DOM is judged by the same extractor, wall detector and content contract as any served document. `off` never starts a browser for a fetch.",
+        help: "`auto` lets Bladebro render a blocked or empty page. It can try a taller view once for an unfinished list, without scrolling. Missing items leave the read partial. `off` keeps fetch browserless.",
         control: ControlKind::Enum(&["auto", "off"]),
         cli_hint: "donsetch browser off",
     },

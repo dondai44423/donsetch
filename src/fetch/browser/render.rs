@@ -4,9 +4,9 @@
 //! itself — its own settle/element/js conditions, its own read, its own report
 //! of what blocked it — and it is the tool that will keep getting better at it
 //! (stealth updates, one-click challenge handling). So this module does not
-//! re-implement readiness: it sends one plan that asks the lane to wait for the
-//! page to stop being an interstitial, read it, and hand back the DOM, and then
-//! it reads the receipts.
+//! re-implement readiness: the lane waits out interstitials and loading lists,
+//! reads the page and hands back the DOM. A visibly incomplete list can get
+//! one more snapshot of that document at a taller viewport.
 //!
 //! The wait is `optional`, which is the load-bearing detail: a page that is
 //! short by nature (a landing page with one line on it) never satisfies a
@@ -50,7 +50,11 @@ const READY: &str = concat!(
     "const challengeRx = /verifying your connection|verifying you are human|verify you are human|verify your session|just a moment|performing security verification|security verification|checking your browser|checking if the site connection is secure|needs to review the security|attention required|are you a robot|enable javascript and cookies|one more step|please wait\\.\\.\\./;",
     "if (challengeRx.test(title) || challengeRx.test(head)) return false;",
     "if (hasAutoFrame && t.length < 1500) return false;",
-    "return t.length >= 200;",
+    // Repeated visible loading labels can pass the text floor all by themselves.
+    // A single spinner or a busy widget elsewhere should not hold up an article.
+    "if (t.length < 200) return false;",
+    r#"if (/(?:^|\s)(?:loading(?:\.{2,3}|…)?\s+){2}loading(?:\.{2,3}|…)?(?:$|\s)/i.test(t)) return false;"#,
+    r#"return !document.querySelector(':is(main,[role="main"])[aria-busy="true"],:is(main,[role="main"]) :is(ul,ol,[role="list"],[role="grid"],[role="feed"])[aria-busy="true"]');"#,
     "})()"
 );
 
@@ -134,6 +138,17 @@ pub fn page_budget(budget: Duration) -> Duration {
 /// the post-wait `location.href` and navigation HTTP status so JS redirects or
 /// challenges that cleared during `wait` are never judged by stale step-1 logs.
 const SNAPSHOT_JS: &str = "JSON.stringify({url:location.href,status:(performance.getEntriesByType('navigation')[0]||{}).responseStatus||0,html:document.documentElement.outerHTML})";
+
+/// Re-read the leased tab after its viewport grew. Give new requests a short
+/// window to settle, without navigating again or taking any input action.
+pub(super) fn list_plan() -> String {
+    serde_json::json!([
+        {"action":"wait", "condition":"network", "timeout":1, "optional":true, "slim":true},
+        {"action":"see", "mode":"content", "slim":true},
+        {"action":"eval", "js":SNAPSHOT_JS, "slim":true},
+    ])
+    .to_string()
+}
 
 /// The plan for one render: navigate natively (preserving Bladebro's full
 /// stealth stack — never blocking images, fonts, or anti-bot telemetry), wait
@@ -1031,6 +1046,19 @@ mod tests {
         assert_eq!(force_steps.len(), 5);
         assert_eq!(force_steps[0]["url"], "about:blank");
         assert_eq!(force_steps[1]["url"], "https://a.test/x");
+    }
+
+    #[test]
+    fn retrying_a_lazy_list_only_observes_the_current_document() {
+        let steps: Value = serde_json::from_str(&list_plan()).unwrap();
+        let steps = steps.as_array().unwrap();
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0]["action"], "wait");
+        assert_eq!(steps[0]["condition"], "network");
+        assert_eq!(steps[0]["optional"], true);
+        assert_eq!(steps[1]["action"], "see");
+        assert_eq!(steps[2]["js"], SNAPSHOT_JS);
+        assert!(steps.iter().all(|step| step.get("url").is_none()));
     }
 
     #[test]

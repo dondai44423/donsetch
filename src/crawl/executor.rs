@@ -1215,6 +1215,11 @@ pub async fn execute_with_seed(
                             continue;
                         };
 
+                        if r.missing_list() {
+                            job.skipped
+                                .push((row.url.clone(), extract::listings::EMPTY_REASON.into()));
+                            continue;
+                        }
                         let mut md = r.markdown;
                         let mut chars = md.chars().count();
                         let mut next_offset = r.next_offset;
@@ -1562,6 +1567,11 @@ pub async fn execute_with_seed(
                 break 'fetch;
             };
 
+            if r.missing_list() {
+                job.skipped
+                    .push((row.url.clone(), extract::listings::EMPTY_REASON.into()));
+                break 'fetch;
+            }
             let mut md = r.markdown;
             let mut chars = md.chars().count();
             let mut next_offset = r.next_offset;
