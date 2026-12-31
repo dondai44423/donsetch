@@ -1,5 +1,14 @@
 # Changelog
 
+## [5.9.3] - 2026-12-31
+
+### Fixed
+
+- Fetch marks unfinished lists as partial and suggests an interactive browser when every item matters. Bladebro can try one taller view without scrolling (#555).
+- Fetch waits for loading results and recovers product cards when filters dominate the page. Unreadable results return an error instead of a successful empty list (#556).
+- Running MCP servers detect a newly installed Bladebro on the next browser read (#557).
+- Redirects preserve secure cookie protections across changes of protocol.
+
 ## [5.9.2] - 2026-12-30
 
 ### Fixed
