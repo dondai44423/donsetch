@@ -150,7 +150,7 @@ jobs:
       - run: cargo fmt --all -- --check
       - name: Test budget (fixtures and ceilings, no build)
         run: python3 scripts/test_budget.py --static
-      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2
         with:
           tool: cargo-deny
       - run: cargo deny --all-features check --hide-inclusion-graph
@@ -416,7 +416,7 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           lane: build-linux-x64
-      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2
         with:
           tool: nextest
       - name: Heavy set
@@ -442,7 +442,7 @@ jobs:
           toolchain: nightly
           components: rust-src
           targets: x86_64-unknown-linux-gnu
-      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2
         with:
           tool: cargo-fuzz
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
